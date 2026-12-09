@@ -95,6 +95,10 @@ StreamingLogData::StreamingLogData( QString captureId, QString captureRoot )
 
     outputFlushTimer_.setInterval( 1000 );
     connect( &outputFlushTimer_, &QTimer::timeout, this, [ this ] {
+        std::lock_guard<std::recursive_mutex> orderingLock( appendOrderingMutex_ );
+        if ( !ensureBoundOutputFile() ) {
+            return;
+        }
         if ( outputSaveAnsiMode_ == LiveLogSaveAnsiMode::Strip
              && rollingDisplayOutput_.isValid() && !rollingDisplayOutput_.flush() ) {
             closeDisplayOutputFile( false );
@@ -567,6 +571,7 @@ CaptureStore::AppendResult StreamingLogData::finishInput()
 {
     std::lock_guard<std::recursive_mutex> orderingLock( appendOrderingMutex_ );
     stopOutputFlushTimer();
+    (void) ensureBoundOutputFile();
     const auto previousLineCount = captureStore_.lineCount();
     auto appendResult = captureStore_.finishInput();
     journalOutputExport( appendResult );
@@ -818,6 +823,69 @@ bool StreamingLogData::bindOutputFile( const QString& outputPath, LiveLogSaveAns
         }
     }
     return binding.success;
+}
+
+bool StreamingLogData::ensureBoundOutputFile()
+{
+    std::lock_guard<std::recursive_mutex> orderingLock( appendOrderingMutex_ );
+    const auto outputPath = boundOutputFile();
+    if ( pendingOutputExport_.has_value() || outputPath.isEmpty() || captureOutputError_.has_value()
+         || !isOutputFileActive() ) {
+        return true;
+    }
+
+    if ( outputSaveAnsiMode_ == LiveLogSaveAnsiMode::Preserve ) {
+        if ( captureStore_.ensureOutputFilePresent() ) {
+            return true;
+        }
+        stopOutputFlushTimer();
+        checkPreservedOutputState();
+        return false;
+    }
+
+    if ( !rollingDisplayOutput_.isDeletedOnDisk() ) {
+        return true;
+    }
+
+    // Release the unlinked/delete-pending handle before republishing so NTFS
+    // frees the pathname for atomic sibling publication.
+    closeDisplayOutputFile( false );
+
+    const auto failRecovery = [ this ]( CaptureOutputError error ) {
+        stopOutputFlushTimer();
+        reportCaptureOutputFailure( error );
+        return false;
+    };
+
+    try {
+        CaptureOutputError replayError = CaptureOutputError::Write;
+        auto recreated = klogg::stagedoutput::recreateMissingOutput(
+            outputPath, rollingMaxFileSize_, rollingBackupCount_,
+            [ this, &replayError ]( QIODevice* output ) {
+                const auto replay = writeDisplayLinesToDevice( output );
+                replayError = replay.error;
+                return replay.success;
+            } );
+        switch ( recreated.result ) {
+        case klogg::stagedoutput::Result::Published:
+            break;
+        case klogg::stagedoutput::Result::WriteFailure:
+            return failRecovery( replayError );
+        case klogg::stagedoutput::Result::FlushFailure:
+            return failRecovery( CaptureOutputError::Flush );
+        case klogg::stagedoutput::Result::DestinationExists:
+        case klogg::stagedoutput::Result::OpenFailure:
+        case klogg::stagedoutput::Result::PublishFailure:
+            return failRecovery( CaptureOutputError::Open );
+        }
+
+        rollingDisplayOutput_ = std::move( recreated.output );
+        displayOutputNeedsSeparator_ = captureStore_.finalRecordUnterminated();
+        return true;
+    }
+    catch ( ... ) {
+        return failRecovery( CaptureOutputError::Write );
+    }
 }
 
 QString StreamingLogData::boundOutputFile() const

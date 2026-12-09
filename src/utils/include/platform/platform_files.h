@@ -40,6 +40,11 @@ bool operator==( const FileIdentity& left, const FileIdentity& right );
 bool operator!=( const FileIdentity& left, const FileIdentity& right );
 std::optional<FileIdentity> fileIdentity( const QFileDevice& file );
 std::optional<FileIdentity> fileIdentity( const QString& path );
+// True only when `file` is an open handle whose pathname `path` has been
+// deleted (unlinked / moved away / marked delete-pending on Windows). Returns
+// false if `path` still refers to `file`, was externally replaced by another
+// entry, or cannot be confirmed missing.
+bool isFileDeletedAtPath( const QFileDevice& file, const QString& path );
 
 enum class ReadOnlyFileOpenStatus : std::uint8_t { Opened, Missing, Failed, NotRegular };
 

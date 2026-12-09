@@ -364,6 +364,49 @@ std::optional<FileIdentity> fileIdentity( const QString& path )
 #endif
 }
 
+bool isFileDeletedAtPath( const QFileDevice& file, const QString& path )
+{
+    if ( !file.isOpen() || path.isEmpty() ) {
+        return false;
+    }
+    if ( !fileIdentity( file ).has_value() || fileIdentity( path ).has_value() ) {
+        return false;
+    }
+#if defined( Q_OS_WIN )
+    const auto fileHandle = file.handle();
+    if ( fileHandle >= 0 && fileHandle <= std::numeric_limits<int>::max() ) {
+        const auto nativeHandle = _get_osfhandle( static_cast<int>( fileHandle ) );
+        if ( nativeHandle != -1 ) {
+            FILE_STANDARD_INFO standardInfo{};
+            if ( GetFileInformationByHandleEx( reinterpret_cast<HANDLE>( nativeHandle ),
+                                               FileStandardInfo, &standardInfo,
+                                               sizeof( standardInfo ) )
+                 && standardInfo.DeletePending != FALSE ) {
+                return true;
+            }
+        }
+    }
+    const auto nativePath = extendedNativePath( path );
+    NativeHandle probe( CreateFileW(
+        reinterpret_cast<LPCWSTR>( nativePath.utf16() ), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr ) );
+    if ( probe ) {
+        return false;
+    }
+    const auto error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+#else
+    const auto encodedPath = QFile::encodeName( path );
+    struct stat info{};
+    if ( ::lstat( encodedPath.constData(), &info ) == 0 ) {
+        return false;
+    }
+    const auto error = errno;
+    return error == ENOENT || error == ENOTDIR;
+#endif
+}
+
 ReadOnlyFileOpenResult openFileReadOnly( QFile& file )
 {
     if ( file.isOpen() || file.fileName().isEmpty() ) {

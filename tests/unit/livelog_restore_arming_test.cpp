@@ -45,6 +45,7 @@
 #include <QDir>
 #include <QEvent>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QHostAddress>
 #include <QJsonObject>
@@ -1874,5 +1875,193 @@ TEST_CASE( "Capture output degradation survives stop and fresh start until rebin
     REQUIRE( source->bindOutputFile( outputPath, LiveLogSaveAnsiMode::Strip ) );
     CHECK( controller->snapshot().outputBinding == live::OutputBindingState::Healthy );
     CHECK_FALSE( controller->snapshot().outputBindingError.has_value() );
+    closeAndDeleteViews( *appSession, opened );
+}
+
+TEST_CASE( "Deleted bound output file is recreated after reconnect and disconnect",
+           "[livelog-restore-arming][session][capture][output-deleted-recovery]" )
+{
+    const auto ansiMode = GENERATE( LiveLogSaveAnsiMode::Strip, LiveLogSaveAnsiMode::Preserve );
+    const auto streamAfterReconnect = GENERATE( false, true );
+
+    ScopedSessionWindows windowsGuard;
+    RecordingLiveSourceTransportFactory factory;
+    auto appSession = std::make_shared<Session>( factory );
+    auto spec = makeAndroidSpec();
+    spec.captureId = QUuid::createUuid().toString( QUuid::WithoutBraces );
+    const auto windowId = QStringLiteral( "livelog-deleted-output-reconnect-window" );
+    seedWindowFiles( windowId, { { spec.displayName(), QStringLiteral( "adb_logcat" ),
+                                   klogg::livelog::serializeSpec( spec ) } } );
+
+    auto opened = restoreSession( *appSession, windowId );
+    REQUIRE( opened.size() == 1 );
+    auto* controller = appSession->getLiveLogController( opened.front().second );
+    auto* source = appSession->getAdbLogcatSource( opened.front().second );
+    REQUIRE( controller != nullptr );
+    REQUIRE( source != nullptr );
+
+    REQUIRE( source->reconnectSource() );
+    const auto firstGeneration = controller->snapshot().generation;
+    auto* firstTransport = factory.createdTransports.back();
+    firstTransport->publishState( firstGeneration, LiveSourceTransport::State::Connected );
+    REQUIRE( controller->snapshot().source.status == live::SourceStatus::Streaming );
+
+    QTemporaryDir outputRoot;
+    REQUIRE( outputRoot.isValid() );
+    const auto outputPath = outputRoot.filePath( QStringLiteral( "persisted.log" ) );
+    REQUIRE( source->bindOutputFile( outputPath, ansiMode ) );
+
+    firstTransport->publishBytes( firstGeneration,
+                                  QByteArrayLiteral( "\x1b[32mfirst\x1b[0m\n" ) );
+    controller->stopRequested( live::StopDisposition::SettleAccepted );
+    firstTransport->publishStopped( firstGeneration, 0u );
+    REQUIRE( controller->snapshot().source.status == live::SourceStatus::Stopped );
+
+    REQUIRE( QFile::remove( outputPath ) );
+
+    REQUIRE( source->reconnectSource() );
+    const auto secondGeneration = controller->snapshot().generation;
+    auto* secondTransport = factory.createdTransports.back();
+    secondTransport->publishState( secondGeneration, LiveSourceTransport::State::Connected );
+    REQUIRE( controller->snapshot().source.status == live::SourceStatus::Streaming );
+
+    if ( streamAfterReconnect ) {
+        secondTransport->publishBytes( secondGeneration,
+                                       QByteArrayLiteral( "\x1b[31msecond\x1b[0m\n" ) );
+    }
+
+    controller->stopRequested( live::StopDisposition::SettleAccepted );
+    secondTransport->publishStopped( secondGeneration, 0u );
+    REQUIRE( controller->snapshot().source.status == live::SourceStatus::Stopped );
+
+    CHECK( QFileInfo::exists( outputPath ) );
+    CHECK( source->hasActiveOutputBinding( outputPath, ansiMode ) );
+    CHECK( controller->snapshot().outputBinding == live::OutputBindingState::Healthy );
+    CHECK_FALSE( controller->snapshot().outputBindingError.has_value() );
+
+    QFile recreated( outputPath );
+    REQUIRE( recreated.open( QIODevice::ReadOnly ) );
+    QByteArray expected = ansiMode == LiveLogSaveAnsiMode::Preserve
+                              ? QByteArrayLiteral( "\x1b[32mfirst\x1b[0m\n" )
+                              : QByteArrayLiteral( "first\n" );
+    if ( streamAfterReconnect ) {
+        expected += ansiMode == LiveLogSaveAnsiMode::Preserve
+                        ? QByteArrayLiteral( "\x1b[31msecond\x1b[0m\n" )
+                        : QByteArrayLiteral( "second\n" );
+    }
+    CHECK( recreated.readAll() == expected );
+    source->deleteCaptureFiles();
+    closeAndDeleteViews( *appSession, opened );
+}
+
+TEST_CASE( "Deleted bound output file is recreated on disconnect when deleted mid-stream",
+           "[livelog-restore-arming][session][capture][output-deleted-recovery]" )
+{
+    const auto ansiMode = GENERATE( LiveLogSaveAnsiMode::Strip, LiveLogSaveAnsiMode::Preserve );
+
+    ScopedSessionWindows windowsGuard;
+    RecordingLiveSourceTransportFactory factory;
+    auto appSession = std::make_shared<Session>( factory );
+    auto spec = makeAndroidSpec();
+    spec.captureId = QUuid::createUuid().toString( QUuid::WithoutBraces );
+    const auto windowId = QStringLiteral( "livelog-deleted-output-midstream-window" );
+    seedWindowFiles( windowId, { { spec.displayName(), QStringLiteral( "adb_logcat" ),
+                                   klogg::livelog::serializeSpec( spec ) } } );
+
+    auto opened = restoreSession( *appSession, windowId );
+    REQUIRE( opened.size() == 1 );
+    auto* controller = appSession->getLiveLogController( opened.front().second );
+    auto* source = appSession->getAdbLogcatSource( opened.front().second );
+    REQUIRE( controller != nullptr );
+    REQUIRE( source != nullptr );
+
+    REQUIRE( source->reconnectSource() );
+    const auto generation = controller->snapshot().generation;
+    auto* transport = factory.createdTransports.back();
+    transport->publishState( generation, LiveSourceTransport::State::Connected );
+    REQUIRE( controller->snapshot().source.status == live::SourceStatus::Streaming );
+
+    QTemporaryDir outputRoot;
+    REQUIRE( outputRoot.isValid() );
+    const auto outputPath = outputRoot.filePath( QStringLiteral( "persisted.log" ) );
+    REQUIRE( source->bindOutputFile( outputPath, ansiMode ) );
+    transport->publishBytes( generation, QByteArrayLiteral( "first\n" ) );
+
+    REQUIRE( QFile::remove( outputPath ) );
+
+    transport->publishBytes( generation, QByteArrayLiteral( "second\npartial" ) );
+    controller->stopRequested( live::StopDisposition::SettleAccepted );
+    transport->publishStopped( generation, 0u );
+    REQUIRE( controller->snapshot().source.status == live::SourceStatus::Stopped );
+
+    CHECK( QFileInfo::exists( outputPath ) );
+    CHECK( source->hasActiveOutputBinding( outputPath, ansiMode ) );
+    CHECK( controller->snapshot().outputBinding == live::OutputBindingState::Healthy );
+
+    QFile recreated( outputPath );
+    REQUIRE( recreated.open( QIODevice::ReadOnly ) );
+    CHECK( recreated.readAll() == QByteArrayLiteral( "first\nsecond\npartial" ) );
+    source->deleteCaptureFiles();
+    closeAndDeleteViews( *appSession, opened );
+}
+
+TEST_CASE( "Externally replaced bound output file is preserved across reconnect and disconnect",
+           "[livelog-restore-arming][session][capture][output-deleted-recovery]" )
+{
+    const auto ansiMode = GENERATE( LiveLogSaveAnsiMode::Strip, LiveLogSaveAnsiMode::Preserve );
+
+    ScopedSessionWindows windowsGuard;
+    RecordingLiveSourceTransportFactory factory;
+    auto appSession = std::make_shared<Session>( factory );
+    auto spec = makeAndroidSpec();
+    spec.captureId = QUuid::createUuid().toString( QUuid::WithoutBraces );
+    const auto windowId = QStringLiteral( "livelog-replaced-output-reconnect-window" );
+    seedWindowFiles( windowId, { { spec.displayName(), QStringLiteral( "adb_logcat" ),
+                                   klogg::livelog::serializeSpec( spec ) } } );
+
+    auto opened = restoreSession( *appSession, windowId );
+    REQUIRE( opened.size() == 1 );
+    auto* controller = appSession->getLiveLogController( opened.front().second );
+    auto* source = appSession->getAdbLogcatSource( opened.front().second );
+    REQUIRE( controller != nullptr );
+    REQUIRE( source != nullptr );
+
+    REQUIRE( source->reconnectSource() );
+    const auto firstGeneration = controller->snapshot().generation;
+    auto* firstTransport = factory.createdTransports.back();
+    firstTransport->publishState( firstGeneration, LiveSourceTransport::State::Connected );
+
+    QTemporaryDir outputRoot;
+    REQUIRE( outputRoot.isValid() );
+    const auto outputPath = outputRoot.filePath( QStringLiteral( "persisted.log" ) );
+    const auto rotatedPath = outputRoot.filePath( QStringLiteral( "persisted.rotated.log" ) );
+    REQUIRE( source->bindOutputFile( outputPath, ansiMode ) );
+    firstTransport->publishBytes( firstGeneration, QByteArrayLiteral( "owned\n" ) );
+    controller->stopRequested( live::StopDisposition::SettleAccepted );
+    firstTransport->publishStopped( firstGeneration, 0u );
+
+    if ( !QFile::rename( outputPath, rotatedPath ) ) {
+        source->deleteCaptureFiles();
+        closeAndDeleteViews( *appSession, opened );
+        SUCCEED( "Platform does not allow external replacement of an open file" );
+        return;
+    }
+
+    QFile replacement( outputPath );
+    REQUIRE( replacement.open( QIODevice::WriteOnly ) );
+    REQUIRE( replacement.write( QByteArrayLiteral( "external-replacement\n" ) ) > 0 );
+    replacement.close();
+
+    REQUIRE( source->reconnectSource() );
+    const auto secondGeneration = controller->snapshot().generation;
+    auto* secondTransport = factory.createdTransports.back();
+    secondTransport->publishState( secondGeneration, LiveSourceTransport::State::Connected );
+    secondTransport->publishBytes( secondGeneration, QByteArrayLiteral( "after-reconnect\n" ) );
+    controller->stopRequested( live::StopDisposition::SettleAccepted );
+    secondTransport->publishStopped( secondGeneration, 0u );
+
+    REQUIRE( replacement.open( QIODevice::ReadOnly ) );
+    CHECK( replacement.readAll() == QByteArrayLiteral( "external-replacement\n" ) );
+    source->deleteCaptureFiles();
     closeAndDeleteViews( *appSession, opened );
 }

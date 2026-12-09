@@ -12,6 +12,7 @@
 #include <QTemporaryFile>
 
 #include "platform/platform_files.h"
+#include "rollingfilemanager.h"
 
 namespace klogg::stagedoutput {
 
@@ -55,6 +56,37 @@ inline Publication publishSibling( const QString& destination,
         return { Result::DestinationExists, std::nullopt };
     }
     return { Result::PublishFailure, std::nullopt };
+}
+
+struct RecreatedOutput {
+    Result result = Result::OpenFailure;
+    RollingFileManager output;
+};
+
+inline RecreatedOutput recreateMissingOutput( const QString& destination, qint64 maxFileSize,
+                                              int backupCount,
+                                              const std::function<bool( QIODevice* )>& write )
+{
+    const auto outputDirectory = QFileInfo( destination ).absoluteDir();
+    if ( !QDir().mkpath( outputDirectory.absolutePath() ) ) {
+        return { Result::OpenFailure, RollingFileManager() };
+    }
+    const auto stagedResult = publishSibling( destination, write );
+    if ( stagedResult.result != Result::Published || !stagedResult.identity.has_value() ) {
+        return { stagedResult.result == Result::Published ? Result::PublishFailure
+                                                          : stagedResult.result,
+                 RollingFileManager() };
+    }
+
+    RollingFileManager candidate( destination, maxFileSize, backupCount );
+    if ( !candidate.openExisting( stagedResult.identity )
+         || !candidate.refersToPath( destination ) ) {
+        return { Result::OpenFailure, RollingFileManager() };
+    }
+    if ( !candidate.flush() ) {
+        return { Result::FlushFailure, RollingFileManager() };
+    }
+    return { Result::Published, std::move( candidate ) };
 }
 
 } // namespace klogg::stagedoutput
