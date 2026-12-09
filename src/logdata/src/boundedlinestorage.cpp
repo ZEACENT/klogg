@@ -31,7 +31,7 @@ namespace klogg {
 namespace {
 constexpr size_t MinCheckpoints = 4;
 constexpr qint64 SparseScanChunkBytes = 64 * 1024;
-constexpr uint64_t ExactCheckInterval = 128;
+constexpr uint64_t CompressedBlockLines = 128;
 
 size_t computeMaxCheckpoints( size_t memoryBudget ) noexcept
 {
@@ -48,10 +48,11 @@ size_t computeExactTransitionBytes( size_t memoryBudget ) noexcept
 }
 } // namespace
 
-BoundedLinePositionStorage::BoundedLinePositionStorage( size_t memoryBudget )
+BoundedLinePositionStorage::BoundedLinePositionStorage( size_t memoryBudget, bool preferCompressed )
     : memoryBudget_( std::max( memoryBudget, MinCheckpoints * sizeof( OffsetInFile ) ) )
     , maxCheckpoints_( computeMaxCheckpoints( memoryBudget_ ) )
     , exactTransitionBytes_( computeExactTransitionBytes( memoryBudget_ ) )
+    , mode_( preferCompressed ? Mode::CompressedExact : Mode::UncompressedExact )
 {
 }
 
@@ -89,14 +90,22 @@ void BoundedLinePositionStorage::transitionToSparse()
     const size_t initialCount = static_cast<size_t>( ( nbLines_.get() / nextStride ) + 1 );
     nextCheckpoints.reserve( std::min( maxCheckpoints_, std::max( initialCount, size_t{ 16 } ) ) );
     nextCheckpoints.push_back( 0_offset );
-    for ( uint64_t lineIdx = nextStride; lineIdx <= nbLines_.get(); lineIdx += nextStride ) {
-        nextCheckpoints.push_back( compressed_.at( LineNumber( lineIdx - 1 ) ) );
+    if ( mode_ == Mode::CompressedExact ) {
+        for ( uint64_t lineIdx = nextStride; lineIdx <= nbLines_.get(); lineIdx += nextStride ) {
+            nextCheckpoints.push_back( compressed_.at( LineNumber( lineIdx - 1 ) ) );
+        }
+        compressed_ = CompressedLinePositionStorage{};
+    }
+    else if ( mode_ == Mode::UncompressedExact ) {
+        for ( uint64_t lineIdx = nextStride; lineIdx <= nbLines_.get(); lineIdx += nextStride ) {
+            nextCheckpoints.push_back( uncompressed_[ static_cast<size_t>( lineIdx - 1 ) ] );
+        }
+        klogg::vector<OffsetInFile>{}.swap( uncompressed_ );
     }
 
     checkpoints_ = std::move( nextCheckpoints );
     stride_ = nextStride;
-    compressed_ = CompressedLinePositionStorage{};
-    sparse_ = true;
+    mode_ = Mode::Sparse;
 }
 
 void BoundedLinePositionStorage::append( OffsetInFile pos )
@@ -105,15 +114,53 @@ void BoundedLinePositionStorage::append( OffsetInFile pos )
         throw std::invalid_argument( "Line end offsets must be strictly increasing" );
     }
 
-    if ( !sparse_ ) {
+    if ( mode_ == Mode::CompressedExact ) {
+        const uint64_t indexInBlock = nbLines_.get() % CompressedBlockLines;
+        if ( indexInBlock == 0 ) {
+            compressedBlockFirstPos_ = pos;
+        }
+        else {
+            const auto delta = pos.get() - compressedBlockFirstPos_.get();
+            if ( delta < 0
+                 || static_cast<uint64_t>( delta )
+                        > static_cast<uint64_t>( std::numeric_limits<uint32_t>::max() ) ) {
+                // CompressedLinePositionStorage narrows per-block relative offsets
+                // to uint32_t; switch to full-width sparse checkpoints before overflow.
+                transitionToSparse();
+            }
+        }
+    }
+
+    if ( mode_ == Mode::CompressedExact ) {
         compressed_.append( pos );
         ++nbLines_;
         lastPos_ = pos;
-        if ( ( nbLines_.get() % ExactCheckInterval == 0 || exactTransitionBytes_ < 1024 )
+        if ( ( nbLines_.get() % CompressedBlockLines == 0 || exactTransitionBytes_ < 1024 )
              && compressed_.allocatedSize() > exactTransitionBytes_ ) {
             transitionToSparse();
         }
         return;
+    }
+
+    if ( mode_ == Mode::UncompressedExact ) {
+        if ( uncompressed_.size() >= maxCheckpoints_ ) {
+            transitionToSparse();
+        }
+        else {
+            if ( uncompressed_.size() == uncompressed_.capacity() ) {
+                const size_t doubled = uncompressed_.capacity() == 0
+                                           ? std::min<size_t>( 16, maxCheckpoints_ )
+                                           : ( uncompressed_.capacity() > maxCheckpoints_ / 2
+                                                   ? maxCheckpoints_
+                                                   : uncompressed_.capacity() * 2 );
+                uncompressed_.reserve(
+                    std::min( maxCheckpoints_, std::max( uncompressed_.size() + 1, doubled ) ) );
+            }
+            uncompressed_.push_back( pos );
+            ++nbLines_;
+            lastPos_ = pos;
+            return;
+        }
     }
 
     ++nbLines_;
@@ -135,10 +182,42 @@ void BoundedLinePositionStorage::appendList( const klogg::vector<OffsetInFile>& 
 
 size_t BoundedLinePositionStorage::allocatedSize() const noexcept
 {
-    if ( !sparse_ ) {
+    switch ( mode_ ) {
+    case Mode::CompressedExact:
         return compressed_.allocatedSize();
+    case Mode::UncompressedExact:
+        return uncompressed_.capacity() * sizeof( OffsetInFile );
+    case Mode::Sparse:
+        return checkpoints_.capacity() * sizeof( OffsetInFile );
     }
-    return checkpoints_.capacity() * sizeof( OffsetInFile );
+    return 0;
+}
+
+std::optional<OffsetInFile> BoundedLinePositionStorage::lineEndFromMetadata( LineNumber line ) const
+{
+    if ( line >= nbLines_ ) {
+        return std::nullopt;
+    }
+    if ( mode_ == Mode::CompressedExact ) {
+        return compressed_.at( line );
+    }
+    if ( mode_ == Mode::UncompressedExact ) {
+        return uncompressed_[ static_cast<size_t>( line.get() ) ];
+    }
+    if ( line.get() + 1 == nbLines_.get() ) {
+        return lastPos_;
+    }
+    if ( ( ( line.get() + 1 ) & ( stride_ - 1 ) ) == 0 ) {
+        const size_t cpIdx = static_cast<size_t>( ( line.get() + 1 ) / stride_ );
+        if ( cpIdx < checkpoints_.size() ) {
+            return checkpoints_[ cpIdx ];
+        }
+    }
+    klogg::vector<OffsetInFile> cached;
+    if ( lookupCache( line, 1_lcount, cached ) && !cached.empty() ) {
+        return cached.front();
+    }
+    return std::nullopt;
 }
 
 bool BoundedLinePositionStorage::lookupCache( LineNumber first, LinesCount count,
@@ -273,18 +352,8 @@ OffsetInFile BoundedLinePositionStorage::at( LineNumber line, const ByteReader& 
     if ( line >= nbLines_ ) {
         throw std::out_of_range( "Line number not in bounded storage" );
     }
-    if ( !sparse_ ) {
-        return compressed_.at( line );
-    }
-    if ( line.get() + 1 == nbLines_.get() ) {
-        return lastPos_;
-    }
-    // Check if the NEXT line is an exact checkpoint!
-    if ( ( ( line.get() + 1 ) & ( stride_ - 1 ) ) == 0 ) {
-        const size_t cpIdx = static_cast<size_t>( ( line.get() + 1 ) / stride_ );
-        if ( cpIdx < checkpoints_.size() ) {
-            return checkpoints_[ cpIdx ];
-        }
+    if ( const auto direct = lineEndFromMetadata( line ) ) {
+        return *direct;
     }
     const auto ends = range( line, 1_lcount, reader, encodingParams );
     return ends.front();
@@ -300,16 +369,18 @@ klogg::vector<OffsetInFile> BoundedLinePositionStorage::range(
     if ( count == 0_lcount ) {
         return {};
     }
-    if ( !sparse_ ) {
+    if ( mode_ == Mode::CompressedExact ) {
         return compressed_.range( first, count );
     }
-    if ( count == 1_lcount && first.get() + 1 == nbLines_.get() ) {
-        return { lastPos_ };
+    if ( mode_ == Mode::UncompressedExact ) {
+        const auto startIdx = static_cast<std::ptrdiff_t>( first.get() );
+        const auto endIdx = startIdx + static_cast<std::ptrdiff_t>( count.get() );
+        return klogg::vector<OffsetInFile>( uncompressed_.begin() + startIdx,
+                                            uncompressed_.begin() + endIdx );
     }
-    if ( count == 1_lcount && ( ( first.get() + 1 ) & ( stride_ - 1 ) ) == 0 ) {
-        const size_t cpIdx = static_cast<size_t>( ( first.get() + 1 ) / stride_ );
-        if ( cpIdx < checkpoints_.size() ) {
-            return { checkpoints_[ cpIdx ] };
+    if ( count == 1_lcount ) {
+        if ( const auto direct = lineEndFromMetadata( first ) ) {
+            return { *direct };
         }
     }
 

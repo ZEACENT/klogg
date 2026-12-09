@@ -1253,8 +1253,19 @@ int AbstractLogView::lineNumberToVerticalScroll( LineNumber line ) const
 
 LineNumber AbstractLogView::verticalScrollToLineNumber( int scrollPosition ) const
 {
+    if ( scrollPosition <= 0 ) {
+        return 0_lnum;
+    }
+    const int scrollMax = verticalScrollBar()->maximum();
+    if ( scrollMax == std::numeric_limits<int>::max() && scrollPosition >= scrollMax
+         && logicalScrollMax_ > 0 ) {
+        return LineNumber( logicalScrollMax_ );
+    }
     const auto scaled = static_cast<LineNumber::UnderlyingType>(
         std::round( static_cast<double>( scrollPosition ) / verticalScrollMultiplicator() ) );
+    if ( logicalScrollMax_ > 0 ) {
+        return LineNumber( std::min( scaled, logicalScrollMax_ ) );
+    }
     const auto nbLines = logData_->getNbLine().get();
     if ( nbLines == 0 ) {
         return 0_lnum;
@@ -1264,10 +1275,13 @@ LineNumber AbstractLogView::verticalScrollToLineNumber( int scrollPosition ) con
 
 double AbstractLogView::verticalScrollMultiplicator() const
 {
-    return verticalScrollBar()->maximum() < std::numeric_limits<int>::max()
-               ? 1.0
-               : static_cast<double>( std::numeric_limits<int>::max() )
-                     / static_cast<double>( logData_->getNbLine().get() );
+    const int scrollMax = verticalScrollBar()->maximum();
+    if ( scrollMax < std::numeric_limits<int>::max()
+         || logicalScrollMax_ <= static_cast<uint64_t>( scrollMax ) ) {
+        return 1.0;
+    }
+    return static_cast<double>( std::numeric_limits<int>::max() )
+           / static_cast<double>( logicalScrollMax_ );
 }
 
 void AbstractLogView::scrollContentsBy( int dx, int /*dy*/ )
@@ -3092,17 +3106,17 @@ void AbstractLogView::updateScrollBars()
     // step an empty range would leave the clipped rows unreachable).
     static constexpr uint64_t maxScrollBarRange
         = static_cast<uint64_t>( std::numeric_limits<int>::max() );
-    const auto wrapScrollMax = [totalLines]( const WrappedBottomFrame& frame ) {
-        uint64_t scrollMax = 0;
+    const auto wrapLogicalMax = [totalLines]( const WrappedBottomFrame& frame ) -> uint64_t {
         if ( totalLines > frame.frameLines ) {
-            scrollMax = ( totalLines - frame.frameLines ).get();
+            return ( totalLines - frame.frameLines ).get();
         }
-        else if ( frame.contentOverflows ) {
-            scrollMax = 1;
+        if ( frame.contentOverflows ) {
+            return 1;
         }
-        return static_cast<int>( std::min( scrollMax, maxScrollBarRange ) );
+        return 0;
     };
 
+    uint64_t logicalMax = 0;
     int scrollMax = 0;
     if ( useTextWrap_ && leftMarginPx_ > 0 ) {
         // Wrap mode: the range reflects the WRAPPED document height, not the
@@ -3115,7 +3129,9 @@ void AbstractLogView::updateScrollBars()
         constexpr int maxIterations = 10;
         bool previousVisibility = scrollBarWasVisible;
 
-        scrollMax = wrapScrollMax( getWrappedBottomFrame() );
+        logicalMax = wrapLogicalMax( getWrappedBottomFrame() );
+        logicalScrollMax_ = logicalMax;
+        scrollMax = static_cast<int>( std::min( logicalMax, maxScrollBarRange ) );
 
         for ( int iteration = 0; iteration < maxIterations; ++iteration ) {
             // Set range to determine actual scrollbar visibility
@@ -3133,7 +3149,9 @@ void AbstractLogView::updateScrollBars()
             cachedVisibleColsValid_ = false;
 
             // Recalculate the bottom frame with correct scrollbar visibility
-            scrollMax = wrapScrollMax( getWrappedBottomFrame() );
+            logicalMax = wrapLogicalMax( getWrappedBottomFrame() );
+            logicalScrollMax_ = logicalMax;
+            scrollMax = static_cast<int>( std::min( logicalMax, maxScrollBarRange ) );
             previousVisibility = currentVisibility;
         }
     }
@@ -3144,11 +3162,9 @@ void AbstractLogView::updateScrollBars()
         // recomputes the real wrapped range after the first paint. The
         // subtraction must be done in SIGNED math: LinesCount is uint64_t, so
         // totalLines < visibleLines would underflow to a huge range.
-        const auto logicalMax
-            = static_cast<int64_t>( totalLines.get() ) - static_cast<int64_t>( visibleLines.get() );
-        scrollMax = static_cast<int>(
-            std::min( static_cast<uint64_t>( std::max<int64_t>( logicalMax, 0 ) ),
-                      maxScrollBarRange ) );
+        logicalMax = totalLines > visibleLines ? ( totalLines - visibleLines ).get() : 0;
+        logicalScrollMax_ = logicalMax;
+        scrollMax = static_cast<int>( std::min( logicalMax, maxScrollBarRange ) );
         verticalScrollBar()->setRange( 0, scrollMax );
         // Check if visibility changed after setting range
         if ( scrollBarWasVisible != verticalScrollBar()->isVisible() ) {
@@ -3156,8 +3172,9 @@ void AbstractLogView::updateScrollBars()
         }
     }
     else if ( totalLines >= visibleLines ) {
-        scrollMax = static_cast<int>(
-            std::min( ( totalLines - visibleLines ).get(), maxScrollBarRange ) );
+        logicalMax = ( totalLines - visibleLines ).get();
+        logicalScrollMax_ = logicalMax;
+        scrollMax = static_cast<int>( std::min( logicalMax, maxScrollBarRange ) );
         verticalScrollBar()->setRange( 0, scrollMax );
         // Check if visibility changed after setting range
         if ( scrollBarWasVisible != verticalScrollBar()->isVisible() ) {
@@ -3166,6 +3183,7 @@ void AbstractLogView::updateScrollBars()
     }
     else {
         // No scrolling needed - ensure range is (0,0)
+        logicalScrollMax_ = 0;
         verticalScrollBar()->setRange( 0, 0 );
         // Check if visibility changed after setting range to (0,0)
         if ( scrollBarWasVisible != verticalScrollBar()->isVisible() ) {

@@ -132,6 +132,12 @@ TEST_CASE( "PagedSearchResultSet spills cold incompressible chunks under budget 
         }
         REQUIRE( count == NumChunks * LinesPerChunk );
 
+        // Duplicate writes across every spilled chunk must keep resident memory bounded.
+        for ( uint64_t c = 0; c < NumChunks; ++c ) {
+            CHECK_FALSE( set.addChecked( c * ChunkSpan ) );
+            CHECK( set.residentBytes() <= opts.memoryBudget );
+        }
+
         // Union with another set preserves all elements.
         klogg::PagedSearchResultSet extra;
         extra.add( 1 );

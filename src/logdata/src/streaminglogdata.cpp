@@ -494,6 +494,12 @@ CaptureStore::AppendResult StreamingLogData::appendUtf8( const QByteArray& data 
         startOutputFlushTimer();
     }
 
+    // When rolling output is active, recover a deleted bound file before the
+    // incoming batch can trigger rotation and close the dead handle.
+    if ( rollingMaxFileSize_ > 0 && isOutputFileActive() ) {
+        ensureBoundOutputFile();
+    }
+
     const auto previousLineCount = captureStore_.lineCount();
 
 #ifdef KLOGG_PERF_MEASURE_STREAMING

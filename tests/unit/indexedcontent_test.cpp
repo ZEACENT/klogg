@@ -57,9 +57,10 @@ TEST_CASE( "File row snapshots own indexed text and its interpretation", "[index
         REQUIRE( snapshot->lineString( 1_lnum ) == QStringLiteral( "value" ) );
         REQUIRE( snapshot->row( 0_lnum ).sourceLineNumber == 1_lnum );
         REQUIRE( data.rowForIdentity( snapshot->row( 1_lnum ).identity ) == 1_lnum );
-        // Replace pathname via unlink + new file (logrotate semantics): the
-        // acquired handle stays bound to the original inode.
-        REQUIRE( QFile::remove( path ) );
+        // Replace pathname via rename + new file (logrotate semantics, safe on
+        // Windows where removing an open file leaves the path delete-pending).
+        const auto rotatedPath = temporary.filePath( QStringLiteral( "source.rotated.log" ) );
+        REQUIRE( QFile::rename( path, rotatedPath ) );
         writeContent( path, "other\nchanged" );
         data.setAnsiProcessingMode( AnsiProcessingMode::Plain );
         data.setPrefilter( {} );
@@ -81,7 +82,8 @@ TEST_CASE( "File presentation reads the indexed version until a replacement is i
     SafeQSignalSpy loaded{ &data, &SearchableLogData::loadingFinished };
     data.attachFile( path );
     REQUIRE( loaded.safeWait() );
-    REQUIRE( QFile::remove( path ) );
+    const auto rotatedPath = temporary.filePath( QStringLiteral( "source.rotated.log" ) );
+    REQUIRE( QFile::rename( path, rotatedPath ) );
     writeContent( path, "replaced\n" );
     REQUIRE( data.getLineString( 0_lnum ) == QStringLiteral( "original" ) );
     REQUIRE( data.getLinesRaw( 0_lnum, 1_lcount ).decodeLinesStrict().front()
@@ -324,7 +326,8 @@ TEST_CASE( "Indexer retains actual blocks across CRLF boundaries and a spilled u
     REQUIRE( snapshot->spillFileNamesForTesting().isEmpty() );
     REQUIRE( snapshot->residentBytes() <= 64 * 1024 );
     REQUIRE( snapshot->readBytes( firstBlockSize - 4, 8 ) == bytes.mid( firstBlockSize - 4, 8 ) );
-    REQUIRE( QFile::remove( path ) );
+    const auto rotatedPath = temporary.filePath( "large-source.rotated.log" );
+    REQUIRE( QFile::rename( path, rotatedPath ) );
     writeContent( path, "replacement" );
     data.reset();
     REQUIRE( snapshot->readBytes( contentSize - 8, 8 ) == "xxxxxxxx" );
@@ -352,9 +355,10 @@ TEST_CASE( "Indexer snapshots survive path replacement append and clear",
     REQUIRE( first->codecName() == "UTF-8" );
     REQUIRE( first->readBytes( 0, 11 ) == "first\r\ntail" );
 
-    SECTION( "path replacement via unlink never changes acquired inode content" )
+    SECTION( "path replacement via rename never changes acquired inode content" )
     {
-        REQUIRE( QFile::remove( path ) );
+        const auto rotatedPath = temporary.filePath( "source.rotated.log" );
+        REQUIRE( QFile::rename( path, rotatedPath ) );
         writeContent( path, "new path" );
         REQUIRE( first->readBytes( 0, 11 ) == "first\r\ntail" );
     }
@@ -376,7 +380,8 @@ TEST_CASE( "Indexer snapshots survive path replacement append and clear",
     }
     SECTION( "full reindex after path replacement creates a new incarnation without invalidating old lease" )
     {
-        REQUIRE( QFile::remove( path ) );
+        const auto rotatedPath = temporary.filePath( "source.reindexed.log" );
+        REQUIRE( QFile::rename( path, rotatedPath ) );
         writeContent( path, "new\n" );
         FullIndexOperation replacement( path, data, interrupted,
                                          QTextCodec::codecForName( "UTF-8" ) );

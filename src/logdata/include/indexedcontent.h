@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 
 #include "boundedlinestorage.h"
@@ -51,6 +52,10 @@ public:
     bool isFileBacked() const noexcept { return fileBacked_ != nullptr; }
     bool isSparseLineIndex() const noexcept;
     uint64_t lineIndexStride() const noexcept;
+    std::optional<klogg::platform::FileIdentity> fileIdentity() const;
+    // Returns the physical byte length of `line` only if determinable without
+    // scanning payload bytes. Returns nullopt for uncached cold sparse lines.
+    std::optional<uint64_t> lineBytesFromMetadata( LineNumber line ) const;
     // Explicitly materializes anonymous temporary files for named-file lifetime
     // tests. Normal snapshot reads never request or depend on spill filenames.
     QStringList spillFileNamesForTesting() const;
@@ -86,7 +91,9 @@ public:
     static IndexedContentBuilder createFileBacked(
         std::shared_ptr<klogg::platform::SharedReadOnlyHandle> handle,
         EncodingParameters encodingParams,
-        size_t lineIndexMemoryBudget = klogg::BoundedLinePositionStorage::DefaultMemoryBudget );
+        size_t lineIndexMemoryBudget = klogg::BoundedLinePositionStorage::DefaultMemoryBudget,
+        bool preferCompressed = true,
+        std::optional<klogg::platform::FileIdentity> fileIdentity = std::nullopt );
 
     void setEncodingParameters( const EncodingParameters& encodingParams );
     bool isFileBacked() const noexcept { return fileBacked_ != nullptr; }

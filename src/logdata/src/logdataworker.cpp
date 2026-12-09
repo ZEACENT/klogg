@@ -688,7 +688,14 @@ void IndexOperation::doIndex( QFile& file, OffsetInFile initialPosition,
                                                      : std::string{ "auto" } );
     }
 
-    if ( previousContent ) {
+    const auto currentIdentity = klogg::platform::fileIdentity( file );
+    const auto previousIdentity = previousContent ? previousContent->fileIdentity() : std::nullopt;
+    const bool canContinuePrevious
+        = previousContent
+          && !( previousContent->isFileBacked() && currentIdentity && previousIdentity
+                && *currentIdentity != *previousIdentity );
+
+    if ( canContinuePrevious ) {
         contentBuilder_ = std::make_unique<IndexedContentBuilder>( previousContent );
         if ( previousContent->byteSize() >= IndexingBlockSize ) {
             state.preserveExistingHeaderHash = true;
@@ -704,6 +711,19 @@ void IndexOperation::doIndex( QFile& file, OffsetInFile initialPosition,
         }
     }
     else {
+        if ( previousContent ) {
+            // The pathname now points to a different file object; restart from
+            // offset 0 on the newly opened handle instead of extending a stale
+            // handle's snapshot.
+            LOG_INFO << "Source file object changed; rebuilding index from offset 0";
+            state.pos = 0;
+            IndexingData::MutateAccessor scopedAccessor{ indexing_data_.get() };
+            const auto forced = scopedAccessor.getForcedEncoding();
+            scopedAccessor.clear( settings_ );
+            scopedAccessor.forceEncoding( forced );
+            state.fileTextCodec = forced;
+            state.encodingGuess = nullptr;
+        }
         QString handleError;
         auto readHandle = klogg::platform::SharedReadOnlyHandle::duplicateFrom( file, &handleError );
         if ( !readHandle ) {
@@ -714,7 +734,9 @@ void IndexOperation::doIndex( QFile& file, OffsetInFile initialPosition,
             = state.fileTextCodec ? EncodingParameters( state.fileTextCodec ) : EncodingParameters{};
         contentBuilder_ = std::make_unique<IndexedContentBuilder>(
             IndexedContentBuilder::createFileBacked( std::move( readHandle ), initialParams,
-                                                     settings_.lineIndexMemoryBudget ) );
+                                                     settings_.lineIndexMemoryBudget,
+                                                     settings_.compressedIndex,
+                                                     currentIdentity ) );
     }
 
     const auto prefetchBufferSize = settings_.prefetchBlockCount;
@@ -997,7 +1019,13 @@ OperationResult CheckFileChangesOperation::run()
 MonitoredFileStatus CheckFileChangesOperation::doCheckFileChanges()
 {
     QFileInfo info( fileName_ );
-    const auto indexedHash = IndexingData::ConstAccessor{ indexing_data_.get() }.getHash();
+    IndexedHash indexedHash;
+    IndexedContentSnapshot::Ptr previousSnapshot;
+    {
+        IndexingData::ConstAccessor accessor{ indexing_data_.get() };
+        indexedHash = accessor.getHash();
+        previousSnapshot = accessor.getContentSnapshot();
+    }
     const auto realFileSize = info.size();
 
     if ( realFileSize == 0 || realFileSize < indexedHash.size ) {
@@ -1014,6 +1042,15 @@ MonitoredFileStatus CheckFileChangesOperation::doCheckFileChanges()
         if ( !file.isOpen() && !file.open( QIODevice::ReadOnly ) ) {
             LOG_INFO << "File failed to open";
             return MonitoredFileStatus::Truncated;
+        }
+
+        if ( previousSnapshot && previousSnapshot->isFileBacked() ) {
+            const auto previousId = previousSnapshot->fileIdentity();
+            const auto currentId = klogg::platform::fileIdentity( file );
+            if ( previousId && currentId && *previousId != *currentId ) {
+                LOG_INFO << "File object replaced on disk";
+                return MonitoredFileStatus::Truncated;
+            }
         }
 
         const auto getDigest = [ &file, &buffer ]( const qint64 indexedSize ) {

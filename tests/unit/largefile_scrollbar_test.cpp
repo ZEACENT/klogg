@@ -59,6 +59,7 @@ class HugeScrollLogView final : public AbstractLogView {
     using AbstractLogView::AbstractLogView;
 
     QScrollBar* vScrollBar() const { return verticalScrollBar(); }
+    LineNumber topLine() const { return getTopLine(); }
 
   protected:
     AbstractLogData::LineType lineType( LineNumber ) const override
@@ -68,7 +69,7 @@ class HugeScrollLogView final : public AbstractLogView {
 };
 } // namespace
 
-TEST_CASE( "AbstractLogView clamps vertical scrollbar range to INT_MAX for >2^32 line files",
+TEST_CASE( "AbstractLogView clamps vertical scrollbar range to INT_MAX and maps bottom to last viewport",
            "[large-file-scrollbar]" )
 {
     constexpr uint64_t WeakpassLines = 8'440'000'000ULL;
@@ -76,11 +77,21 @@ TEST_CASE( "AbstractLogView clamps vertical scrollbar range to INT_MAX for >2^32
     QuickFindPattern pattern;
     HugeScrollLogView view{ &data, &pattern };
     view.resize( 800, 600 );
+    view.show();
     view.updateData();
 
     REQUIRE( view.vScrollBar()->maximum() == std::numeric_limits<int>::max() );
+
+    const auto visible = static_cast<uint64_t>( view.vScrollBar()->pageStep() );
+    REQUIRE( visible > 1 );
+    view.vScrollBar()->setValue( std::numeric_limits<int>::max() );
+    CHECK( view.topLine().get() == WeakpassLines - visible );
+    CHECK( view.topLine().get() < WeakpassLines - 1 );
 
     view.textWrapSet( true );
     view.updateData();
     REQUIRE( view.vScrollBar()->maximum() == std::numeric_limits<int>::max() );
+    view.vScrollBar()->setValue( 0 );
+    view.vScrollBar()->setValue( std::numeric_limits<int>::max() );
+    CHECK( view.topLine().get() == WeakpassLines - visible );
 }

@@ -348,6 +348,7 @@ struct PagedSearchResultSet::Impl {
                 if ( spilledCount > 0 ) {
                     --spilledCount;
                 }
+                enforceBudgetLocked( key, true );
             }
             else {
                 entry.resident = std::make_shared<ResidentChunk>();

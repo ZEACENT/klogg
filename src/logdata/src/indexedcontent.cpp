@@ -165,10 +165,13 @@ private:
 class FileBackedIndexedStorage {
 public:
     FileBackedIndexedStorage( std::shared_ptr<klogg::platform::SharedReadOnlyHandle> handle,
-                              EncodingParameters encodingParams, size_t lineIndexMemoryBudget )
+                              EncodingParameters encodingParams, size_t lineIndexMemoryBudget,
+                              bool preferCompressed,
+                              std::optional<klogg::platform::FileIdentity> fileIdentity )
         : handle_( std::move( handle ) )
         , encodingParams_( encodingParams )
-        , lineIndex_( lineIndexMemoryBudget )
+        , lineIndex_( lineIndexMemoryBudget, preferCompressed )
+        , fileIdentity_( fileIdentity )
         , identity_( nextContentIdentity.fetch_add( 1, std::memory_order_relaxed ) )
     {
         if ( !handle_ || !handle_->isValid() ) {
@@ -177,6 +180,10 @@ public:
     }
 
     uint64_t identity() const noexcept { return identity_; }
+    std::optional<klogg::platform::FileIdentity> fileIdentity() const noexcept
+    {
+        return fileIdentity_;
+    }
 
     void setEncodingParameters( const EncodingParameters& encodingParams )
     {
@@ -234,6 +241,12 @@ public:
         return lineIndex_.stride();
     }
 
+    std::optional<OffsetInFile> lineEndFromMetadata( LineNumber line ) const
+    {
+        const std::lock_guard<std::mutex> lock( mutex_ );
+        return lineIndex_.lineEndFromMetadata( line );
+    }
+
     OffsetInFile lineEnd( LineNumber line ) const
     {
         const std::lock_guard<std::mutex> lock( mutex_ );
@@ -287,6 +300,7 @@ private:
     std::shared_ptr<klogg::platform::SharedReadOnlyHandle> handle_;
     EncodingParameters encodingParams_;
     klogg::BoundedLinePositionStorage lineIndex_;
+    std::optional<klogg::platform::FileIdentity> fileIdentity_;
     uint64_t identity_;
     qint64 byteSize_{ 0 };
 };
@@ -379,6 +393,44 @@ uint64_t IndexedContentSnapshot::lineIndexStride() const noexcept
     return fileBacked_ ? fileBacked_->stride() : 1;
 }
 
+std::optional<klogg::platform::FileIdentity> IndexedContentSnapshot::fileIdentity() const
+{
+    return fileBacked_ ? fileBacked_->fileIdentity() : std::nullopt;
+}
+
+std::optional<uint64_t> IndexedContentSnapshot::lineBytesFromMetadata( LineNumber line ) const
+{
+    if ( line.get() >= lineCount().get() ) {
+        throw IndexedContentError( "Line is outside indexed content snapshot" );
+    }
+    const auto resolveEnd = [ this ]( LineNumber target ) -> std::optional<qint64> {
+        if ( target.get() == completeLines_.get() ) {
+            return byteSize_;
+        }
+        if ( fileBacked_ ) {
+            const auto meta = fileBacked_->lineEndFromMetadata( target );
+            if ( !meta ) {
+                return std::nullopt;
+            }
+            return std::min<qint64>( meta->get(), byteSize_ );
+        }
+        return std::min<qint64>( lineEnd( target ).get(), byteSize_ );
+    };
+
+    const auto start = line == 0_lnum ? std::optional<qint64>{ 0 } : resolveEnd( line - 1_lcount );
+    if ( !start ) {
+        return std::nullopt;
+    }
+    const auto end = resolveEnd( line );
+    if ( !end ) {
+        return std::nullopt;
+    }
+    if ( *start < 0 || *end < *start ) {
+        throw IndexedContentError( "Snapshot record extent is invalid" );
+    }
+    return static_cast<uint64_t>( *end - *start );
+}
+
 QStringList IndexedContentSnapshot::spillFileNamesForTesting() const
 {
     if ( fileBacked_ ) {
@@ -425,11 +477,13 @@ IndexedContentBuilder::IndexedContentBuilder( const IndexedContentSnapshot::Ptr&
 
 IndexedContentBuilder IndexedContentBuilder::createFileBacked(
     std::shared_ptr<klogg::platform::SharedReadOnlyHandle> handle,
-    EncodingParameters encodingParams, size_t lineIndexMemoryBudget )
+    EncodingParameters encodingParams, size_t lineIndexMemoryBudget, bool preferCompressed,
+    std::optional<klogg::platform::FileIdentity> fileIdentity )
 {
     IndexedContentBuilder builder( FileBackedTag{} );
     builder.fileBacked_ = std::make_shared<FileBackedIndexedStorage>(
-        std::move( handle ), encodingParams, lineIndexMemoryBudget );
+        std::move( handle ), encodingParams, lineIndexMemoryBudget, preferCompressed,
+        fileIdentity );
     return builder;
 }
 

@@ -3506,3 +3506,41 @@ TEST_CASE( "StreamingLogData reports degradation when a deleted bound output can
     CHECK( logData.captureOutputError() == CaptureOutputError::Open );
     CHECK_FALSE( logData.hasActiveOutputBinding( outputPath, ansiMode ) );
 }
+
+TEST_CASE( "StreamingLogData recovers deleted rolling output before an append triggers rotation",
+           "[streaming][capture-output][output-deleted-recovery]" )
+{
+    const auto ansiMode = GENERATE( LiveLogSaveAnsiMode::Strip, LiveLogSaveAnsiMode::Preserve );
+
+    QTemporaryDir tempDir;
+    REQUIRE( tempDir.isValid() );
+
+    StreamingLogData logData( makeCaptureId(), tempDir.path() );
+    if ( StreamingLogDataTimerTestAccess::pending( logData ) ) {
+        StreamingLogDataTimerTestAccess::deliver( logData );
+    }
+
+    const auto outputPath = tempDir.filePath( QStringLiteral( "rolling.log" ) );
+    CaptureStore::Limits limits;
+    limits.rollingMaxFileSize = 10;
+    limits.rollingBackupCount = 2;
+    logData.setCaptureLimits( limits );
+    REQUIRE( logData.bindOutputFile( outputPath, ansiMode ) );
+    logData.appendUtf8( QByteArrayLiteral( "aaaa\n" ) );
+    REQUIRE( QFileInfo::exists( outputPath ) );
+
+    if ( !QFile::remove( outputPath ) ) {
+        SUCCEED( "Platform does not allow unlinking an open rolling file" );
+        return;
+    }
+    REQUIRE_FALSE( QFileInfo::exists( outputPath ) );
+
+    // Append enough bytes to exceed the 10-byte rolling limit BEFORE any flush
+    // timer fires; recovery must recreate the file before rotation runs.
+    logData.appendUtf8( QByteArrayLiteral( "bbbbbb\n" ) );
+    logData.finishInput();
+
+    CHECK( QFileInfo::exists( outputPath ) );
+    CHECK( logData.hasActiveOutputBinding( outputPath, ansiMode ) );
+    CHECK_FALSE( logData.captureOutputError().has_value() );
+}

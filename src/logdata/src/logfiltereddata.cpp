@@ -1564,10 +1564,24 @@ LineLength LogFilteredData::doGetMaxLength() const
         result = qMax( result, *maxLengthContext_ );
     }
 
-    // The source's indexed max length is already an upper bound on every
-    // visible match, mark, and context line, keeping large result sets O(1).
+    // The source's indexed max length bounds single-/two-byte encodings directly;
+    // for 4-byte encodings (UTF-32), a supplementary code point indexes as 1
+    // unit but decodes into 2 UTF-16 code units in QString.
     if ( sourceLogData_ ) {
-        result = qMax( result, sourceLogData_->getMaxLength() );
+        auto sourceBound = sourceLogData_->getMaxLength();
+        if ( ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 )
+             && contextLinesList_.cardinality() > 4096 ) {
+            if ( const auto* codec = sourceLogData_->getDisplayEncoding() ) {
+                if ( EncodingParameters( codec ).lineFeedWidth == 4 ) {
+                    const auto maxAllowed = std::numeric_limits<LineLength::UnderlyingType>::max();
+                    const auto doubled = sourceBound.get() > maxAllowed / 2
+                                             ? maxAllowed
+                                             : sourceBound.get() * 2;
+                    sourceBound = LineLength( doubled );
+                }
+            }
+        }
+        result = qMax( result, sourceBound );
     }
     return result;
 }

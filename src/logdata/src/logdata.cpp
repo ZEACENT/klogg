@@ -76,10 +76,7 @@ class IndexedReadSnapshot final : public SearchableLogData::ReadSnapshot {
     std::optional<uint64_t> sourceBytesForLine( LineNumber index ) const override
     {
         if ( index >= lineCount() ) throw klogg::SnapshotError( "Snapshot row is out of bounds" );
-        const auto start = index == 0_lnum ? 0 : content_->lineEnd( index - 1_lcount ).get();
-        const auto end = std::min<qint64>( content_->lineEnd( index ).get(), byteSize() );
-        if ( start < 0 || end < start ) throw klogg::SnapshotError( "Snapshot record extent is invalid" );
-        return static_cast<uint64_t>( end - start );
+        return content_->lineBytesFromMetadata( index );
     }
     std::optional<CacheKey> cacheKey() const override
     {

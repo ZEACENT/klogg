@@ -196,7 +196,100 @@ TEST_CASE( "FullIndexOperation and PartialIndexOperation work seamlessly in spar
     // Old snapshot keeps its frozen cutoff.
     CHECK( readLineText( first, LineNumber( InitialLines ) ) == "unterminated-tail" );
 
-    // POSIX rename/unlink logrotate: acquired handle remains readable.
-    REQUIRE( QFile::remove( path ) );
+    // Rename/logrotate: acquired handle remains readable on both POSIX and Windows.
+    const auto rotatedPath = temporary.filePath( "sparse-indexed.rotated.log" );
+    REQUIRE( QFile::rename( path, rotatedPath ) );
     CHECK( readLineText( second, LineNumber( InitialLines + 500 ) ) == "extra-499\n" );
+}
+
+TEST_CASE( "BoundedLinePositionStorage transitions before 32-bit compressed block delta overflow",
+           "[bounded-line-storage][large-file-index]" )
+{
+    // 128 lines of 40 MiB each exceed uint32_t relative offset (~4.29 GiB) at line 108.
+    klogg::BoundedLinePositionStorage storage( 16 * 1024 * 1024, true );
+    constexpr qint64 HugeLineBytes = qint64{ 40 } * 1024 * 1024;
+    for ( int i = 1; i <= 128; ++i ) {
+        REQUIRE_NOTHROW( storage.append( OffsetInFile( HugeLineBytes * i ) ) );
+    }
+    CHECK( storage.isSparse() );
+    CHECK( storage.size() == 128_lcount );
+    CHECK( storage.lastCompleteEnd() == OffsetInFile( HugeLineBytes * 128 ) );
+}
+
+TEST_CASE( "BoundedLinePositionStorage honors preferCompressed=false within budget then transitions to sparse",
+           "[bounded-line-storage][large-file-index]" )
+{
+    constexpr size_t BudgetBytes = 512; // 64 uncompressed entries
+    klogg::BoundedLinePositionStorage storage( BudgetBytes, false );
+    for ( qint64 i = 1; i <= 32; ++i ) {
+        storage.append( OffsetInFile( i * 10 ) );
+    }
+    CHECK_FALSE( storage.isSparse() );
+    CHECK_FALSE( storage.isCompressedExact() );
+    CHECK( storage.lineEndFromMetadata( 15_lnum ) == OffsetInFile( 160 ) );
+
+    for ( qint64 i = 33; i <= 500; ++i ) {
+        storage.append( OffsetInFile( i * 10 ) );
+        REQUIRE( storage.allocatedSize() <= BudgetBytes );
+    }
+    CHECK( storage.isSparse() );
+    CHECK( storage.size() == 500_lcount );
+}
+
+TEST_CASE( "Cold sparse index metadata admission never scans payload bytes",
+           "[bounded-line-storage][large-file-index]" )
+{
+    klogg::BoundedLinePositionStorage storage( 256, true );
+    for ( qint64 i = 1; i <= 1000; ++i ) {
+        storage.append( OffsetInFile( i * 16 ) );
+    }
+    REQUIRE( storage.isSparse() );
+    REQUIRE( storage.stride() >= 2 );
+    // Line 0 is neither a checkpoint boundary nor cached -> nullopt (zero I/O).
+    CHECK_FALSE( storage.lineEndFromMetadata( 0_lnum ).has_value() );
+    // The final complete line is directly known from metadata without I/O.
+    CHECK( storage.lineEndFromMetadata( 999_lnum ) == OffsetInFile( 16000 ) );
+}
+
+TEST_CASE( "PartialIndexOperation and CheckFileChangesOperation detect replaced file object with matching prefix",
+           "[bounded-line-storage][large-file-index][indexedcontent]" )
+{
+    QTemporaryDir temporary;
+    REQUIRE( temporary.isValid() );
+    const auto path = temporary.filePath( "prefix-replaced.log" );
+    const auto rotatedPath = temporary.filePath( "prefix-replaced.old.log" );
+    writeFileBytes( path, "head\n" );
+
+    auto data = std::make_shared<IndexingData>();
+    AtomicFlag interrupted;
+    interrupted.clear();
+    {
+        FullIndexOperation full( path, data, interrupted, QTextCodec::codecForName( "UTF-8" ) );
+        REQUIRE( std::get<bool>( full.run() ) );
+    }
+    const auto first = IndexingData::ConstAccessor{ data.get() }.getContentSnapshot();
+    REQUIRE( first );
+    CHECK( first->readBytes( 0, 5 ) == "head\n" );
+
+    // Replace with a distinct file object whose prefix matches "head\n" plus a new line.
+    REQUIRE( QFile::rename( path, rotatedPath ) );
+    writeFileBytes( path, "head\nnew\n" );
+
+    {
+        CheckFileChangesOperation check( path, data, interrupted );
+        const auto status = std::get<MonitoredFileStatus>( check.run() );
+        CHECK( status == MonitoredFileStatus::Truncated );
+    }
+
+    // Even if PartialIndexOperation is invoked directly, it must rebuild on the new file object.
+    {
+        PartialIndexOperation partial( path, data, interrupted );
+        REQUIRE( std::get<bool>( partial.run() ) );
+    }
+    const auto second = IndexingData::ConstAccessor{ data.get() }.getContentSnapshot();
+    REQUIRE( second );
+    CHECK( second->incarnation() != first->incarnation() );
+    CHECK( second->lineCount() == 2_lcount );
+    CHECK( second->readBytes( 0, 9 ) == "head\nnew\n" );
+    CHECK( first->readBytes( 0, 5 ) == "head\n" );
 }
