@@ -342,7 +342,7 @@ class LogFilteredData : public AbstractLogData, public klogg::ReviewMarksOwner {
     // Build list of lines including context lines
     // Returns a vector of line numbers in display order (with context lines)
     void rebuildContextLinesList() const;
-    static klogg::vector<LineNumber> buildContextLines(
+    static SearchResultArray buildContextLines(
         const SearchResultArray& matches, const SearchResultArray& marks, Visibility visibility,
         int before, int after, LinesCount totalLines );
 
@@ -380,8 +380,8 @@ class LogFilteredData : public AbstractLogData, public klogg::ReviewMarksOwner {
     int contextLinesBefore_ = 0;
     int contextLinesAfter_ = 0;
 
-    // Cached list of line numbers including context lines (mutable for lazy evaluation)
-    mutable klogg::vector<LineNumber> contextLinesList_;
+    // Cached compressed bitmap of line numbers including context lines (mutable for lazy evaluation)
+    mutable SearchResultArray contextLinesList_;
     mutable bool contextLinesListValid_ = false;
     // Widths can require decoding; row membership/count queries must not.
     mutable std::optional<LineLength> maxLengthContext_;

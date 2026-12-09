@@ -57,6 +57,9 @@ TEST_CASE( "File row snapshots own indexed text and its interpretation", "[index
         REQUIRE( snapshot->lineString( 1_lnum ) == QStringLiteral( "value" ) );
         REQUIRE( snapshot->row( 0_lnum ).sourceLineNumber == 1_lnum );
         REQUIRE( data.rowForIdentity( snapshot->row( 1_lnum ).identity ) == 1_lnum );
+        // Replace pathname via unlink + new file (logrotate semantics): the
+        // acquired handle stays bound to the original inode.
+        REQUIRE( QFile::remove( path ) );
         writeContent( path, "other\nchanged" );
         data.setAnsiProcessingMode( AnsiProcessingMode::Plain );
         data.setPrefilter( {} );
@@ -78,6 +81,7 @@ TEST_CASE( "File presentation reads the indexed version until a replacement is i
     SafeQSignalSpy loaded{ &data, &SearchableLogData::loadingFinished };
     data.attachFile( path );
     REQUIRE( loaded.safeWait() );
+    REQUIRE( QFile::remove( path ) );
     writeContent( path, "replaced\n" );
     REQUIRE( data.getLineString( 0_lnum ) == QStringLiteral( "original" ) );
     REQUIRE( data.getLinesRaw( 0_lnum, 1_lcount ).decodeLinesStrict().front()
@@ -317,8 +321,10 @@ TEST_CASE( "Indexer retains actual blocks across CRLF boundaries and a spilled u
     REQUIRE( snapshot->lineCount() == 2_lcount );
     REQUIRE( snapshot->lineEnd( 0_lnum ) == OffsetInFile( firstBlockSize + 1 ) );
     REQUIRE( snapshot->lineEnd( 1_lnum ) == OffsetInFile( contentSize + 1 ) );
-    REQUIRE( snapshot->residentBytes() <= 9 * 1024 * 1024 );
+    REQUIRE( snapshot->spillFileNamesForTesting().isEmpty() );
+    REQUIRE( snapshot->residentBytes() <= 64 * 1024 );
     REQUIRE( snapshot->readBytes( firstBlockSize - 4, 8 ) == bytes.mid( firstBlockSize - 4, 8 ) );
+    REQUIRE( QFile::remove( path ) );
     writeContent( path, "replacement" );
     data.reset();
     REQUIRE( snapshot->readBytes( contentSize - 8, 8 ) == "xxxxxxxx" );
@@ -326,7 +332,7 @@ TEST_CASE( "Indexer retains actual blocks across CRLF boundaries and a spilled u
     REQUIRE_THROWS_AS( snapshot->readBytes( contentSize, 1 ), IndexedContentError );
 }
 
-TEST_CASE( "Indexer snapshots survive rewrites replacement append and clear",
+TEST_CASE( "Indexer snapshots survive path replacement append and clear",
            "[indexedcontent][indexing]" )
 {
     QTemporaryDir temporary;
@@ -346,10 +352,8 @@ TEST_CASE( "Indexer snapshots survive rewrites replacement append and clear",
     REQUIRE( first->codecName() == "UTF-8" );
     REQUIRE( first->readBytes( 0, 11 ) == "first\r\ntail" );
 
-    SECTION( "same-size rewrite and path replacement never change retained content" )
+    SECTION( "path replacement via unlink never changes acquired inode content" )
     {
-        writeContent( path, "other\r\ntext" );
-        REQUIRE( first->readBytes( 0, 11 ) == "first\r\ntail" );
         REQUIRE( QFile::remove( path ) );
         writeContent( path, "new path" );
         REQUIRE( first->readBytes( 0, 11 ) == "first\r\ntail" );
@@ -370,8 +374,9 @@ TEST_CASE( "Indexer snapshots survive rewrites replacement append and clear",
         REQUIRE( first->lineEnd( 1_lnum ) == 12_offset );
         REQUIRE( first->readBytes( 0, 11 ) == "first\r\ntail" );
     }
-    SECTION( "full reindex replaces source incarnation without invalidating the old lease" )
+    SECTION( "full reindex after path replacement creates a new incarnation without invalidating old lease" )
     {
+        REQUIRE( QFile::remove( path ) );
         writeContent( path, "new\n" );
         FullIndexOperation replacement( path, data, interrupted,
                                          QTextCodec::codecForName( "UTF-8" ) );
@@ -385,4 +390,31 @@ TEST_CASE( "Indexer snapshots survive rewrites replacement append and clear",
     REQUIRE_FALSE( indexedSnapshot( data ) );
     data.reset();
     REQUIRE( first->readBytes( 0, 11 ) == "first\r\ntail" );
+}
+
+TEST_CASE( "Single-file indexing above 8 MiB creates zero spill files and keeps resident bytes O(1)",
+           "[indexedcontent][large-file-zero-spill]" )
+{
+    QTemporaryDir temporary;
+    REQUIRE( temporary.isValid() );
+    const auto path = temporary.filePath( "large-zero-spill.log" );
+    constexpr int contentSize = 9 * 1024 * 1024;
+    QByteArray bytes( contentSize, 'a' );
+    for ( int pos = 99; pos < contentSize; pos += 100 ) {
+        bytes[ pos ] = '\n';
+    }
+    writeContent( path, bytes );
+    auto data = std::make_shared<IndexingData>();
+    AtomicFlag interrupted;
+    interrupted.clear();
+    {
+        FullIndexOperation full( path, data, interrupted, QTextCodec::codecForName( "UTF-8" ) );
+        REQUIRE( std::get<bool>( full.run() ) );
+    }
+    const auto snapshot = indexedSnapshot( data );
+    REQUIRE( snapshot );
+    CHECK( snapshot->byteSize() == contentSize );
+    CHECK( snapshot->spillFileNamesForTesting().isEmpty() );
+    CHECK( snapshot->residentBytes() <= 512 * 1024 );
+    CHECK( snapshot->readBytes( contentSize - 10, 10 ) == bytes.right( 10 ) );
 }

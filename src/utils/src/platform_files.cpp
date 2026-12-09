@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <system_error>
 #include <vector>
 
@@ -711,6 +712,187 @@ bool ownerOnlyAccessIsEnforced( const QString& path )
         return ( status.st_mode & 0777 ) == 0600;
     }
     return false;
+#endif
+}
+
+struct SharedReadOnlyHandle::Impl {
+#if defined( Q_OS_WIN )
+    mutable std::mutex readMutex;
+    HANDLE handle{ INVALID_HANDLE_VALUE };
+    ~Impl()
+    {
+        if ( handle != INVALID_HANDLE_VALUE ) {
+            CloseHandle( handle );
+        }
+    }
+#else
+    int fd{ -1 };
+    ~Impl()
+    {
+        if ( fd >= 0 ) {
+            ::close( fd );
+        }
+    }
+#endif
+};
+
+SharedReadOnlyHandle::SharedReadOnlyHandle( std::unique_ptr<Impl> impl ) noexcept
+    : impl_( std::move( impl ) )
+{
+}
+
+SharedReadOnlyHandle::~SharedReadOnlyHandle() = default;
+
+bool SharedReadOnlyHandle::isValid() const noexcept
+{
+    if ( !impl_ ) {
+        return false;
+    }
+#if defined( Q_OS_WIN )
+    return impl_->handle != INVALID_HANDLE_VALUE;
+#else
+    return impl_->fd >= 0;
+#endif
+}
+
+std::shared_ptr<SharedReadOnlyHandle> SharedReadOnlyHandle::duplicateFrom( const QFileDevice& file,
+                                                                           QString* error )
+{
+    const int sourceFd = file.handle();
+    if ( sourceFd < 0 ) {
+        if ( error ) {
+            *error = QStringLiteral( "Source file handle is not open" );
+        }
+        return nullptr;
+    }
+
+#if defined( Q_OS_WIN )
+    const auto osHandle = _get_osfhandle( sourceFd );
+    if ( osHandle == -1 ) {
+        if ( error ) {
+            *error = QStringLiteral( "Cannot resolve native Windows handle" );
+        }
+        return nullptr;
+    }
+    HANDLE nativeSource = reinterpret_cast<HANDLE>( osHandle );
+    HANDLE cloned = ReOpenFile( nativeSource, GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0 );
+    if ( cloned == INVALID_HANDLE_VALUE ) {
+        if ( !DuplicateHandle( GetCurrentProcess(), nativeSource, GetCurrentProcess(), &cloned,
+                               GENERIC_READ, FALSE, 0 ) ) {
+            if ( error ) {
+                *error = QString::fromStdString(
+                    std::system_category().message( static_cast<int>( GetLastError() ) ) );
+            }
+            return nullptr;
+        }
+    }
+    auto impl = std::make_unique<Impl>();
+    impl->handle = cloned;
+    return std::shared_ptr<SharedReadOnlyHandle>( new SharedReadOnlyHandle( std::move( impl ) ) );
+#else
+    int clonedFd = -1;
+#if defined( F_DUPFD_CLOEXEC )
+    clonedFd = ::fcntl( sourceFd, F_DUPFD_CLOEXEC, 0 );
+#else
+    clonedFd = ::dup( sourceFd );
+    if ( clonedFd >= 0 ) {
+        ::fcntl( clonedFd, F_SETFD, FD_CLOEXEC );
+    }
+#endif
+    if ( clonedFd < 0 ) {
+        if ( error ) {
+            *error = QString::fromStdString( std::generic_category().message( errno ) );
+        }
+        return nullptr;
+    }
+    auto impl = std::make_unique<Impl>();
+    impl->fd = clonedFd;
+    return std::shared_ptr<SharedReadOnlyHandle>( new SharedReadOnlyHandle( std::move( impl ) ) );
+#endif
+}
+
+qint64 SharedReadOnlyHandle::readAt( qint64 offset, char* buffer, qint64 maxLength,
+                                     QString* error ) const
+{
+    if ( !isValid() || offset < 0 || maxLength < 0 || ( maxLength > 0 && !buffer ) ) {
+        if ( error ) {
+            *error = QStringLiteral( "Invalid positional read arguments" );
+        }
+        return -1;
+    }
+    if ( maxLength == 0 ) {
+        return 0;
+    }
+
+#if defined( Q_OS_WIN )
+    const std::lock_guard<std::mutex> lock( impl_->readMutex );
+    qint64 totalRead = 0;
+    while ( totalRead < maxLength ) {
+        LARGE_INTEGER targetPos{};
+        targetPos.QuadPart = offset + totalRead;
+        if ( !SetFilePointerEx( impl_->handle, targetPos, nullptr, FILE_BEGIN ) ) {
+            if ( error ) {
+                *error = QString::fromStdString(
+                    std::system_category().message( static_cast<int>( GetLastError() ) ) );
+            }
+            return -1;
+        }
+        const auto remaining = maxLength - totalRead;
+        const auto chunk = static_cast<DWORD>(
+            std::min<qint64>( remaining, std::numeric_limits<DWORD>::max() ) );
+        DWORD bytesRead = 0;
+        if ( !ReadFile( impl_->handle, buffer + totalRead, chunk, &bytesRead, nullptr ) ) {
+            if ( error ) {
+                *error = QString::fromStdString(
+                    std::system_category().message( static_cast<int>( GetLastError() ) ) );
+            }
+            return -1;
+        }
+        if ( bytesRead == 0 ) {
+            break;
+        }
+        totalRead += static_cast<qint64>( bytesRead );
+    }
+    return totalRead;
+#else
+    qint64 totalRead = 0;
+    while ( totalRead < maxLength ) {
+        const auto remaining = maxLength - totalRead;
+        const auto chunk = static_cast<size_t>(
+            std::min<qint64>( remaining, static_cast<qint64>( std::numeric_limits<int>::max() ) ) );
+        const auto ret = ::pread( impl_->fd, buffer + totalRead, chunk,
+                                  static_cast<off_t>( offset + totalRead ) );
+        if ( ret < 0 ) {
+            if ( errno == EINTR ) {
+                continue;
+            }
+            if ( error ) {
+                *error = QString::fromStdString( std::generic_category().message( errno ) );
+            }
+            return -1;
+        }
+        if ( ret == 0 ) {
+            break;
+        }
+        totalRead += static_cast<qint64>( ret );
+    }
+    return totalRead;
+#endif
+}
+
+void adviseDontNeed( const QFileDevice& file, qint64 offset, qint64 length ) noexcept
+{
+#if defined( Q_OS_LINUX )
+    const int fd = file.handle();
+    if ( fd >= 0 && offset >= 0 && length > 0 ) {
+        (void)::posix_fadvise( fd, static_cast<off_t>( offset ), static_cast<off_t>( length ),
+                               POSIX_FADV_DONTNEED );
+    }
+#else
+    Q_UNUSED( file );
+    Q_UNUSED( offset );
+    Q_UNUSED( length );
 #endif
 }
 

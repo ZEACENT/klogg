@@ -4,6 +4,7 @@ add_library(
   ${CMAKE_CURRENT_SOURCE_DIR}/include/taskschedulerlifetime.h
   ${CMAKE_CURRENT_SOURCE_DIR}/src/taskschedulerlifetime.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/include/ansicolorprocessor.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/include/boundedlinestorage.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/capturestore.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/concatenatedlogdata.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/compressedlinestorage.h
@@ -32,6 +33,7 @@ add_library(
   ${CMAKE_CURRENT_SOURCE_DIR}/include/logdataworker.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/logfiltereddata.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/logfiltereddataworker.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/include/pagedsearchresults.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/searchsettings.h
   ${CMAKE_CURRENT_SOURCE_DIR}/src/searchsettings.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/include/searchpreparation.h
@@ -44,6 +46,7 @@ add_library(
   ${CMAKE_CURRENT_SOURCE_DIR}/include/readablesize.h
   ${CMAKE_CURRENT_SOURCE_DIR}/src/abstractlogdata.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/ansicolorprocessor.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/boundedlinestorage.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/capturestore.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/securecapturedirectory.h
   ${CMAKE_CURRENT_SOURCE_DIR}/src/securecapturedirectory.cpp
@@ -59,6 +62,7 @@ add_library(
   ${CMAKE_CURRENT_SOURCE_DIR}/src/logfiltereddata.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/logfilteredsearchpublication.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/logfiltereddataworker.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/pagedsearchresults.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/searchablelogdata.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/streaminglogdata.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/fileholder.cpp

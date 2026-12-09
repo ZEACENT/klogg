@@ -40,12 +40,23 @@ folder/device workflows are described in the [user guide](DOCUMENTATION.md).*
 
 ### One large file. A focused investigation.
 
-Open a log too large for a comfortable editor session. Narrow it down with plain
-text, regular expressions, or Boolean combinations, then jump from each result
-back into the original file. Add lines before or after matches when an isolated
-message is not enough.
+Open logs tens of gigabytes and billions of lines in size without filling your
+RAM or temporary disk. Narrow them down with plain text, regular expressions, or
+Boolean combinations, then jump from each result back into the original file.
+Add lines before or after matches when an isolated message is not enough.
 
-- Read file content on demand rather than loading the whole text into an editor buffer.
+- **Zero temporary disk copies:** single-file viewing and indexing read directly
+  from an acquired read-only file handle rather than duplicating file contents
+  into `/tmp` or loading the full text into an editor buffer.
+- **Strictly bounded memory (`O(1)` line index):** the line-offset index is
+  capped at **16 MiB** by default—exact SIMD-compressed offsets for everyday
+  files, automatically transitioning to an adaptive-stride sparse index as line
+  counts grow into the billions.
+- **Compressed, memory-bounded search results:** match sets use chunked 64-bit
+  Roaring bitmaps with run-length optimization and a **64 MiB** resident cache
+  budget (spilling cold chunks lazily only for extreme incompressible
+  multi-billion-match queries), keeping full search and context-line features
+  intact without exhausting RAM.
 - Limit a single-file search to a relevant range of lines.
 - Follow a growing file and enable **Auto-refresh** to keep search results up to date.
 - Work with common text encodings, automatic detection, and manual overrides.

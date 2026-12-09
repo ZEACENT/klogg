@@ -31,7 +31,7 @@ void writeAll( QFile& file, const char* bytes, qint64 size )
                                    + file.errorString().toStdString() );
     }
 }
-}
+} // namespace
 
 // Logical content is append-only. Migration and seek-based file IO are guarded
 // here, never by IndexingData's mutex. A snapshot freezes the readable prefix.
@@ -159,6 +159,138 @@ private:
     qint64 size_{};
 };
 
+// File-backed append-only storage for single-file indexing: holds a duplicated
+// read-only OS handle (no pathname reopen, zero payload copying, zero temp
+// spill) and a bounded adaptive line-position index (default 16 MiB cap).
+class FileBackedIndexedStorage {
+public:
+    FileBackedIndexedStorage( std::shared_ptr<klogg::platform::SharedReadOnlyHandle> handle,
+                              EncodingParameters encodingParams, size_t lineIndexMemoryBudget )
+        : handle_( std::move( handle ) )
+        , encodingParams_( encodingParams )
+        , lineIndex_( lineIndexMemoryBudget )
+        , identity_( nextContentIdentity.fetch_add( 1, std::memory_order_relaxed ) )
+    {
+        if ( !handle_ || !handle_->isValid() ) {
+            throw IndexedContentError( "File-backed indexed content requires a valid read-only handle" );
+        }
+    }
+
+    uint64_t identity() const noexcept { return identity_; }
+
+    void setEncodingParameters( const EncodingParameters& encodingParams )
+    {
+        const std::lock_guard<std::mutex> lock( mutex_ );
+        encodingParams_ = encodingParams;
+    }
+
+    void appendLineEnds( LinesCount expectedLines, const OffsetInFile* ends, size_t count )
+    {
+        const std::lock_guard<std::mutex> lock( mutex_ );
+        if ( lineIndex_.size() != expectedLines ) {
+            throw IndexedContentError( "Indexed content append does not extend the current version" );
+        }
+        for ( size_t idx = 0; idx < count; ++idx ) {
+            lineIndex_.append( ends[ idx ] );
+        }
+    }
+
+    void advanceByteSize( qint64 expectedOffset, qint64 nextSize )
+    {
+        const std::lock_guard<std::mutex> lock( mutex_ );
+        if ( expectedOffset != byteSize_ || nextSize < byteSize_ ) {
+            throw IndexedContentError( "Indexed content append is not contiguous" );
+        }
+        byteSize_ = nextSize;
+    }
+
+    qint64 byteSize() const
+    {
+        const std::lock_guard<std::mutex> lock( mutex_ );
+        return byteSize_;
+    }
+
+    LinesCount completeLines() const
+    {
+        const std::lock_guard<std::mutex> lock( mutex_ );
+        return lineIndex_.size();
+    }
+
+    size_t residentBytes() const
+    {
+        const std::lock_guard<std::mutex> lock( mutex_ );
+        return lineIndex_.allocatedSize();
+    }
+
+    bool isSparse() const
+    {
+        const std::lock_guard<std::mutex> lock( mutex_ );
+        return lineIndex_.isSparse();
+    }
+
+    uint64_t stride() const
+    {
+        const std::lock_guard<std::mutex> lock( mutex_ );
+        return lineIndex_.stride();
+    }
+
+    OffsetInFile lineEnd( LineNumber line ) const
+    {
+        const std::lock_guard<std::mutex> lock( mutex_ );
+        try {
+            return lineIndex_.at( line, makeReader(), encodingParams_ );
+        }
+        catch ( const std::exception& error ) {
+            throw IndexedContentError( error.what() );
+        }
+    }
+
+    klogg::vector<OffsetInFile> lineEnds( LineNumber first, LinesCount count ) const
+    {
+        const std::lock_guard<std::mutex> lock( mutex_ );
+        try {
+            return lineIndex_.range( first, count, makeReader(), encodingParams_ );
+        }
+        catch ( const std::exception& error ) {
+            throw IndexedContentError( error.what() );
+        }
+    }
+
+    QByteArray readBytes( qint64 offset, qint64 length ) const
+    {
+        if ( offset < 0 || length < 0 || length > std::numeric_limits<int>::max() ) {
+            throw IndexedContentError( "Indexed content read is outside retained storage" );
+        }
+        if ( length == 0 ) {
+            return {};
+        }
+        QByteArray result( static_cast<int>( length ), Qt::Uninitialized );
+        QString error;
+        const qint64 bytesRead = handle_->readAt( offset, result.data(), length, &error );
+        if ( bytesRead != length ) {
+            throw IndexedContentError( "Cannot read file-backed indexed content: "
+                                       + ( error.isEmpty() ? std::string{ "unexpected end of file" }
+                                                           : error.toStdString() ) );
+        }
+        return result;
+    }
+
+private:
+    klogg::BoundedLinePositionStorage::ByteReader makeReader() const
+    {
+        return [ handle = handle_ ]( qint64 offset, char* dst, qint64 maxLength ) -> qint64 {
+            return handle->readAt( offset, dst, maxLength );
+        };
+    }
+
+    mutable std::mutex mutex_;
+    std::shared_ptr<klogg::platform::SharedReadOnlyHandle> handle_;
+    EncodingParameters encodingParams_;
+    klogg::BoundedLinePositionStorage lineIndex_;
+    uint64_t identity_;
+    qint64 byteSize_{ 0 };
+};
+
 LinesCount IndexedContentSnapshot::lineCount() const
 {
     // NOLINTNEXTLINE(modernize-return-braced-init-list) -- The strong typedef constructor is explicit.
@@ -174,6 +306,9 @@ OffsetInFile IndexedContentSnapshot::lineEnd( LineNumber line ) const
         // NOLINTNEXTLINE(modernize-return-braced-init-list) -- The strong typedef constructor is explicit.
         return OffsetInFile( byteSize_ + 1 );
     }
+    if ( fileBacked_ ) {
+        return fileBacked_->lineEnd( line );
+    }
     const auto bytes = boundaries_->read( static_cast<qint64>( line.get() ) * BoundaryWidth,
                                           BoundaryWidth );
     qint64 offset{};
@@ -183,7 +318,7 @@ OffsetInFile IndexedContentSnapshot::lineEnd( LineNumber line ) const
 }
 
 klogg::vector<OffsetInFile> IndexedContentSnapshot::lineEnds( LineNumber first,
-                                                            LinesCount count ) const
+                                                              LinesCount count ) const
 {
     if ( first.get() > lineCount().get() || count.get() > lineCount().get() - first.get()
          || count.get() > static_cast<uint64_t>( std::numeric_limits<int>::max() / BoundaryWidth ) ) {
@@ -192,14 +327,21 @@ klogg::vector<OffsetInFile> IndexedContentSnapshot::lineEnds( LineNumber first,
     klogg::vector<OffsetInFile> result;
     result.reserve( static_cast<size_t>( count.get() ) );
     const auto completeCount = first.get() < completeLines_.get()
-                                  ? std::min( count.get(), completeLines_.get() - first.get() ) : 0;
+                                   ? std::min( count.get(), completeLines_.get() - first.get() )
+                                   : 0;
     if ( completeCount > 0 ) {
-        const auto bytes = boundaries_->read( static_cast<qint64>( first.get() ) * BoundaryWidth,
-                                              static_cast<qint64>( completeCount ) * BoundaryWidth );
-        for ( uint64_t index = 0; index < completeCount; ++index ) {
-            qint64 offset{};
-            std::memcpy( &offset, bytes.constData() + index * sizeof( offset ), sizeof( offset ) );
-            result.emplace_back( offset );
+        if ( fileBacked_ ) {
+            result = fileBacked_->lineEnds( first, LinesCount( completeCount ) );
+        }
+        else {
+            const auto bytes = boundaries_->read(
+                static_cast<qint64>( first.get() ) * BoundaryWidth,
+                static_cast<qint64>( completeCount ) * BoundaryWidth );
+            for ( uint64_t index = 0; index < completeCount; ++index ) {
+                qint64 offset{};
+                std::memcpy( &offset, bytes.constData() + index * sizeof( offset ), sizeof( offset ) );
+                result.emplace_back( offset );
+            }
         }
     }
     if ( completeCount < count.get() ) {
@@ -213,16 +355,35 @@ QByteArray IndexedContentSnapshot::readBytes( qint64 offset, qint64 length ) con
     if ( offset < 0 || offset > byteSize_ || length < 0 || length > byteSize_ - offset ) {
         throw IndexedContentError( "Read is outside indexed content snapshot" );
     }
+    if ( fileBacked_ ) {
+        return fileBacked_->readBytes( offset, length );
+    }
     return bytes_->read( offset, length );
 }
 
 size_t IndexedContentSnapshot::residentBytes() const
 {
+    if ( fileBacked_ ) {
+        return fileBacked_->residentBytes();
+    }
     return bytes_->residentBytes() + boundaries_->residentBytes();
+}
+
+bool IndexedContentSnapshot::isSparseLineIndex() const noexcept
+{
+    return fileBacked_ ? fileBacked_->isSparse() : false;
+}
+
+uint64_t IndexedContentSnapshot::lineIndexStride() const noexcept
+{
+    return fileBacked_ ? fileBacked_->stride() : 1;
 }
 
 QStringList IndexedContentSnapshot::spillFileNamesForTesting() const
 {
+    if ( fileBacked_ ) {
+        return {};
+    }
     QStringList names;
     for ( const auto& storage : { bytes_, boundaries_ } ) {
         const auto name = storage->spillFileNameForTesting();
@@ -240,9 +401,9 @@ IndexedContentBuilder::IndexedContentBuilder()
 
 IndexedContentBuilder::IndexedContentBuilder( const Options& options )
     : bytes_( std::make_shared<IndexedContentStorage>( options.byteMemoryBudget,
-                                                      options.temporaryDirectory ) )
+                                                       options.temporaryDirectory ) )
     , boundaries_( std::make_shared<IndexedContentStorage>( options.boundaryMemoryBudget,
-                                                           options.temporaryDirectory ) )
+                                                            options.temporaryDirectory ) )
 {
 }
 
@@ -254,6 +415,7 @@ IndexedContentBuilder::IndexedContentBuilder( const IndexedContentSnapshot::Ptr&
     }
     bytes_ = previous->bytes_;
     boundaries_ = previous->boundaries_;
+    fileBacked_ = previous->fileBacked_;
     byteSize_ = previous->byteSize_;
     completeLines_ = previous->completeLines_;
     if ( completeLines_.get() > 0 ) {
@@ -261,23 +423,94 @@ IndexedContentBuilder::IndexedContentBuilder( const IndexedContentSnapshot::Ptr&
     }
 }
 
+IndexedContentBuilder IndexedContentBuilder::createFileBacked(
+    std::shared_ptr<klogg::platform::SharedReadOnlyHandle> handle,
+    EncodingParameters encodingParams, size_t lineIndexMemoryBudget )
+{
+    IndexedContentBuilder builder( FileBackedTag{} );
+    builder.fileBacked_ = std::make_shared<FileBackedIndexedStorage>(
+        std::move( handle ), encodingParams, lineIndexMemoryBudget );
+    return builder;
+}
+
+void IndexedContentBuilder::setEncodingParameters( const EncodingParameters& encodingParams )
+{
+    if ( fileBacked_ ) {
+        fileBacked_->setEncodingParameters( encodingParams );
+    }
+}
+
+void IndexedContentBuilder::appendFileLineEnds( const OffsetInFile* ends, size_t count,
+                                                qint64 blockEndOffset )
+{
+    if ( !fileBacked_ ) {
+        throw IndexedContentError( "Streaming file line ends require a file-backed builder" );
+    }
+    if ( count == 0 ) {
+        return;
+    }
+    auto previousEnd = lastCompleteEnd_;
+    for ( size_t idx = 0; idx < count; ++idx ) {
+        const auto end = ends[ idx ].get();
+        if ( end <= previousEnd || end > blockEndOffset ) {
+            throw IndexedContentError(
+                "Indexed content line boundaries are not ordered within its extent" );
+        }
+        previousEnd = end;
+    }
+    fileBacked_->appendLineEnds( completeLines_, ends, count );
+    completeLines_ = LinesCount( completeLines_.get() + count );
+    lastCompleteEnd_ = previousEnd;
+}
+
+void IndexedContentBuilder::advanceFileExtent( qint64 offset, size_t size )
+{
+    if ( !fileBacked_ ) {
+        throw IndexedContentError( "Advancing file extent requires a file-backed builder" );
+    }
+    if ( offset != byteSize_
+         || size > static_cast<uint64_t>( std::numeric_limits<qint64>::max() - byteSize_ ) ) {
+        throw IndexedContentError( "Indexed content append does not extend the current version" );
+    }
+    const auto nextSize = byteSize_ + static_cast<qint64>( size );
+    fileBacked_->advanceByteSize( offset, nextSize );
+    byteSize_ = nextSize;
+}
+
 void IndexedContentBuilder::appendBlock( qint64 offset, const char* bytes, size_t size,
                                          const klogg::vector<OffsetInFile>& completeLineEnds )
 {
-    if ( offset != byteSize_ || size > static_cast<uint64_t>( std::numeric_limits<qint64>::max() - byteSize_ )
+    if ( fileBacked_ ) {
+        if ( offset != byteSize_
+             || size > static_cast<uint64_t>( std::numeric_limits<qint64>::max() - byteSize_ )
+             || fileBacked_->byteSize() != byteSize_
+             || fileBacked_->completeLines() != completeLines_ ) {
+            throw IndexedContentError(
+                "Indexed content append does not extend the current version" );
+        }
+        const auto nextSize = byteSize_ + static_cast<qint64>( size );
+        appendFileLineEnds( completeLineEnds.data(), completeLineEnds.size(), nextSize );
+        advanceFileExtent( offset, size );
+        return;
+    }
+
+    if ( offset != byteSize_
+         || size > static_cast<uint64_t>( std::numeric_limits<qint64>::max() - byteSize_ )
          || ( size != 0 && !bytes ) || bytes_->size() != byteSize_
          || boundaries_->size() != static_cast<qint64>( completeLines_.get() ) * BoundaryWidth ) {
         throw IndexedContentError( "Indexed content append does not extend the current version" );
     }
     const auto nextSize = byteSize_ + static_cast<qint64>( size );
-    const auto maxBoundaries = static_cast<uint64_t>( std::numeric_limits<qint64>::max() / BoundaryWidth );
+    const auto maxBoundaries
+        = static_cast<uint64_t>( std::numeric_limits<qint64>::max() / BoundaryWidth );
     if ( completeLineEnds.size() > maxBoundaries - completeLines_.get() ) {
         throw IndexedContentError( "Indexed content has too many line boundaries" );
     }
     auto previousEnd = lastCompleteEnd_;
     for ( const auto end : completeLineEnds ) {
         if ( end.get() <= previousEnd || end.get() > nextSize ) {
-            throw IndexedContentError( "Indexed content line boundaries are not ordered within its extent" );
+            throw IndexedContentError(
+                "Indexed content line boundaries are not ordered within its extent" );
         }
         previousEnd = end.get();
     }
@@ -290,9 +523,10 @@ void IndexedContentBuilder::appendBlock( qint64 offset, const char* bytes, size_
         for ( size_t index = 0; index < count; ++index ) {
             encoded[ index ] = completeLineEnds[ copied + index ].get();
         }
-        const auto boundaryOffset = static_cast<qint64>( completeLines_.get() + copied ) * BoundaryWidth;
+        const auto boundaryOffset
+            = static_cast<qint64>( completeLines_.get() + copied ) * BoundaryWidth;
         boundaries_->append( boundaryOffset, reinterpret_cast<const char*>( encoded.data() ),
-                              static_cast<qint64>( count ) * BoundaryWidth );
+                             static_cast<qint64>( count ) * BoundaryWidth );
         copied += count;
     }
     bytes_->append( offset, bytes, static_cast<qint64>( size ) );
@@ -312,8 +546,9 @@ IndexedContentSnapshot::Ptr IndexedContentBuilder::snapshot( const QByteArray& c
     auto result = std::shared_ptr<IndexedContentSnapshot>( new IndexedContentSnapshot );
     result->bytes_ = bytes_;
     result->boundaries_ = boundaries_;
+    result->fileBacked_ = fileBacked_;
     result->version_ = nextContentIdentity.fetch_add( 1, std::memory_order_relaxed );
-    result->incarnation_ = bytes_->identity();
+    result->incarnation_ = fileBacked_ ? fileBacked_->identity() : bytes_->identity();
     result->byteSize_ = byteSize_;
     result->completeLines_ = completeLines_;
     result->fakeFinalLF_ = hasTail;

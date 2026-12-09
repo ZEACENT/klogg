@@ -76,12 +76,18 @@ capture or alter the transport.
 
 Source adapters provide fixed readable versions:
 
-- Indexed files retain the bytes actually indexed, together with immutable line
-  boundaries. Reading a retained version never reopens the original path for its
-  text. This is consistency with the indexed bytes, not an atomic filesystem
-  snapshot of a file modified concurrently by an external writer.
-- Folder results retain scanned bytes in a scan-wide arena, with accepted member
-  cutoffs and canonical match membership independent of the visible layout.
+- Indexed files use a file-backed snapshot bound to an independent read-only OS
+  file handle (duplicated from the acquired file) together with a bounded
+  adaptive line-boundary index (default 16 MiB cap). Reading an indexed version
+  never reopens the original pathname, never copies file bytes to temporary
+  disk, and survives log rotation (rename/unlink) and appends cleanly. In-place
+  overwrites of already-indexed byte ranges are outside klogg's static-file,
+  append-only log, and live-stream contract.
+- Folder results currently retain scanned bytes in a scan-wide arena, with
+  accepted member cutoffs and canonical match membership independent of the
+  visible layout (see [Large-file storage architecture](LARGE_FILE_STORAGE_ARCHITECTURE.md)
+  for the Phase 2 follow-up plan to migrate `FolderSearchEngine` onto the same
+  low-overhead components).
 - Live sources lease committed capture records and existing spill storage.
   Uncommitted partial ingress is neither finalized nor included by selection.
 - Concatenated sources lease their children and namespace repeated child
@@ -109,11 +115,14 @@ an already-published selection is serialized asynchronously from shared immutabl
 payload. Progress remains available through serialization. Completion does not
 steal focus from an input the user focused in the meantime.
 
-Acquisition/read/serialization failures leave the clipboard unchanged. Source
-retention uses bounded resident storage and private spill files; projected
-fragment storage and the final clipboard string are proportional to the selected
-output. Cancellation is checked between bounded work units and serialization
-chunks; a regex engine call already in progress is not forcibly interrupted.
+Acquisition/read/serialization failures leave the clipboard unchanged. Single-file
+indexed sources use file-backed handles with bounded O(1) line-index memory and
+zero temporary disk copies, while folder arenas and extreme incompressible search
+bitmaps (> 64 MiB) use bounded resident caches with lazy private spill files;
+projected fragment storage and the final clipboard string remain proportional to
+the selected output. Cancellation is checked between bounded work units and
+serialization chunks; a regex engine call already in progress is not forcibly
+interrupted.
 
 ## Selection consumers and rendering
 

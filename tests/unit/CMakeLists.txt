@@ -307,6 +307,9 @@ add_executable(klogg_tests
     match_selection_test.cpp
     quickfind_snapshot_test.cpp
     indexedcontent_test.cpp
+    boundedlinestorage_test.cpp
+    pagedsearchresults_test.cpp
+    largefile_scrollbar_test.cpp
     linepositionarray_test.cpp
     livecapture_state_test.cpp
     live_data_queue_test.cpp

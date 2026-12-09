@@ -38,6 +38,7 @@ promises. Source files and regression tests are authoritative when details chang
 | Reference | Scope |
 | --- | --- |
 | [Architecture overview](TECHNICAL_DOCUMENTATION.md) | UI, data sources, search, storage, platform boundaries, and links to deeper references. |
+| [Large-file storage architecture](LARGE_FILE_STORAGE_ARCHITECTURE.md) | Zero-spill file-backed snapshots, 16 MiB adaptive sparse line index, 64 MiB paged search bitmaps, and the Phase 2 `FolderSearchEngine` follow-up plan. |
 | [Incremental search](INCREMENTAL_SEARCH_ARCHITECTURE.md) | Appended-data searches, scheduling, cancellation, and presentation. |
 | [Match-selection contract](MATCH_SELECTION.md) | Shared Filter/Quick Find projection, accepted scopes, immutable content, selection lifetime, and copying. |
 | [ADB and live-capture architecture](ADB_LOGCAT_ARCHITECTURE.md) | Managed device transport, temporary capture storage, live saving, and restore boundaries. |

@@ -8,7 +8,7 @@
 
 #include "logdataworker.h"
 
-TEST_CASE( "Index change-detection hashes describe retained bytes rather than a later source rewrite",
+TEST_CASE( "Index change-detection hashes describe indexed bytes rather than a later replacement",
            "[indexedcontent][index-hash-snapshot]" )
 {
     QTemporaryFile file;
@@ -21,18 +21,20 @@ TEST_CASE( "Index change-detection hashes describe retained bytes rather than a 
     AtomicFlag cancelled;
     FullIndexOperation operation{ path, data, cancelled };
     std::atomic_bool attempted{ false };
-    std::atomic_bool rewritten{ false };
-    // Direct callback: complete the rewrite after the parser retains its last
-    // block, but before the coordinator finishes the indexing operation.
+    std::atomic_bool replaced{ false };
+    // Direct callback: unlink and replace the pathname after the parser indexes
+    // its last block, before the coordinator finishes the indexing operation.
     QObject::connect( &operation, &IndexOperation::indexingProgressed, [&]( int progress ) {
         if ( progress != 100 || attempted.exchange( true ) ) return;
-        QFile changed{ path };
-        if ( changed.open( QIODevice::WriteOnly ) ) {
-            rewritten.store( changed.write( "other\n" ) == 6 && changed.flush() );
+        if ( QFile::remove( path ) ) {
+            QFile changed{ path };
+            if ( changed.open( QIODevice::WriteOnly ) ) {
+                replaced.store( changed.write( "other\n" ) == 6 && changed.flush() );
+            }
         }
     } );
     REQUIRE( std::get<bool>( operation.run() ) );
-    REQUIRE( rewritten.load() );
+    REQUIRE( replaced.load() );
     IndexingData::ConstAccessor indexed{ data.get() };
     const auto snapshot = indexed.getContentSnapshot();
     REQUIRE( snapshot );
