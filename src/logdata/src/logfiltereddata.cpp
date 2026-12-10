@@ -485,6 +485,7 @@ LineNumber LogFilteredData::getMatchingLineNumber( LineNumber matchNum ) const
         }
         uint64_t line = 0;
         if ( contextLinesList_.select( matchNum.get(), &line ) ) {
+            // NOLINTNEXTLINE(modernize-return-braced-init-list) -- The strong typedef constructor is explicit.
             return LineNumber( line );
         }
         return maxValue<LineNumber>();
@@ -1510,6 +1511,7 @@ LineNumber LogFilteredData::doGetLineNumber(LineNumber index) const
         }
         uint64_t line = 0;
         if ( contextLinesList_.select( index.get(), &line ) ) {
+            // NOLINTNEXTLINE(modernize-return-braced-init-list) -- The strong typedef constructor is explicit.
             return LineNumber( line );
         }
         return maxValue<LineNumber>();
@@ -1531,6 +1533,7 @@ LinesCount LogFilteredData::doGetNbLine() const
         if ( !contextLinesListValid_ ) {
             rebuildContextLinesList();
         }
+        // NOLINTNEXTLINE(modernize-return-braced-init-list) -- The strong typedef constructor is explicit.
         return LinesCount( contextLinesList_.cardinality() );
     }
     

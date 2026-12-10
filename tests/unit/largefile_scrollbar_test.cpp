@@ -17,9 +17,15 @@ class HugeLineCountLogData final : public AbstractLogData {
     {
     }
 
+    void setLineCount( LinesCount lines ) { lineCount_ = lines; }
+    void setLongLine( QString line ) { customLine_ = std::move( line ); }
+
   private:
     QString doGetLineString( LineNumber line ) const override
     {
+        if ( !customLine_.isEmpty() ) {
+            return customLine_;
+        }
         return QStringLiteral( "line %1" ).arg( line.get() );
     }
     QString doGetExpandedLineString( LineNumber line ) const override
@@ -52,6 +58,7 @@ class HugeLineCountLogData final : public AbstractLogData {
     void doDetachReader() const override {}
 
     LinesCount lineCount_;
+    QString customLine_;
 };
 
 class HugeScrollLogView final : public AbstractLogView {
@@ -73,25 +80,48 @@ TEST_CASE( "AbstractLogView clamps vertical scrollbar range to INT_MAX and maps 
            "[large-file-scrollbar]" )
 {
     constexpr uint64_t WeakpassLines = 8'440'000'000ULL;
-    HugeLineCountLogData data{ LinesCount{ WeakpassLines } };
+    HugeLineCountLogData data{ LinesCount{ 1000 } };
     QuickFindPattern pattern;
     HugeScrollLogView view{ &data, &pattern };
     view.resize( 800, 600 );
     view.show();
     view.updateData();
 
-    REQUIRE( view.vScrollBar()->maximum() == std::numeric_limits<int>::max() );
-
     const auto visible = static_cast<uint64_t>( view.vScrollBar()->pageStep() );
     REQUIRE( visible > 1 );
+
+    data.setLineCount( LinesCount{ WeakpassLines } );
+    view.updateData();
+
+    REQUIRE( view.vScrollBar()->maximum() == std::numeric_limits<int>::max() );
+    CHECK( view.vScrollBar()->pageStep() >= 1 );
+    CHECK( static_cast<uint64_t>( view.vScrollBar()->pageStep() ) < visible );
+
     view.vScrollBar()->setValue( std::numeric_limits<int>::max() );
     CHECK( view.topLine().get() == WeakpassLines - visible );
     CHECK( view.topLine().get() < WeakpassLines - 1 );
 
+    // Follow mode must keep advancing the bottom anchor even after the widget
+    // scrollbar is already pinned at INT_MAX.
+    view.followSet( true );
+    constexpr uint64_t AppendedLines = 10'000ULL;
+    data.setLineCount( LinesCount{ WeakpassLines + AppendedLines } );
+    view.updateData();
+    CHECK( view.topLine().get() == WeakpassLines + AppendedLines - visible );
+    view.followSet( false );
+
+    data.setLineCount( LinesCount{ WeakpassLines } );
     view.textWrapSet( true );
     view.updateData();
     REQUIRE( view.vScrollBar()->maximum() == std::numeric_limits<int>::max() );
     view.vScrollBar()->setValue( 0 );
     view.vScrollBar()->setValue( std::numeric_limits<int>::max() );
     CHECK( view.topLine().get() == WeakpassLines - visible );
+
+    // Single overflowing wrapped line must stay clamped to valid row index 0.
+    data.setLongLine( QString( 20'000, QLatin1Char( 'x' ) ) );
+    data.setLineCount( 1_lcount );
+    view.updateData();
+    view.vScrollBar()->setValue( view.vScrollBar()->maximum() );
+    CHECK( view.topLine() == 0_lnum );
 }

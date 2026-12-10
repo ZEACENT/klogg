@@ -1256,21 +1256,21 @@ LineNumber AbstractLogView::verticalScrollToLineNumber( int scrollPosition ) con
     if ( scrollPosition <= 0 ) {
         return 0_lnum;
     }
-    const int scrollMax = verticalScrollBar()->maximum();
-    if ( scrollMax == std::numeric_limits<int>::max() && scrollPosition >= scrollMax
-         && logicalScrollMax_ > 0 ) {
-        return LineNumber( logicalScrollMax_ );
-    }
-    const auto scaled = static_cast<LineNumber::UnderlyingType>(
-        std::round( static_cast<double>( scrollPosition ) / verticalScrollMultiplicator() ) );
-    if ( logicalScrollMax_ > 0 ) {
-        return LineNumber( std::min( scaled, logicalScrollMax_ ) );
-    }
     const auto nbLines = logData_->getNbLine().get();
     if ( nbLines == 0 ) {
         return 0_lnum;
     }
-    return LineNumber( std::min( scaled, nbLines - 1 ) );
+    const auto maxLine = nbLines - 1;
+    const auto maxAnchor = logicalScrollMax_ > 0 ? std::min( logicalScrollMax_, maxLine ) : maxLine;
+    const int scrollMax = verticalScrollBar()->maximum();
+    if ( scrollMax == std::numeric_limits<int>::max() && scrollPosition >= scrollMax ) {
+        // NOLINTNEXTLINE(modernize-return-braced-init-list) -- The strong typedef constructor is explicit.
+        return LineNumber( maxAnchor );
+    }
+    const auto scaled = static_cast<LineNumber::UnderlyingType>(
+        std::round( static_cast<double>( scrollPosition ) / verticalScrollMultiplicator() ) );
+    // NOLINTNEXTLINE(modernize-return-braced-init-list) -- The strong typedef constructor is explicit.
+    return LineNumber( std::min( scaled, maxAnchor ) );
 }
 
 double AbstractLogView::verticalScrollMultiplicator() const
@@ -2042,7 +2042,6 @@ void AbstractLogView::updateDisplaySize()
 
     // Update the scroll bars first - this recalculates range based on new viewport size
     updateScrollBars();
-    verticalScrollBar()->setPageStep( static_cast<int>( getNbVisibleLines().get() ) );
 
     if ( followMode_ )
         jumpToBottom();
@@ -2757,8 +2756,21 @@ void AbstractLogView::jumpToTop()
 // Jump to the last line
 void AbstractLogView::jumpToBottom()
 {
-    // This will also trigger a scrollContents event
-    verticalScrollBar()->setValue( verticalScrollBar()->maximum() );
+    const int scrollMax = verticalScrollBar()->maximum();
+    const bool alreadyAtMax = verticalScrollBar()->value() == scrollMax;
+    // This will also trigger a scrollContents event when the value changes
+    verticalScrollBar()->setValue( scrollMax );
+    if ( alreadyAtMax && scrollMax > 0 ) {
+        // When the scrollbar is already capped at INT_MAX, growing
+        // logicalScrollMax_ leaves the widget value unchanged so
+        // scrollContentsBy() does not run to advance firstLine_.
+        firstLine_ = verticalScrollToLineNumber( scrollMax );
+        lastLineAligned_ = true;
+        if ( overview_ != nullptr ) {
+            const auto lastLine = firstLine_ + getNbVisibleLines();
+            overview_->updateCurrentPosition( firstLine_, lastLine );
+        }
+    }
 
     forceRefresh();
 }
@@ -3104,7 +3116,7 @@ void AbstractLogView::updateScrollBars()
     // when the whole document fits the frame count but the wrapped content
     // still overflows (the frame's top line is clipped -- without the extra
     // step an empty range would leave the clipped rows unreachable).
-    static constexpr uint64_t maxScrollBarRange
+    static constexpr auto maxScrollBarRange
         = static_cast<uint64_t>( std::numeric_limits<int>::max() );
     const auto wrapLogicalMax = [totalLines]( const WrappedBottomFrame& frame ) -> uint64_t {
         if ( totalLines > frame.frameLines ) {
@@ -3190,6 +3202,11 @@ void AbstractLogView::updateScrollBars()
             scrollBarVisibilityChanged = true;
         }
     }
+
+    const auto scaledPageStep = std::max(
+        1, static_cast<int>( std::round( static_cast<double>( visibleLines.get() )
+                                         * verticalScrollMultiplicator() ) ) );
+    verticalScrollBar()->setPageStep( scaledPageStep );
     
     // Calculate visibleColumns after setRange() to ensure correct scrollbar width
     // setRange() may show/hide the scrollbar based on range (0,0) vs (0,>0)

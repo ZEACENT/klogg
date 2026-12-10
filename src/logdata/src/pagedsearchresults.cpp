@@ -130,12 +130,12 @@ struct ResidentChunk {
     mutable std::atomic<bool> shared{ false };
 
     ResidentChunk() = default;
-    explicit ResidentChunk( roaring::Roaring&& b )
-        : bitmap( std::move( b ) )
+    explicit ResidentChunk( roaring::Roaring&& srcBitmap )
+        : bitmap( std::move( srcBitmap ) )
     {
     }
-    explicit ResidentChunk( const roaring::Roaring& b )
-        : bitmap( b )
+    explicit ResidentChunk( const roaring::Roaring& srcBitmap )
+        : bitmap( srcBitmap )
     {
     }
 };
@@ -175,30 +175,30 @@ struct PagedSearchResultSet::Impl {
     explicit Impl( Options opts = {} )
         : options( std::move( opts ) )
     {
-        if ( options.memoryBudget < MinBudgetBytes ) {
-            options.memoryBudget = MinBudgetBytes;
-        }
+        options.memoryBudget = std::max( options.memoryBudget, MinBudgetBytes );
     }
 
     Impl( const Impl& other )
+        : Impl( other, std::unique_lock<std::mutex>( other.cacheMutex ) )
     {
-        const std::lock_guard<std::mutex> lock( other.cacheMutex );
-        other.refreshDirtyBytesLocked();
-        options = other.options;
-        totalCardinality = other.totalCardinality;
-        totalBytes = other.totalBytes;
-        residentBytes = other.residentBytes;
-        spilledCount = other.spilledCount;
-        hasEverSpilled.store( other.hasEverSpilled.load( std::memory_order_acquire ),
-                              std::memory_order_relaxed );
-        lruClock = other.lruClock;
-        spillPool = other.spillPool;
-        for ( const auto& [ key, entry ] : other.chunks ) {
+    }
+
+    Impl( const Impl& other, std::unique_lock<std::mutex> /*lock*/ )
+        : options( ( other.refreshDirtyBytesLocked(), other.options ) )
+        , totalCardinality( other.totalCardinality )
+        , totalBytes( other.totalBytes )
+        , residentBytes( other.residentBytes )
+        , spilledCount( other.spilledCount )
+        , hasEverSpilled( other.hasEverSpilled.load( std::memory_order_acquire ) )
+        , lruClock( other.lruClock )
+        , spillPool( other.spillPool )
+        , chunks( other.chunks )
+    {
+        for ( const auto& [ key, entry ] : chunks ) {
             if ( entry.resident ) {
                 entry.resident->shared.store( true, std::memory_order_release );
             }
         }
-        chunks = other.chunks;
     }
 
     std::shared_ptr<SpillPool> ensureSpillPoolLocked()
@@ -239,10 +239,10 @@ struct PagedSearchResultSet::Impl {
         }
     }
 
-    void optimizeChunkLocked( ChunkEntry& entry )
+    size_t optimizeChunkLocked( const ChunkEntry& entry ) const
     {
         if ( !entry.resident || entry.optimized ) {
-            return;
+            return residentBytes;
         }
         if ( entry.resident->shared.load( std::memory_order_acquire ) ) {
             entry.resident = std::make_shared<ResidentChunk>( entry.resident->bitmap );
@@ -250,6 +250,7 @@ struct PagedSearchResultSet::Impl {
         entry.resident->bitmap.runOptimize();
         updateEntryBytesLocked( entry, entry.resident->bitmap.getSizeInBytes( true ) );
         entry.optimized = true;
+        return residentBytes;
     }
 
     void enforceBudgetLocked( uint64_t pinnedChunkKey, bool allowCreateSpill ) const
@@ -260,13 +261,10 @@ struct PagedSearchResultSet::Impl {
         }
 
         if ( allowCreateSpill ) {
-            auto* mutableThis = const_cast<Impl*>( this );
-            for ( auto& [ key, entry ] : mutableThis->chunks ) {
-                if ( residentBytes <= options.memoryBudget ) {
+            for ( const auto& [ key, entry ] : chunks ) {
+                if ( entry.resident && !entry.optimized
+                     && optimizeChunkLocked( entry ) <= options.memoryBudget ) {
                     return;
-                }
-                if ( entry.resident && !entry.optimized ) {
-                    mutableThis->optimizeChunkLocked( entry );
                 }
             }
         }
@@ -311,8 +309,7 @@ struct PagedSearchResultSet::Impl {
     {
         entry.lastAccess = ++lruClock;
         if ( entry.resident ) {
-            return std::shared_ptr<const roaring::Roaring>( entry.resident,
-                                                            &entry.resident->bitmap );
+            return { entry.resident, &entry.resident->bitmap };
         }
         if ( !entry.isSpilled() ) {
             return nullptr;
@@ -325,20 +322,20 @@ struct PagedSearchResultSet::Impl {
             --spilledCount;
         }
         enforceBudgetLocked( key, false );
-        return std::shared_ptr<const roaring::Roaring>( loaded, &loaded->bitmap );
+        return { loaded, &loaded->bitmap };
     }
 
     ChunkEntry& ensureExclusiveResidentChunkLocked( uint64_t key )
     {
-        auto it = chunks.find( key );
-        if ( it == chunks.end() ) {
+        auto iter = chunks.find( key );
+        if ( iter == chunks.end() ) {
             ChunkEntry entry;
             entry.resident = std::make_shared<ResidentChunk>();
             entry.lastAccess = ++lruClock;
-            it = chunks.emplace( key, std::move( entry ) ).first;
-            return it->second;
+            iter = chunks.emplace( key, std::move( entry ) ).first;
+            return iter->second;
         }
-        auto& entry = it->second;
+        auto& entry = iter->second;
         entry.lastAccess = ++lruClock;
         if ( !entry.resident ) {
             if ( entry.isSpilled() ) {
@@ -402,19 +399,18 @@ std::shared_ptr<const roaring::Roaring> PagedSearchResultSet::loadChunkForRead(
         return nullptr;
     }
     if ( !impl_->hasEverSpilled.load( std::memory_order_acquire ) ) {
-        const auto it = impl_->chunks.find( chunkKey );
-        if ( it == impl_->chunks.end() || !it->second.resident ) {
+        const auto iter = impl_->chunks.find( chunkKey );
+        if ( iter == impl_->chunks.end() || !iter->second.resident ) {
             return nullptr;
         }
-        return std::shared_ptr<const roaring::Roaring>( it->second.resident,
-                                                        &it->second.resident->bitmap );
+        return { iter->second.resident, &iter->second.resident->bitmap };
     }
     const std::lock_guard<std::mutex> lock( impl_->cacheMutex );
-    const auto it = impl_->chunks.find( chunkKey );
-    if ( it == impl_->chunks.end() ) {
+    const auto iter = impl_->chunks.find( chunkKey );
+    if ( iter == impl_->chunks.end() ) {
         return nullptr;
     }
-    return impl_->loadChunkLocked( chunkKey, it->second );
+    return impl_->loadChunkLocked( chunkKey, iter->second );
 }
 
 size_t PagedSearchResultSet::chunkCount() const noexcept
@@ -424,9 +420,9 @@ size_t PagedSearchResultSet::chunkCount() const noexcept
 
 uint64_t PagedSearchResultSet::chunkKeyAt( size_t index ) const
 {
-    auto it = impl_->chunks.begin();
-    std::advance( it, static_cast<std::ptrdiff_t>( index ) );
-    return it->first;
+    auto iter = impl_->chunks.begin();
+    std::advance( iter, static_cast<std::ptrdiff_t>( index ) );
+    return iter->first;
 }
 
 void PagedSearchResultSet::add( uint64_t value )
@@ -515,8 +511,8 @@ bool PagedSearchResultSet::removeChecked( uint64_t value )
     const uint64_t key = value >> ChunkShift;
     const auto local = static_cast<uint32_t>( value & ChunkMask );
     const std::lock_guard<std::mutex> lock( impl_->cacheMutex );
-    auto it = impl_->chunks.find( key );
-    if ( it == impl_->chunks.end() ) {
+    auto iter = impl_->chunks.find( key );
+    if ( iter == impl_->chunks.end() ) {
         return false;
     }
     auto& entry = impl_->ensureExclusiveResidentChunkLocked( key );
@@ -639,22 +635,21 @@ bool PagedSearchResultSet::isSubset( const PagedSearchResultSet& other ) const
     if ( impl_ == other.impl_ ) {
         return true;
     }
-    for ( const auto& [ key, entry ] : impl_->chunks ) {
-        const auto otherIt = other.impl_->chunks.find( key );
-        if ( otherIt == other.impl_->chunks.end() || entry.cardinality > otherIt->second.cardinality ) {
-            return false;
-        }
-        if ( entry.resident && otherIt->second.resident
-             && entry.resident == otherIt->second.resident ) {
-            continue;
-        }
-        const auto lhs = loadChunkForRead( key );
-        const auto rhs = other.loadChunkForRead( key );
-        if ( !lhs || !rhs || !lhs->isSubset( *rhs ) ) {
-            return false;
-        }
-    }
-    return true;
+    return std::all_of(
+        impl_->chunks.begin(), impl_->chunks.end(), [ this, &other ]( const auto& item ) {
+            const auto& [ key, entry ] = item;
+            const auto otherIt = other.impl_->chunks.find( key );
+            if ( otherIt == other.impl_->chunks.end()
+                 || entry.cardinality > otherIt->second.cardinality ) {
+                return false;
+            }
+            const auto lhs = loadChunkForRead( key );
+            const auto rhs = other.loadChunkForRead( key );
+            if ( !lhs || !rhs ) {
+                return false;
+            }
+            return lhs.get() == rhs.get() || lhs->isSubset( *rhs );
+        } );
 }
 
 void PagedSearchResultSet::runOptimize()
@@ -748,11 +743,15 @@ PagedSearchResultSet& PagedSearchResultSet::operator|=( const PagedSearchResultS
     for ( const auto& [ key, otherEntry ] : other.impl_->chunks ) {
         const auto existingIt = impl_->chunks.find( key );
         if ( existingIt == impl_->chunks.end() ) {
-            const std::lock_guard<std::mutex> lock( impl_->cacheMutex );
-            if ( otherEntry.resident ) {
-                otherEntry.resident->shared.store( true, std::memory_order_release );
+            ChunkEntry adopted;
+            {
+                const std::lock_guard<std::mutex> otherLock( other.impl_->cacheMutex );
+                if ( otherEntry.resident ) {
+                    otherEntry.resident->shared.store( true, std::memory_order_release );
+                }
+                adopted = otherEntry;
             }
-            ChunkEntry adopted = otherEntry;
+            const std::lock_guard<std::mutex> lock( impl_->cacheMutex );
             adopted.lastAccess = ++impl_->lruClock;
             impl_->totalCardinality += adopted.cardinality;
             impl_->totalBytes += adopted.serializedBytes;
@@ -768,9 +767,16 @@ PagedSearchResultSet& PagedSearchResultSet::operator|=( const PagedSearchResultS
             continue;
         }
 
-        if ( existingIt->second.resident && otherEntry.resident
-             && existingIt->second.resident == otherEntry.resident ) {
-            continue;
+        std::shared_ptr<ResidentChunk> rhsResident;
+        {
+            const std::lock_guard<std::mutex> otherLock( other.impl_->cacheMutex );
+            rhsResident = otherEntry.resident;
+        }
+        if ( rhsResident ) {
+            const std::lock_guard<std::mutex> lock( impl_->cacheMutex );
+            if ( existingIt->second.resident == rhsResident ) {
+                continue;
+            }
         }
 
         const auto rhsChunk = other.loadChunkForRead( key );
@@ -831,13 +837,15 @@ bool PagedSearchResultSet::operator==( const PagedSearchResultSet& other ) const
              || lhsIt->second.maxLocal != rhsIt->second.maxLocal ) {
             return false;
         }
-        if ( lhsIt->second.resident && rhsIt->second.resident
-             && lhsIt->second.resident == rhsIt->second.resident ) {
-            continue;
-        }
         const auto lhsChunk = loadChunkForRead( lhsIt->first );
         const auto rhsChunk = other.loadChunkForRead( rhsIt->first );
-        if ( !lhsChunk || !rhsChunk || !( *lhsChunk == *rhsChunk ) ) {
+        if ( !lhsChunk || !rhsChunk ) {
+            return false;
+        }
+        if ( lhsChunk.get() == rhsChunk.get() ) {
+            continue;
+        }
+        if ( !( *lhsChunk == *rhsChunk ) ) {
             return false;
         }
     }
@@ -863,9 +871,11 @@ bool PagedSearchResultSet::iterate( bool ( *iterator )( uint64_t, void* ), void*
         ChunkCallbackState state{ key << ChunkShift, iterator, context, true };
         chunk->iterate(
             []( uint32_t local, void* ptr ) -> bool {
-                auto* s = static_cast<ChunkCallbackState*>( ptr );
-                if ( !s->callback( s->chunkBase | static_cast<uint64_t>( local ), s->context ) ) {
-                    s->keepGoing = false;
+                auto* callbackState = static_cast<ChunkCallbackState*>( ptr );
+                if ( !callbackState->callback(
+                         callbackState->chunkBase | static_cast<uint64_t>( local ),
+                         callbackState->context ) ) {
+                    callbackState->keepGoing = false;
                     return false;
                 }
                 return true;
@@ -925,6 +935,7 @@ PagedSearchResultSet::const_iterator& PagedSearchResultSet::const_iterator::oper
     return *this;
 }
 
+// NOLINTNEXTLINE(cert-dcl21-cpp) -- Postfix increment returns by non-const value per C++20/readability-const-return-type.
 PagedSearchResultSet::const_iterator PagedSearchResultSet::const_iterator::operator++( int )
 {
     auto copy = *this;

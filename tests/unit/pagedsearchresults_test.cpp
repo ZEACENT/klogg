@@ -1,6 +1,8 @@
 #include <catch2/catch.hpp>
 
+#include <atomic>
 #include <cstdint>
+#include <thread>
 #include <vector>
 
 #include <QDir>
@@ -148,6 +150,32 @@ TEST_CASE( "PagedSearchResultSet spills cold incompressible chunks under budget 
         CHECK( merged.contains( 3 * ChunkSpan + 1 ) );
         CHECK( snapshot.isSubset( merged ) );
         CHECK_FALSE( merged.isSubset( snapshot ) );
+
+        // Concurrent readers calling select/contains/isSubset/operator== while
+        // chunks evict and reload must stay race-free and consistent.
+        std::atomic<bool> ok{ true };
+        std::vector<std::thread> readers;
+        readers.reserve( 4 );
+        for ( uint64_t worker = 0; worker < 4; ++worker ) {
+            readers.emplace_back( [ &snapshot, &merged, &ok, worker ]() {
+                for ( uint64_t iter = 0; iter < 16; ++iter ) {
+                    const uint64_t chunk = ( worker + iter ) % NumChunks;
+                    uint64_t out = 0;
+                    if ( !snapshot.select( chunk * LinesPerChunk + 17, &out )
+                         || out != chunk * ChunkSpan + 17 * 2 ) {
+                        ok.store( false, std::memory_order_relaxed );
+                    }
+                    if ( !snapshot.isSubset( merged ) || merged.isSubset( snapshot )
+                         || !( snapshot == snapshot ) ) {
+                        ok.store( false, std::memory_order_relaxed );
+                    }
+                }
+            } );
+        }
+        for ( auto& thread : readers ) {
+            thread.join();
+        }
+        CHECK( ok.load( std::memory_order_relaxed ) );
     }
 
     // Spill file is cleaned up automatically when the last handle drops.

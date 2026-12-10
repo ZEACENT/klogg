@@ -319,7 +319,7 @@ protected:
     const IndexingSettings settings_;
 
 private:
-    void parseDataBlock( OffsetInFile::UnderlyingType blockBegining,
+    void parseDataBlock( OffsetInFile::UnderlyingType blockBeginning,
                          const BlockBuffer& block, IndexingState& state,
                          std::optional<LineLength> maximumLineLength );
 

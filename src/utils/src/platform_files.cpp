@@ -884,10 +884,10 @@ qint64 SharedReadOnlyHandle::readAt( qint64 offset, char* buffer, qint64 maxLeng
 void adviseDontNeed( const QFileDevice& file, qint64 offset, qint64 length ) noexcept
 {
 #if defined( Q_OS_LINUX )
-    const int fd = file.handle();
-    if ( fd >= 0 && offset >= 0 && length > 0 ) {
-        (void)::posix_fadvise( fd, static_cast<off_t>( offset ), static_cast<off_t>( length ),
-                               POSIX_FADV_DONTNEED );
+    const int fileDescriptor = file.handle();
+    if ( fileDescriptor >= 0 && offset >= 0 && length > 0 ) {
+        (void)::posix_fadvise( fileDescriptor, static_cast<off_t>( offset ),
+                               static_cast<off_t>( length ), POSIX_FADV_DONTNEED );
     }
 #else
     Q_UNUSED( file );

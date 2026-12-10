@@ -394,6 +394,8 @@ TEST_CASE( "Indexed and concatenated snapshot bounds follow retained record exte
     CHECK_THROWS_AS( snapshot->readLineBounded( 1_lnum, 1024, 1024 ), klogg::SnapshotLimitError );
     CHECK( snapshot->readLineBounded( 1_lnum, 1025, 1024 ).text.size() == 1024 );
     {
+        const QString rotatedPath = first.filePath + QStringLiteral( ".old" );
+        REQUIRE( QFile::rename( first.filePath, rotatedPath ) );
         QFile file( first.filePath );
         REQUIRE( file.open( QIODevice::WriteOnly | QIODevice::Truncate ) );
         const auto bytes = QByteArray::fromHex( "fffe41000a004200" );
@@ -444,6 +446,8 @@ TEST_CASE( "Concatenated snapshots freeze content labels and global row mappings
     const auto oldFirst = snapshot->row( 0_lnum ).identity;
     const auto oldSecond = snapshot->row( 2_lnum ).identity;
     {
+        const QString rotatedPath = first.filePath + QStringLiteral( ".old" );
+        REQUIRE( QFile::rename( first.filePath, rotatedPath ) );
         QFile file( first.filePath );
         REQUIRE( file.open( QIODevice::WriteOnly | QIODevice::Truncate ) );
         REQUIRE( file.write( "replacement\nextra\nlast\n" ) == 23 );

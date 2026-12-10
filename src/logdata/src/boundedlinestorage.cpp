@@ -30,8 +30,19 @@
 namespace klogg {
 namespace {
 constexpr size_t MinCheckpoints = 4;
-constexpr qint64 SparseScanChunkBytes = 64 * 1024;
+constexpr qint64 SparseScanChunkBytes = qint64{ 64 } * 1024;
 constexpr uint64_t CompressedBlockLines = 128;
+
+size_t nextBoundedCapacity( size_t currentCapacity, size_t maxCapacity ) noexcept
+{
+    if ( currentCapacity == 0 ) {
+        return std::min<size_t>( 16, maxCapacity );
+    }
+    if ( currentCapacity > maxCapacity / 2 ) {
+        return maxCapacity;
+    }
+    return currentCapacity * 2;
+}
 
 size_t computeMaxCheckpoints( size_t memoryBudget ) noexcept
 {
@@ -59,11 +70,7 @@ BoundedLinePositionStorage::BoundedLinePositionStorage( size_t memoryBudget, boo
 void BoundedLinePositionStorage::pushCheckpoint( OffsetInFile pos )
 {
     if ( checkpoints_.size() == checkpoints_.capacity() ) {
-        const size_t doubled = checkpoints_.capacity() == 0
-                                   ? std::min<size_t>( 16, maxCheckpoints_ )
-                                   : ( checkpoints_.capacity() > maxCheckpoints_ / 2
-                                           ? maxCheckpoints_
-                                           : checkpoints_.capacity() * 2 );
+        const size_t doubled = nextBoundedCapacity( checkpoints_.capacity(), maxCheckpoints_ );
         checkpoints_.reserve( std::min( maxCheckpoints_, std::max( checkpoints_.size() + 1, doubled ) ) );
     }
     checkpoints_.push_back( pos );
@@ -87,7 +94,7 @@ void BoundedLinePositionStorage::transitionToSparse()
     }
 
     klogg::vector<OffsetInFile> nextCheckpoints;
-    const size_t initialCount = static_cast<size_t>( ( nbLines_.get() / nextStride ) + 1 );
+    const auto initialCount = static_cast<size_t>( ( nbLines_.get() / nextStride ) + 1 );
     nextCheckpoints.reserve( std::min( maxCheckpoints_, std::max( initialCount, size_t{ 16 } ) ) );
     nextCheckpoints.push_back( 0_offset );
     if ( mode_ == Mode::CompressedExact ) {
@@ -148,11 +155,8 @@ void BoundedLinePositionStorage::append( OffsetInFile pos )
         }
         else {
             if ( uncompressed_.size() == uncompressed_.capacity() ) {
-                const size_t doubled = uncompressed_.capacity() == 0
-                                           ? std::min<size_t>( 16, maxCheckpoints_ )
-                                           : ( uncompressed_.capacity() > maxCheckpoints_ / 2
-                                                   ? maxCheckpoints_
-                                                   : uncompressed_.capacity() * 2 );
+                const size_t doubled
+                    = nextBoundedCapacity( uncompressed_.capacity(), maxCheckpoints_ );
                 uncompressed_.reserve(
                     std::min( maxCheckpoints_, std::max( uncompressed_.size() + 1, doubled ) ) );
             }
@@ -208,7 +212,7 @@ std::optional<OffsetInFile> BoundedLinePositionStorage::lineEndFromMetadata( Lin
         return lastPos_;
     }
     if ( ( ( line.get() + 1 ) & ( stride_ - 1 ) ) == 0 ) {
-        const size_t cpIdx = static_cast<size_t>( ( line.get() + 1 ) / stride_ );
+        const auto cpIdx = static_cast<size_t>( ( line.get() + 1 ) / stride_ );
         if ( cpIdx < checkpoints_.size() ) {
             return checkpoints_[ cpIdx ];
         }
@@ -375,8 +379,7 @@ klogg::vector<OffsetInFile> BoundedLinePositionStorage::range(
     if ( mode_ == Mode::UncompressedExact ) {
         const auto startIdx = static_cast<std::ptrdiff_t>( first.get() );
         const auto endIdx = startIdx + static_cast<std::ptrdiff_t>( count.get() );
-        return klogg::vector<OffsetInFile>( uncompressed_.begin() + startIdx,
-                                            uncompressed_.begin() + endIdx );
+        return { uncompressed_.begin() + startIdx, uncompressed_.begin() + endIdx };
     }
     if ( count == 1_lcount ) {
         if ( const auto direct = lineEndFromMetadata( first ) ) {
@@ -397,9 +400,9 @@ klogg::vector<OffsetInFile> BoundedLinePositionStorage::range(
         const uint64_t windowFirst
             = ( first.get() - cpStart ) + count.get() <= MaxCachedWindowLines ? cpStart : first.get();
         const uint64_t maxAvailable = nbLines_.get() - windowFirst;
-        const uint64_t desiredWindow = std::min<uint64_t>(
-            maxAvailable, std::min<uint64_t>( MaxCachedWindowLines,
-                                              std::max<uint64_t>( count.get(), std::min<uint64_t>( stride_, 512 ) ) ) );
+        const auto desiredWindow = std::min<uint64_t>(
+            { maxAvailable, MaxCachedWindowLines,
+              std::max<uint64_t>( count.get(), std::min<uint64_t>( stride_, 512 ) ) } );
         const uint64_t windowCount = std::max( desiredWindow, ( first.get() - windowFirst ) + count.get() );
         if ( windowCount <= MaxCachedWindowLines ) {
             auto window = resolveSparseWindow( windowFirst, windowCount, reader, encodingParams );

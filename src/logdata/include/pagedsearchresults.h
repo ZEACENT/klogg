@@ -65,6 +65,7 @@ class PagedSearchResultSet {
         const_iterator() = default;
         uint64_t operator*() const { return currentValue_; }
         const_iterator& operator++();
+        // NOLINTNEXTLINE(cert-dcl21-cpp) -- Postfix increment returns by non-const value per C++20/readability-const-return-type.
         const_iterator operator++( int );
         bool operator==( const const_iterator& other ) const noexcept;
         bool operator!=( const const_iterator& other ) const noexcept
@@ -122,8 +123,8 @@ class PagedSearchResultSet {
 
     bool iterate( bool ( *iterator )( uint64_t, void* ), void* context ) const;
 
-    const_iterator begin() const { return const_iterator( this, false ); }
-    const_iterator end() const { return const_iterator( this, true ); }
+    const_iterator begin() const { return { this, false }; }
+    const_iterator end() const { return { this, true }; }
 
   private:
     struct Impl;
