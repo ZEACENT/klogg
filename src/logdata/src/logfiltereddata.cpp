@@ -1045,8 +1045,29 @@ void LogFilteredData::rebuildContextLinesList() const
         if ( !sourceLogData_ ) return;
         totalLines = presentedSource_ ? presentedSource_->lineCount() : sourceLogData_->getNbLine();
     }
-    contextLinesList_ = buildContextLines( matching_lines_, marks_, visibility_,
-                                           contextLinesBefore_, contextLinesAfter_, totalLines );
+    try {
+        contextLinesList_ = buildContextLines( matching_lines_, marks_, visibility_,
+                                               contextLinesBefore_, contextLinesAfter_, totalLines );
+    }
+    catch ( const std::exception& err ) {
+        LOG_ERROR
+            << "Failed to rebuild context lines bitmap; falling back to unexpanded matches/marks: "
+            << err.what();
+        contextLinesList_ = {};
+        try {
+            if ( visibility_.testFlag( VisibilityFlags::Matches ) ) {
+                contextLinesList_ |= matching_lines_;
+            }
+            if ( visibility_.testFlag( VisibilityFlags::Marks ) ) {
+                contextLinesList_ |= marks_;
+            }
+        }
+        catch ( const std::exception& fallbackErr ) {
+            LOG_ERROR << "Failed to compose fallback context lines bitmap: "
+                      << fallbackErr.what();
+            contextLinesList_ = currentResultArray();
+        }
+    }
     contextLinesListValid_ = true;
 }
 

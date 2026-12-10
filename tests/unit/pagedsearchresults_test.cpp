@@ -151,13 +151,22 @@ TEST_CASE( "PagedSearchResultSet spills cold incompressible chunks under budget 
         CHECK( snapshot.isSubset( merged ) );
         CHECK_FALSE( merged.isSubset( snapshot ) );
 
+        // Create an equal set with a distinct Impl so operator== exercises
+        // chunk-by-chunk reload and eviction rather than the Impl-identity shortcut.
+        klogg::PagedSearchResultSet distinctEqual = snapshot;
+        constexpr uint64_t AbsentLine = ( NumChunks + 1 ) * ChunkSpan + 7;
+        REQUIRE( distinctEqual.addChecked( AbsentLine ) );
+        REQUIRE( distinctEqual.removeChecked( AbsentLine ) );
+        REQUIRE( distinctEqual.spilledChunkCount() > 0 );
+        REQUIRE( snapshot == distinctEqual );
+
         // Concurrent readers calling select/contains/isSubset/operator== while
         // chunks evict and reload must stay race-free and consistent.
         std::atomic<bool> ok{ true };
         std::vector<std::thread> readers;
         readers.reserve( 4 );
         for ( uint64_t worker = 0; worker < 4; ++worker ) {
-            readers.emplace_back( [ &snapshot, &merged, &ok, worker ]() {
+            readers.emplace_back( [ &snapshot, &distinctEqual, &merged, &ok, worker ]() {
                 for ( uint64_t iter = 0; iter < 16; ++iter ) {
                     const uint64_t chunk = ( worker + iter ) % NumChunks;
                     uint64_t out = 0;
@@ -166,7 +175,7 @@ TEST_CASE( "PagedSearchResultSet spills cold incompressible chunks under budget 
                         ok.store( false, std::memory_order_relaxed );
                     }
                     if ( !snapshot.isSubset( merged ) || merged.isSubset( snapshot )
-                         || !( snapshot == snapshot ) ) {
+                         || !( snapshot == distinctEqual ) ) {
                         ok.store( false, std::memory_order_relaxed );
                     }
                 }

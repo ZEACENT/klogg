@@ -1039,7 +1039,8 @@ MonitoredFileStatus CheckFileChangesOperation::doCheckFileChanges()
 
         bool isFileModified = false;
 
-        if ( !file.isOpen() && !file.open( QIODevice::ReadOnly ) ) {
+        if ( !file.isOpen()
+             && !klogg::platform::openFileSharedForReplacement( file, QIODevice::ReadOnly ) ) {
             LOG_INFO << "File failed to open";
             return MonitoredFileStatus::Truncated;
         }

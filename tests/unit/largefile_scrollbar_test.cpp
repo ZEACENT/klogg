@@ -7,6 +7,7 @@
 
 #include "abstractlogdata.h"
 #include "abstractlogview.h"
+#include "highlighterset.h"
 #include "quickfindpattern.h"
 
 namespace {
@@ -47,7 +48,10 @@ class HugeLineCountLogData final : public AbstractLogData {
     }
     LineNumber doGetLineNumber( LineNumber line ) const override { return line; }
     LinesCount doGetNbLine() const override { return lineCount_; }
-    LineLength doGetMaxLength() const override { return 32_length; }
+    LineLength doGetMaxLength() const override
+    {
+        return customLine_.isEmpty() ? 32_length : LineLength{ customLine_.size() };
+    }
     LineLength doGetLineLength( LineNumber line ) const override
     {
         return LineLength{ doGetLineString( line ).size() };
@@ -79,6 +83,7 @@ class HugeScrollLogView final : public AbstractLogView {
 TEST_CASE( "AbstractLogView clamps vertical scrollbar range to INT_MAX and maps bottom to last viewport",
            "[large-file-scrollbar]" )
 {
+    HighlighterSetCollection::getSynced();
     constexpr uint64_t WeakpassLines = 8'440'000'000ULL;
     HugeLineCountLogData data{ LinesCount{ 1000 } };
     QuickFindPattern pattern;
@@ -118,10 +123,14 @@ TEST_CASE( "AbstractLogView clamps vertical scrollbar range to INT_MAX and maps 
     view.vScrollBar()->setValue( std::numeric_limits<int>::max() );
     CHECK( view.topLine().get() == WeakpassLines - visible );
 
-    // Single overflowing wrapped line must stay clamped to valid row index 0.
+    // Single overflowing wrapped line must stay clamped to valid row index 0
+    // even after layout initializes leftMarginPx_ and produces synthetic range 1.
     data.setLongLine( QString( 20'000, QLatin1Char( 'x' ) ) );
     data.setLineCount( 1_lcount );
     view.updateData();
-    view.vScrollBar()->setValue( view.vScrollBar()->maximum() );
+    (void)view.grab();
+    view.updateData();
+    REQUIRE( view.vScrollBar()->maximum() == 1 );
+    view.vScrollBar()->setValue( 1 );
     CHECK( view.topLine() == 0_lnum );
 }
