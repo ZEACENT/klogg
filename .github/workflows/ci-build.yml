@@ -1586,20 +1586,17 @@ jobs:
           fi
           printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
+      - name: Cache pinned iOS host build tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.klogg-ios-host-tools/v1
+          key: ios-host-tools-${{ env.KLOGG_IOS_ARCHITECTURE }}-${{ hashFiles('ci/tools/ios-host-tools.json', 'scripts/install_macos_ios_host_tools.py') }}
+
       - name: Install iOS native source-build tools
         shell: bash
         run: |
           set -euo pipefail
-          export HOMEBREW_NO_ANALYTICS=1
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          export HOMEBREW_NO_INSTALL_CLEANUP=1
-          if brew list --formula aws-sam-cli >/dev/null 2>&1; then
-            brew uninstall --ignore-dependencies aws-sam-cli || true
-          fi
-          if brew tap | grep -Fx aws/tap >/dev/null; then
-            brew untap aws/tap
-          fi
-          brew install autoconf automake libtool pkg-config
+          python3 scripts/install_macos_ios_host_tools.py --github-path "$GITHUB_PATH"
 
       - name: Install pinned CMake and Ninja
         uses: lukka/get-cmake@fffaaafeea488556c2c12dad60690008bc1caacb # v4.4.2
@@ -1948,7 +1945,10 @@ jobs:
     steps: *ios_native_steps
 
   MacPackages:
-    needs: [SaveVersion, PrefetchCpmCache, PrefetchBoost, ReleaseQualificationPreflight]
+    # Stage behind x86_64 native producers so peak macOS concurrency stays <= 5
+    # (GitHub's hosted macOS concurrency cap) and native producers never starve
+    # behind their own package consumers.
+    needs: [SaveVersion, PrefetchCpmCache, PrefetchBoost, ReleaseQualificationPreflight, BuildAdbMacX64, BuildIosNativeX64]
     permissions: *artifact_verification_permissions
     if: ${{ (github.event_name != 'workflow_dispatch' || (inputs.environment-mode == 'off' && inputs.dependency-mode == 'off')) && !contains(github.event.head_commit.message, '[skip ci]') }}
     name: "${{ github.event_name == 'workflow_dispatch' && (inputs.environment-mode != 'off' || inputs.dependency-mode != 'off') && '[producer-mode skipped] ' || '' }}macOS intel-qt6 [vs-gen]"
@@ -2428,7 +2428,10 @@ jobs:
           compression-level: 0
 
   MacArmPackages:
-    needs: [SaveVersion, PrefetchCpmCache, PrefetchBoost, ReleaseQualificationPreflight]
+    # Stage behind arm64 native producers so peak macOS concurrency stays <= 5
+    # (GitHub's hosted macOS concurrency cap) and arm64 jobs never starve behind
+    # their own consumers.
+    needs: [SaveVersion, PrefetchCpmCache, PrefetchBoost, ReleaseQualificationPreflight, BuildAdbMacArm64, BuildIosNativeArm64]
     permissions: *artifact_verification_permissions
     if: ${{ (github.event_name != 'workflow_dispatch' || (inputs.environment-mode == 'off' && inputs.dependency-mode == 'off')) && !contains(github.event.head_commit.message, '[skip ci]') }}
     name: "${{ github.event_name == 'workflow_dispatch' && (inputs.environment-mode != 'off' || inputs.dependency-mode != 'off') && '[producer-mode skipped] ' || '' }}macOS arm64-qt6 [vs-arm64]"
@@ -2472,6 +2475,10 @@ jobs:
       KLOGG_SANITIZER: ${{ matrix.config.sanitizer }}
     strategy:
       fail-fast: false
+      # Run one macOS sanitizer leg at a time so Wave 1 (4 native producers + 1
+      # sanitizer) and Wave 2 (MacPackages + MacArmPackages + 1 sanitizer) never
+      # exceed GitHub's 5-job macOS concurrency cap.
+      max-parallel: 1
       matrix:
         config:
           # Package-free sanitizer legs start without ADB or iOS native producers.
@@ -3403,7 +3410,7 @@ jobs:
   ci-gate:
     name: "${{ github.event_name == 'workflow_dispatch' && (inputs.environment-mode != 'off' || inputs.dependency-mode != 'off') && '[producer-mode skipped] ' || '' }}ci-gate"
     if: ${{ always() && (github.event_name != 'workflow_dispatch' || (inputs.environment-mode == 'off' && inputs.dependency-mode == 'off')) }}
-    needs: [BuildAdbLinuxArm64, BuildAdbWindowsX64, BuildAdbMacX64, BuildAdbMacArm64, BuildIosNativeX64, BuildIosNativeArm64, LinuxPackages, LinuxSanitizers, LinuxTsan, MacPackages, MacArmPackages, MacSanitizers, WindowsPackages, WindowsAsan]
+    needs: [BuildAdbLinuxArm64, BuildAdbWindowsX64, LinuxPackages, LinuxSanitizers, LinuxTsan, MacPackages, MacArmPackages, MacSanitizers, WindowsPackages, WindowsAsan]
     runs-on: ubuntu-22.04
     steps:
       - name: Check CI results

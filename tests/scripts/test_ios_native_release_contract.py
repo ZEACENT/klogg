@@ -2422,61 +2422,52 @@ for name in ("../victim", "..\\\\victim", "/tmp/victim", "patches/../../victim")
         arm = CI_MODULE.workflow_job_blocks(workflow)["BuildIosNativeArm64"]
         self.assertTrue(any("steps: *ios_native_steps" in line for line in arm))
 
-    def test_ios_native_homebrew_bootstrap_cleans_aws_formula_and_tap_before_install(self):
+    def test_ios_native_host_tools_use_cached_hash_pinned_installer_without_homebrew(self):
         workflow = required_text(CI_BUILD_WORKFLOW)
         jobs = CI_MODULE.workflow_job_steps(workflow)
         self.assertIn("BuildIosNativeX64", jobs)
+        steps = [
+            CI_MODULE.workflow_step_fields(step)
+            for step in jobs["BuildIosNativeX64"]
+        ]
+        cache_steps = [
+            (fields, children)
+            for fields, children in steps
+            if fields.get("name") == "Cache pinned iOS host build tools"
+        ]
+        self.assertEqual(len(cache_steps), 1)
+        cache_fields, cache_children = cache_steps[0]
+        self.assertEqual(
+            cache_fields.get("uses"),
+            "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+        )
+        cache_with = cache_children.get("with", {})
+        self.assertEqual(cache_with.get("path"), "~/.klogg-ios-host-tools/v1")
+        self.assertIn("ci/tools/ios-host-tools.json", cache_with.get("key", ""))
+        self.assertIn("scripts/install_macos_ios_host_tools.py", cache_with.get("key", ""))
+
         install_steps = [
             fields
-            for step in jobs["BuildIosNativeX64"]
-            for fields, _ in [CI_MODULE.workflow_step_fields(step)]
+            for fields, _ in steps
             if fields.get("name") == "Install iOS native source-build tools"
         ]
         self.assertEqual(len(install_steps), 1)
         install_step = CI_MODULE.active_script_content(
             install_steps[0].get("run", "")
         )
-        uninstall = "brew uninstall --ignore-dependencies aws-sam-cli"
-        untap = "brew untap aws/tap"
-        install = "brew install autoconf automake libtool pkg-config"
-        failures = []
         tool_actions = [
             children.get("with", {})
-            for step in jobs["BuildIosNativeX64"]
-            for fields, children in [CI_MODULE.workflow_step_fields(step)]
+            for fields, children in steps
             if fields.get("uses") == "lukka/get-cmake@fffaaafeea488556c2c12dad60690008bc1caacb"
         ]
         self.assertEqual(
             tool_actions, [{"cmakeVersion": "3.31.6", "ninjaVersion": "1.12.1"}]
         )
-        self.assertNotIn("brew install autoconf automake libtool pkg-config cmake ninja", install_step)
-        for marker in (
-            "HOMEBREW_NO_AUTO_UPDATE=1",
-            "HOMEBREW_NO_INSTALL_CLEANUP=1",
-            uninstall,
-            untap,
-            install,
-        ):
-            if marker not in install_step:
-                failures.append(f"missing {marker}")
-        if not failures:
-            if not (
-                install_step.index(uninstall)
-                < install_step.index(untap)
-                < install_step.index(install)
-            ):
-                failures.append(
-                    "aws-sam-cli must be uninstalled before aws/tap is untapped "
-                    "and before project build tools are installed"
-                )
-            cleanup = install_step[
-                install_step.index(uninstall) : install_step.index(install)
-            ]
-            if "|| true" not in cleanup and "brew list --formula" not in cleanup:
-                failures.append(
-                    "shared AWS Homebrew cleanup must tolerate an absent formula and tap"
-                )
-        self.assertEqual(failures, [], "\n".join(failures))
+        self.assertIn(
+            'python3 scripts/install_macos_ios_host_tools.py --github-path "$GITHUB_PATH"',
+            install_step,
+        )
+        self.assertNotIn("brew ", install_step)
 
     def test_ci_produces_both_thin_stacks_and_mac_consumes_the_bound_artifact(self):
         workflow = required_text(CI_BUILD_WORKFLOW)
@@ -2486,10 +2477,11 @@ for name in ("../victim", "..\\\\victim", "/tmp/victim", "patches/../../victim")
             sorted(blocks),
         )
         needs = CI_MODULE.workflow_job_needs(workflow)
-        # Native producers rendezvous by authenticated same-run artifact IDs,
-        # allowing preliminary application compilation before they finish.
-        self.assertNotIn("BuildIosNativeX64", needs.get("MacPackages", set()))
-        self.assertNotIn("BuildIosNativeArm64", needs.get("MacArmPackages", set()))
+        # Stage macOS package jobs behind their architecture's native producers
+        # so peak macOS runner demand stays within GitHub's 5-job cap while
+        # keeping authenticated same-run artifact ID binding intact.
+        self.assertIn("BuildIosNativeX64", needs.get("MacPackages", set()))
+        self.assertIn("BuildIosNativeArm64", needs.get("MacArmPackages", set()))
         for token in (
             "prefetch_ios_native_sources.py",
             "build_ios_native_stack.py",

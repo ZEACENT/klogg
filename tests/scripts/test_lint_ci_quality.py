@@ -850,12 +850,12 @@ jobs:
             "PrefetchIosNativeSources": {"DependencyModePreflight"},
             "BuildIosNativeX64": {"SaveVersion", "PrefetchIosNativeSources"},
             "BuildIosNativeArm64": {"SaveVersion", "PrefetchIosNativeSources"},
-            "MacPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight"},
-            "MacArmPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight"},
+            "MacPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight", "BuildAdbMacX64", "BuildIosNativeX64"},
+            "MacArmPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight", "BuildAdbMacArm64", "BuildIosNativeArm64"},
             "MacSanitizers": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight"},
             "WindowsPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "PrefetchWindowsTools", "ReleaseQualificationPreflight"},
             "WindowsAsan": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "PrefetchWindowsTools", "ReleaseQualificationPreflight"},
-            "ci-gate": {"BuildAdbLinuxArm64", "BuildAdbWindowsX64", "BuildAdbMacX64", "BuildAdbMacArm64", "BuildIosNativeX64", "BuildIosNativeArm64", "LinuxPackages", "LinuxSanitizers", "LinuxTsan", "MacPackages", "MacArmPackages", "MacSanitizers", "WindowsPackages", "WindowsAsan"},
+            "ci-gate": {"BuildAdbLinuxArm64", "BuildAdbWindowsX64", "LinuxPackages", "LinuxSanitizers", "LinuxTsan", "MacPackages", "MacArmPackages", "MacSanitizers", "WindowsPackages", "WindowsAsan"},
             "DispatchContinuous": {"ci-gate"},
         }
         self.assertEqual(needs, expected_needs)
@@ -877,6 +877,11 @@ jobs:
                     MODULE.workflow_job_matrix_values(blocks[job]).get("label"),
                     labels,
                 )
+
+        # Peak macOS runner demand must stay <= 5 (GitHub hosted macOS cap):
+        # x86_64 producers -> MacPackages (<= 2), arm64 producers -> MacArmPackages (<= 2),
+        # and MacSanitizers with max-parallel: 1 (<= 1).
+        self.assertIn("max-parallel: 1", "\n".join(blocks["MacSanitizers"]))
 
     def test_static_matrix_exclude_fails_closed_for_mapping_row_fields(self):
         workflow = """\
@@ -2169,12 +2174,16 @@ jobs:
                 "PrefetchCpmCache",
                 "PrefetchBoost",
                 "ReleaseQualificationPreflight",
+                "BuildAdbMacX64",
+                "BuildIosNativeX64",
             },
             "MacArmPackages": {
                 "SaveVersion",
                 "PrefetchCpmCache",
                 "PrefetchBoost",
                 "ReleaseQualificationPreflight",
+                "BuildAdbMacArm64",
+                "BuildIosNativeArm64",
             },
             "WindowsPackages": {
                 "SaveVersion",
@@ -2197,10 +2206,6 @@ jobs:
             {
                 "BuildAdbLinuxArm64",
                 "BuildAdbWindowsX64",
-                "BuildAdbMacX64",
-                "BuildAdbMacArm64",
-                "BuildIosNativeX64",
-                "BuildIosNativeArm64",
                 "LinuxPackages",
                 "LinuxSanitizers",
                 "LinuxTsan",

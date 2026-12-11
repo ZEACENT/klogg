@@ -652,12 +652,12 @@ bool removeDirectoryAlias( const QString& aliasPath )
 #endif
 }
 
-bool waitForFile( const QString& filePath, int timeoutMs = 5000 )
+bool waitForFile( const QString& filePath, int timeoutMs = 20000 )
 {
     QElapsedTimer deadline;
     deadline.start();
     while ( !QFileInfo::exists( filePath ) && deadline.elapsed() < timeoutMs ) {
-        std::this_thread::yield();
+        std::this_thread::sleep_for( std::chrono::milliseconds{ 10 } ); // lint-allow: test-timing -- poll pacing under deadline
     }
     return QFileInfo::exists( filePath );
 }
@@ -671,37 +671,46 @@ bool waitForFile( const QString& filePath, int timeoutMs = 5000 )
 // payload is never valid in these protocols, so it doubles as the
 // not-ready signal — and consume the content read inside the wait rather
 // than opening the file a second time.
-QString waitForPublishedContent( const QString& filePath, int timeoutMs = 5000 )
+QString tryReadPublishedContent( const QString& filePath )
 {
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( deadline.elapsed() < timeoutMs ) {
-        // Only open the file once it has been atomically published (non-empty).
-        // Opening the empty-but-existing ready file holds a Windows read handle
-        // that can make a concurrent QSaveFile commit (atomic rename over the
-        // destination) fail with a sharing violation, which flaked the
-        // "transient empty publication" test on Windows. Content is published
-        // in a single atomic rename, so non-zero size implies complete content.
-        if ( QFileInfo( filePath ).size() > 0 ) {
-            QFile file( filePath );
-            if ( file.open( QIODevice::ReadOnly ) ) {
-                const auto contents = QString::fromUtf8( file.readAll() );
-                if ( !contents.isEmpty() ) {
-                    return contents;
-                }
+    // Only open the file once it has been atomically published (non-empty).
+    // Opening the empty-but-existing ready file holds a Windows read handle
+    // that can make a concurrent QSaveFile commit (atomic rename over the
+    // destination) fail with a sharing violation, which flaked the
+    // "transient empty publication" test on Windows. Content is published
+    // in a single atomic rename, so non-zero size implies complete content.
+    if ( QFileInfo( filePath ).size() > 0 ) {
+        QFile file( filePath );
+        if ( file.open( QIODevice::ReadOnly ) ) {
+            const auto contents = QString::fromUtf8( file.readAll() );
+            if ( !contents.isEmpty() ) {
+                return contents;
             }
         }
-        std::this_thread::yield();
     }
     return {};
 }
 
-bool waitForMissingFile( const QString& filePath, int timeoutMs = 5000 )
+QString waitForPublishedContent( const QString& filePath, int timeoutMs = 20000 )
+{
+    QElapsedTimer deadline;
+    deadline.start();
+    while ( deadline.elapsed() < timeoutMs ) {
+        const auto contents = tryReadPublishedContent( filePath );
+        if ( !contents.isEmpty() ) {
+            return contents;
+        }
+        std::this_thread::sleep_for( std::chrono::milliseconds{ 10 } ); // lint-allow: test-timing -- poll pacing under deadline
+    }
+    return tryReadPublishedContent( filePath );
+}
+
+bool waitForMissingFile( const QString& filePath, int timeoutMs = 20000 )
 {
     QElapsedTimer deadline;
     deadline.start();
     while ( QFileInfo::exists( filePath ) && deadline.elapsed() < timeoutMs ) {
-        std::this_thread::yield();
+        std::this_thread::sleep_for( std::chrono::milliseconds{ 10 } ); // lint-allow: test-timing -- poll pacing under deadline
     }
     return !QFileInfo::exists( filePath );
 }
@@ -945,7 +954,7 @@ class ActiveCaptureChild {
         const std::function<void( QProcess& )>& beforeReadinessForTest = {} )
     {
         process_.start();
-        if ( !process_.waitForStarted( 5000 ) ) {
+        if ( !process_.waitForStarted( 20000 ) ) {
             return failStartup( "start" );
         }
         confirmedStartReportedPid_ = process_.processId();
@@ -954,8 +963,21 @@ class ActiveCaptureChild {
         }
         // Readiness is the published identity, not the file's existence;
         // cache the content read inside the wait so captureIdentity()
-        // needs no second open.
-        readyContents_ = waitForPublishedContent( readyPath_ );
+        // needs no second open. Stop early if the child already exited so
+        // negative tests fail promptly while slow sanitizer startups keep a
+        // generous deadline.
+        QElapsedTimer deadline;
+        deadline.start();
+        while ( deadline.elapsed() < 20000 ) {
+            readyContents_ = tryReadPublishedContent( readyPath_ );
+            if ( !readyContents_.isEmpty() ) {
+                break;
+            }
+            if ( process_.state() == QProcess::NotRunning || process_.waitForFinished( 10 ) ) {
+                readyContents_ = tryReadPublishedContent( readyPath_ );
+                break;
+            }
+        }
         if ( readyContents_.isEmpty() ) {
             return failStartup( "ready-content" );
         }
@@ -989,7 +1011,7 @@ class ActiveCaptureChild {
 
     bool releaseAndWait()
     {
-        return createSignalFile( releasePath_ ) && process_.waitForFinished( 5000 )
+        return createSignalFile( releasePath_ ) && process_.waitForFinished( 20000 )
                && process_.exitStatus() == QProcess::NormalExit && process_.exitCode() == 0;
     }
 
@@ -1349,7 +1371,7 @@ TEST_CASE( "Capture child readiness keeps successful and failed startup contract
     {
         REQUIRE( QDir{}.mkpath( QDir( rootPath ).filePath( QStringLiteral( "child-ready" ) ) ) );
         const auto ready = child.startAndWaitUntilReady( [ & ]( QProcess& process ) {
-            observeChildExit( process, 5000 );
+            observeChildExit( process, 20000 );
         } );
         REQUIRE( terminalObserved );
         REQUIRE_FALSE( ready );
