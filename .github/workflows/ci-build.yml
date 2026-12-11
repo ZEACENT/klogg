@@ -1645,11 +1645,7 @@ jobs:
       - name: Install ordinary iOS compiler cache
         if: ${{ steps.ios-cache-eligibility.outputs.eligible == 'true' }}
         shell: bash
-        env:
-          HOMEBREW_NO_ANALYTICS: "1"
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: brew install ccache
+        run: python3 scripts/install_macos_ccache.py --github-path "$GITHUB_PATH"
 
       - name: Prepare ordinary iOS compiler objects
         id: ios-cache
@@ -2003,19 +1999,19 @@ jobs:
 
       - name: Brew deps
         run: |
-          # ccache is a build dep on macOS too: the sanitizer legs rebuild
-          # vectorscan + tbb + kf5archive from source (all pinned third-party
-          # deps) on every run, which the run-31240298189 timeline shows is
-          # the critical path (~11 min of a 27-30 min build). A warm ccache
-          # collapses that to near zero. brew install is idempotent and fast
-          # (~1s) when the formula is already present.
+          # Install ccache from the hash-pinned universal macOS release archive
+          # instead of Homebrew: macos-26-intel runners may lack bottles for
+          # ccache and fall back to compiling ccache + 28 deps from source (~60m).
+          python3 scripts/install_macos_ccache.py --github-path "$GITHUB_PATH"
           if brew list --formula aws-sam-cli >/dev/null 2>&1; then
             brew uninstall --ignore-dependencies aws-sam-cli || true
           fi
           if brew tap | grep -Fx aws/tap >/dev/null; then
             brew untap aws/tap
           fi
-          brew install ragel ccache
+          if ! command -v ragel >/dev/null 2>&1; then
+            brew install ragel
+          fi
 
       - name: Compute bounded ccache generation
         id: ccache-generation

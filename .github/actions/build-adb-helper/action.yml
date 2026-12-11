@@ -49,11 +49,7 @@ runs:
     - name: Install ordinary macOS ADB compiler cache
       if: ${{ steps.native-cache-eligibility.outputs.eligible == 'true' }}
       shell: bash
-      env:
-        HOMEBREW_NO_ANALYTICS: "1"
-        HOMEBREW_NO_AUTO_UPDATE: "1"
-        HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      run: brew install ccache
+      run: python3 scripts/install_macos_ccache.py --github-path "$GITHUB_PATH"
 
     - name: Prepare ordinary macOS ADB compiler cache
       id: native-cache
