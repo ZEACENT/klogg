@@ -112,16 +112,19 @@ struct TestLogSource {
         bool previousNativeWatchEnabled_{ false };
     };
 
-    // QTemporaryFile::close() retains its native handle without FILE_SHARE_DELETE
-    // on Windows, which blocks subsequent rename/remove operations while alive.
-    // Create and close a scoped QTemporaryFile inside create() instead.
+    // QTemporaryFile auto-remove can race with background file watcher teardown
+    // on Windows, so keep cleanup under test lifecycle control.
     FileWatchConfigGuard fileWatchConfigGuard;
+    QTemporaryFile file{ makeTempFileTemplate( QLatin1String( "concat_test_XXXXXX" ) ) };
     QString filePath;
     QStringList cleanupPaths;
     std::shared_ptr<LogData> logData = std::make_shared<LogData>();
     bool attached = false;
 
-    TestLogSource() = default;
+    TestLogSource()
+    {
+        file.setAutoRemove( false );
+    }
 
     ~TestLogSource()
     {
@@ -148,31 +151,17 @@ struct TestLogSource {
             attached = false;
         }
 
+        if ( file.isOpen() ) {
+            file.close();
+        }
         for ( const auto& path : cleanupPaths ) {
             QFile::remove( path );
         }
         cleanupPaths.clear();
     }
 
-    bool create( const QStringList& lines )
+    bool attachAndWait( const QStringList& lines )
     {
-        {
-            QTemporaryFile tempFile{
-                makeTempFileTemplate( QLatin1String( "concat_test_XXXXXX" ) ) };
-            tempFile.setAutoRemove( false );
-            if ( !tempFile.open() ) {
-                return false;
-            }
-            for ( const auto& line : lines ) {
-                tempFile.write( line.toUtf8() );
-                tempFile.write( "\n" );
-            }
-            tempFile.flush();
-            filePath = QFileInfo{ tempFile }.absoluteFilePath();
-            tempFile.close();
-        }
-        cleanupPaths.push_back( filePath );
-
         QEventLoop loop;
         QTimer timeoutTimer;
         timeoutTimer.setSingleShot( true );
@@ -209,6 +198,45 @@ struct TestLogSource {
         const auto expectedLines
             = LinesCount( static_cast<LinesCount::UnderlyingType>( lines.size() ) );
         return waitUiState( [ & ] { return logData->getNbLine() == expectedLines; } );
+    }
+
+    bool create( const QStringList& lines )
+    {
+        if ( !file.open() ) {
+            return false;
+        }
+        for ( const auto& line : lines ) {
+            file.write( line.toUtf8() );
+            file.write( "\n" );
+        }
+        file.flush();
+        filePath = QFileInfo{ file }.absoluteFilePath();
+        file.close();
+        return attachAndWait( lines );
+    }
+
+    // Create via a scoped QTemporaryFile that is destroyed before attachFile()
+    // so Windows does not retain a non-FILE_SHARE_DELETE handle that blocks
+    // pathname rename/replacement during the test.
+    bool createReplaceable( const QStringList& lines )
+    {
+        {
+            QTemporaryFile tempFile{
+                makeTempFileTemplate( QLatin1String( "concat_test_XXXXXX" ) ) };
+            tempFile.setAutoRemove( false );
+            if ( !tempFile.open() ) {
+                return false;
+            }
+            for ( const auto& line : lines ) {
+                tempFile.write( line.toUtf8() );
+                tempFile.write( "\n" );
+            }
+            tempFile.flush();
+            filePath = QFileInfo{ tempFile }.absoluteFilePath();
+            tempFile.close();
+        }
+        cleanupPaths.push_back( filePath );
+        return attachAndWait( lines );
     }
 };
 
@@ -383,7 +411,7 @@ TEST_CASE( "Indexed and concatenated snapshot bounds follow retained record exte
            "[concatenatedlogdata][snapshot-bounded]" )
 {
     TestLogSource first, second;
-    REQUIRE( first.create( { "short" } ) );
+    REQUIRE( first.createReplaceable( { "short" } ) );
     REQUIRE( second.create( { QString( 1024, QLatin1Char( 'x' ) ) } ) );
     const auto indexed = first.logData->createReadSnapshot( klogg::SnapshotScope::PresentedRows );
     REQUIRE( indexed );
@@ -426,7 +454,7 @@ TEST_CASE( "Concatenated snapshots freeze content labels and global row mappings
            "[concatenatedlogdata][concatenated-snapshot]" )
 {
     TestLogSource first, second;
-    REQUIRE( first.create( { "first old", "first tail" } ) );
+    REQUIRE( first.createReplaceable( { "first old", "first tail" } ) );
     REQUIRE( second.create( { "second old", "second tail" } ) );
     ConcatenatedLogData concat;
     concat.addSource( first.logData );
@@ -589,7 +617,9 @@ TEST_CASE( "Concatenated snapshots outlive their owner and all child log objects
     source.attached = false;
     source.logData.reset();
     REQUIRE( child.expired() );
-    REQUIRE( QFile::remove( source.filePath ) );
+    // QTemporaryFile::close() retains its native handle, without delete sharing
+    // on Windows. Remove through the owning object to release that handle first.
+    REQUIRE( source.file.remove() );
     REQUIRE_FALSE( QFileInfo::exists( source.filePath ) );
     REQUIRE( snapshot->lineString( 0_lnum ) == "owned bytes" );
     REQUIRE( snapshot->lineString( 1_lnum ) == "still readable" );

@@ -1054,18 +1054,25 @@ void LogFilteredData::rebuildContextLinesList() const
             << "Failed to rebuild context lines bitmap; falling back to unexpanded matches/marks: "
             << err.what();
         contextLinesList_ = {};
+        // Only reuse resident bitmaps as fallback; if a set has spilled chunks,
+        // the failure may have come from reading that spill file.
+        const bool canReuseMatches
+            = visibility_.testFlag( VisibilityFlags::Matches )
+              && matching_lines_.spilledChunkCount() == 0;
+        const bool canReuseMarks
+            = visibility_.testFlag( VisibilityFlags::Marks ) && marks_.spilledChunkCount() == 0;
         try {
-            if ( visibility_.testFlag( VisibilityFlags::Matches ) ) {
+            if ( canReuseMatches ) {
                 contextLinesList_ |= matching_lines_;
             }
-            if ( visibility_.testFlag( VisibilityFlags::Marks ) ) {
+            if ( canReuseMarks ) {
                 contextLinesList_ |= marks_;
             }
         }
         catch ( const std::exception& fallbackErr ) {
             LOG_ERROR << "Failed to compose fallback context lines bitmap: "
                       << fallbackErr.what();
-            contextLinesList_ = currentResultArray();
+            contextLinesList_ = {};
         }
     }
     contextLinesListValid_ = true;
@@ -1385,13 +1392,13 @@ LineNumber LogFilteredData::findFilteredLine( LineNumber lineNum ) const
 QString LogFilteredData::doGetLineString( LineNumber index ) const
 {
     if ( presentedSource_ ) {
-        const auto line = getMatchingLineNumber( index );
-        if ( line >= presentedSource_->lineCount() ) return {};
         try {
+            const auto line = getMatchingLineNumber( index );
+            if ( line >= presentedSource_->lineCount() ) return {};
             return presentedSource_->lineString( line );
         } catch ( const std::exception& error ) {
-            // Retained storage and strict decoding can also throw standard
-            // exceptions. Contain them only at the presentation boundary.
+            // Retained storage, lazy bitmap reloads, and strict decoding can throw
+            // standard exceptions. Contain them only at the presentation boundary.
             LOG_ERROR << "Cannot read presented row: " << error.what();
             return {};
         }
@@ -1405,21 +1412,26 @@ QString LogFilteredData::doGetLineString( LineNumber index ) const
         return sourceLogData_->getLineString( index );
     }
 
-    // If context lines are enabled, use the context lines bitmap
-    if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
-        if ( !contextLinesListValid_ ) {
-            rebuildContextLinesList();
+    try {
+        // If context lines are enabled, use the context lines bitmap
+        if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
+            if ( !contextLinesListValid_ ) {
+                rebuildContextLinesList();
+            }
+            uint64_t line = 0;
+            if ( contextLinesList_.select( index.get(), &line ) ) {
+                return sourceLogData_->getLineString( LineNumber( line ) );
+            }
+            return {};
         }
-        uint64_t line = 0;
-        if ( contextLinesList_.select( index.get(), &line ) ) {
-            return sourceLogData_->getLineString( LineNumber( line ) );
-        }
-        return QString();
+
+        // No context lines: use original logic
+        const auto line = findLogDataLine( index );
+        return sourceLogData_->getLineString( line );
+    } catch ( const std::exception& error ) {
+        LOG_ERROR << "Cannot resolve filtered row: " << error.what();
+        return {};
     }
-    
-    // No context lines: use original logic
-    const auto line = findLogDataLine( index );
-    return sourceLogData_->getLineString( line );
 }
 
 // Implementation of the virtual function.
@@ -1437,29 +1449,34 @@ QString LogFilteredData::doGetExpandedLineString( LineNumber index ) const
         return sourceLogData_->getExpandedLineString( index );
     }
 
-    // If context lines are enabled, use the context lines bitmap
-    if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
-        if ( !contextLinesListValid_ ) {
-            rebuildContextLinesList();
+    try {
+        // If context lines are enabled, use the context lines bitmap
+        if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
+            if ( !contextLinesListValid_ ) {
+                rebuildContextLinesList();
+            }
+            uint64_t line = 0;
+            if ( contextLinesList_.select( index.get(), &line ) ) {
+                return sourceLogData_->getExpandedLineString( LineNumber( line ) );
+            }
+            return {};
         }
-        uint64_t line = 0;
-        if ( contextLinesList_.select( index.get(), &line ) ) {
-            return sourceLogData_->getExpandedLineString( LineNumber( line ) );
-        }
-        return QString();
+
+        // No context lines: use original logic
+        const auto line = findLogDataLine( index );
+        return sourceLogData_->getExpandedLineString( line );
+    } catch ( const std::exception& error ) {
+        LOG_ERROR << "Cannot resolve filtered expanded row: " << error.what();
+        return {};
     }
-    
-    // No context lines: use original logic
-    const auto line = findLogDataLine( index );
-    return sourceLogData_->getExpandedLineString( line );
 }
 
 klogg::vector<AnsiColorSpan> LogFilteredData::doGetLineAnsiColors( LineNumber index ) const
 {
     if ( presentedSource_ ) {
-        const auto line = getMatchingLineNumber( index );
-        if ( line >= presentedSource_->lineCount() ) return {};
         try {
+            const auto line = getMatchingLineNumber( index );
+            if ( line >= presentedSource_->lineCount() ) return {};
             auto colors = presentedSource_->getLinesRaw( line, 1_lcount ).decodeLineAnsiColors();
             return colors.empty() ? klogg::vector<AnsiColorSpan>{} : std::move( colors.front() );
         } catch ( const std::exception& error ) {
@@ -1475,18 +1492,23 @@ klogg::vector<AnsiColorSpan> LogFilteredData::doGetLineAnsiColors( LineNumber in
         return sourceLogData_->getLineAnsiColors( index );
     }
 
-    if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
-        if ( !contextLinesListValid_ ) {
-            rebuildContextLinesList();
+    try {
+        if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
+            if ( !contextLinesListValid_ ) {
+                rebuildContextLinesList();
+            }
+            uint64_t line = 0;
+            if ( contextLinesList_.select( index.get(), &line ) ) {
+                return sourceLogData_->getLineAnsiColors( LineNumber( line ) );
+            }
+            return {};
         }
-        uint64_t line = 0;
-        if ( contextLinesList_.select( index.get(), &line ) ) {
-            return sourceLogData_->getLineAnsiColors( LineNumber( line ) );
-        }
+
+        return sourceLogData_->getLineAnsiColors( findLogDataLine( index ) );
+    } catch ( const std::exception& error ) {
+        LOG_ERROR << "Cannot resolve filtered row colors: " << error.what();
         return {};
     }
-
-    return sourceLogData_->getLineAnsiColors( findLogDataLine( index ) );
 }
 
 // Implementation of the virtual function.

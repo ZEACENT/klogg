@@ -1045,10 +1045,10 @@ MonitoredFileStatus CheckFileChangesOperation::doCheckFileChanges()
             return MonitoredFileStatus::Truncated;
         }
 
+        const auto openedId = klogg::platform::fileIdentity( file );
         if ( previousSnapshot && previousSnapshot->isFileBacked() ) {
             const auto previousId = previousSnapshot->fileIdentity();
-            const auto currentId = klogg::platform::fileIdentity( file );
-            if ( previousId && currentId && *previousId != *currentId ) {
+            if ( previousId && openedId && *previousId != *openedId ) {
                 LOG_INFO << "File object replaced on disk";
                 return MonitoredFileStatus::Truncated;
             }
@@ -1100,6 +1100,14 @@ MonitoredFileStatus CheckFileChangesOperation::doCheckFileChanges()
             LOG_INFO << "current xxhash " << realHashDigest;
 
             isFileModified = realHashDigest != indexedHash.fullDigest;
+        }
+
+        if ( openedId ) {
+            const auto pathIdAfterHash = klogg::platform::fileIdentity( fileName_ );
+            if ( !pathIdAfterHash || *pathIdAfterHash != *openedId ) {
+                LOG_INFO << "File object replaced on disk during modification check";
+                return MonitoredFileStatus::Truncated;
+            }
         }
 
         if ( isFileModified ) {
