@@ -4751,5 +4751,27 @@ jobs:
         self.assertIn(self.CRITICAL_MESSAGE, self.issues("continuous", string_spoof))
 
 
+class WorkflowConcurrencyCancellationTest(unittest.TestCase):
+    def test_pr_and_push_ci_workflows_cancel_superseded_runs(self):
+        for name in (
+            "ci-build.yml",
+            "lint.yml",
+            "codeql-analysis.yml",
+            "coverage.yml",
+            "static-analysis.yml",
+        ):
+            with self.subTest(workflow=name):
+                text = (ROOT / ".github" / "workflows" / name).read_text()
+                block = MODULE.workflow_mapping_block(
+                    text.splitlines(), "concurrency", 0
+                )
+                self.assertIsNotNone(block)
+                assert block is not None
+                self.assertTrue(block.get("group", ("",))[0])
+                cancel = block.get("cancel-in-progress", ("",))[0]
+                self.assertTrue(cancel)
+                self.assertNotEqual(cancel.lower(), "false")
+
+
 if __name__ == "__main__":
     unittest.main()

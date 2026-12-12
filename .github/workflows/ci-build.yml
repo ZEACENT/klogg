@@ -79,7 +79,7 @@ permissions:
 concurrency:
   # Release qualification must not share a queue with ordinary master pushes.
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.qualification-mode == 'validation' && inputs.environment-mode == 'off' && inputs.dependency-mode == 'off') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualification-mode == 'validation' && inputs.environment-mode == 'off' && inputs.dependency-mode == 'off') }}
 
 env:
   KLOGG_CI_IMAGE_PREFIX: zeacent/klogg

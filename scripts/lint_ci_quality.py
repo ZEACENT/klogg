@@ -5350,6 +5350,24 @@ def check_repo(root: Path) -> list[str]:
         issues.append(
             ".github/workflows/ci-build.yml: release qualification must use an isolated non-cancelable concurrency group"
         )
+    for workflow_name in (
+        "ci-build.yml",
+        "lint.yml",
+        "codeql-analysis.yml",
+        "coverage.yml",
+        "static-analysis.yml",
+    ):
+        workflow_path = workflows / workflow_name
+        concurrency = workflow_mapping_block(
+            workflow_path.read_text().splitlines(), "concurrency", 0
+        )
+        group = concurrency.get("group", ("",))[0] if concurrency else ""
+        cancel = concurrency.get("cancel-in-progress", ("",))[0] if concurrency else ""
+        if not group or not cancel or cancel.lower() == "false":
+            issues.append(
+                f".github/workflows/{workflow_name}: PR/push CI workflow must declare a "
+                "concurrency group with cancel-in-progress enabled so new runs cancel superseded runners"
+            )
     if "detect_container_overflow=0" in ci_text:
         issues.append(
             ".github/workflows/ci-build.yml: container-overflow detection must not be disabled globally"

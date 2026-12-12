@@ -38,6 +38,10 @@ on:
         type: string
         default: ''
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name != 'workflow_dispatch' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
 # Preserve the complete secret-neutral quality gate for PR, push and manual events.
 # The optional read-only metadata diagnostic stays outside every build/publish DAG.
 jobs:
