@@ -523,8 +523,8 @@ class StaticAnalysisRegressionTest(unittest.TestCase):
         self.assertEqual([child.index(statement) for statement in ordered],
                          sorted(child.index(statement) for statement in ordered))
         startup = function_body(source, "bool startAndWaitUntilReady(")
-        self.assertIn("waitForStarted( 5000 )", startup)
-        self.assertIn("readyContents_ = waitForPublishedContent( readyPath_ );", startup)
+        self.assertIn("waitForStarted( 20000 )", startup)
+        self.assertIn("readyContents_ = tryReadPublishedContent( readyPath_ );", startup)
         self.assertIn('waitUntilMarkerRecordCoherent() || failStartup( "marker-coherence" )', startup)
         release = function_body(source, "bool releaseAndWait(")
         for body in (startup, release):
@@ -580,7 +580,7 @@ class StaticAnalysisRegressionTest(unittest.TestCase):
         self.assertIn("if ( !*cleanup.releaseWait )", cleanup)
         self.assertIn("catch ( ... )", cleanup)
         release = function_body(source, "bool releaseAndWait(")
-        self.assertIn("createSignalFile( releasePath_ ) && process_.waitForFinished( 5000 )",
+        self.assertIn("createSignalFile( releasePath_ ) && process_.waitForFinished( 20000 )",
                       release)
 
     def test_failed_clear_wait_reports_facts_without_changing_its_budget(self):
