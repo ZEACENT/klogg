@@ -198,6 +198,7 @@ PartialSearchResults filterLines( const PatternMatcher& matcher,
             const auto lineNumber = chunkStart + LinesCount{ matchedIdx };
             results.matchingLines.add( lineNumber.get() );
         }
+        results.matchingLines.runOptimize();
         return results;
     }
 
@@ -213,6 +214,7 @@ PartialSearchResults filterLines( const PatternMatcher& matcher,
             results.matchingLines.add( lineNumber.get() );
         }
     }
+    results.matchingLines.runOptimize();
     return results;
 }
 

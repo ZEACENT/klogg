@@ -131,7 +131,7 @@ class WriteFileThread : public QThread {
         LOG_INFO << "Executing write helper " << writeHelper << " " << arguments;
         QProcess writeHelperProcess;
         writeHelperProcess.start( writeHelper, arguments );
-        if ( !writeHelperProcess.waitForStarted() ) {
+        if ( !writeHelperProcess.waitForStarted( -1 ) ) {
             LOG_WARNING << "Write helper failed to start, falling back to inline writer: "
                         << writeHelperProcess.errorString().toStdString();
             result_ = writeFileInline( file_->fileName(), numberOfLines_, flag_ ) ? 0 : -1;

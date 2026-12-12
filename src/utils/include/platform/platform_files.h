@@ -21,6 +21,7 @@
 #define KLOGG_PLATFORM_FILES_H
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 
 #include <QDateTime>
@@ -40,6 +41,11 @@ bool operator==( const FileIdentity& left, const FileIdentity& right );
 bool operator!=( const FileIdentity& left, const FileIdentity& right );
 std::optional<FileIdentity> fileIdentity( const QFileDevice& file );
 std::optional<FileIdentity> fileIdentity( const QString& path );
+// True only when `file` is an open handle whose pathname `path` has been
+// deleted (unlinked / moved away / marked delete-pending on Windows). Returns
+// false if `path` still refers to `file`, was externally replaced by another
+// entry, or cannot be confirmed missing.
+bool isFileDeletedAtPath( const QFileDevice& file, const QString& path );
 
 enum class ReadOnlyFileOpenStatus : std::uint8_t { Opened, Missing, Failed, NotRegular };
 
@@ -95,6 +101,35 @@ constexpr bool pollingEnabledDefault = false;
 bool ensureOwnerOnlyDirectory( const QString& path );
 bool restrictRegularFileToOwner( const QString& path );
 bool ownerOnlyAccessIsEnforced( const QString& path );
+
+// Independent read-only handle bound to an already-open regular file object.
+// Survives pathname rename/unlink without reopening the pathname, supports
+// thread-safe positional reads without disturbing the source QFile offset, and
+// can be destroyed on any thread.
+class SharedReadOnlyHandle final {
+public:
+    static std::shared_ptr<SharedReadOnlyHandle> duplicateFrom( const QFileDevice& file,
+                                                                QString* error = nullptr );
+    ~SharedReadOnlyHandle();
+
+    SharedReadOnlyHandle( const SharedReadOnlyHandle& ) = delete;
+    SharedReadOnlyHandle& operator=( const SharedReadOnlyHandle& ) = delete;
+
+    // Positional thread-safe read at [offset, offset + maxLength).
+    // Returns bytes read (0 at EOF, -1 on error).
+    qint64 readAt( qint64 offset, char* buffer, qint64 maxLength,
+                   QString* error = nullptr ) const;
+    bool isValid() const noexcept;
+
+private:
+    struct Impl;
+    explicit SharedReadOnlyHandle( std::unique_ptr<Impl> impl ) noexcept;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Best-effort hint that sequential scan bytes in [offset, offset + length) are
+// no longer needed in the OS page cache (POSIX_FADV_DONTNEED on Linux).
+void adviseDontNeed( const QFileDevice& file, qint64 offset, qint64 length ) noexcept;
 
 } // namespace klogg::platform
 

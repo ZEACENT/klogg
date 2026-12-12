@@ -520,6 +520,55 @@ class PerfBudgetMarkerContractTest(unittest.TestCase):
                 )
 
 
+class FixedProcessWaitTimeoutRuleTest(unittest.TestCase):
+    def test_fixed_process_waits_and_default_wait_for_started_are_flagged(self):
+        for snippet in (
+            'child.waitForStarted( 5000 );',
+            'child.waitForFinished( 30000 );',
+            'child->waitForFinished( ChildTimeoutMs );',
+            'child.waitForStarted();',
+            'child.waitForFinished(\n    5000\n);',
+        ):
+            findings = scan(snippet)
+            self.assertEqual(
+                [f.rule for f in findings],
+                ["fixed-process-wait-timeout"],
+                snippet,
+            )
+
+    def test_os_event_probe_and_future_waits_are_allowed(self):
+        for snippet in (
+            'child.waitForStarted( -1 );',
+            'child.waitForFinished( -1 );',
+            'child.waitForFinished( 0 );',
+            'future.waitForFinished();',
+            'job->waitForFinished();',
+        ):
+            self.assertEqual(scan(snippet), [], snippet)
+
+    def test_reasoned_timing_marker_allows_intentional_finite_timeout(self):
+        self.assertEqual(
+            scan(
+                'child.waitForFinished( 5000 ); '
+                '// lint-allow: test-timing -- fallback before kill()'
+            ),
+            [],
+        )
+
+    def test_unreasoned_or_spoofed_marker_is_rejected(self):
+        for snippet in (
+            'child.waitForFinished( 5000 ); // lint-allow: test-timing',
+            'child.waitForFinished( 5000 ); // lint-allow: test-timing --',
+            'const char* s = "// lint-allow: test-timing -- spoof";\nchild.waitForFinished( 5000 );',
+        ):
+            findings = scan(snippet)
+            self.assertEqual(
+                [f.rule for f in findings],
+                ["fixed-process-wait-timeout"],
+                snippet,
+            )
+
+
 class ScopeTest(unittest.TestCase):
     def test_non_test_files_are_not_scanned(self):
         self.assertEqual(

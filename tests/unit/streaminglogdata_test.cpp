@@ -3414,3 +3414,133 @@ TEST_CASE( "Streaming model and truncation are authoritative before presentation
     CHECK( loading.count() == 1 );
     CHECK( data.getLineString( 0_lnum ) == QStringLiteral( "latest" ) );
 }
+
+TEST_CASE( "StreamingLogData recreates a deleted bound output file on finishInput",
+           "[streaming][capture-output][output-deleted-recovery]" )
+{
+    const auto ansiMode = GENERATE( LiveLogSaveAnsiMode::Strip, LiveLogSaveAnsiMode::Preserve );
+    const auto removeParentDirectory = GENERATE( false, true );
+
+    QTemporaryDir tempDir;
+    REQUIRE( tempDir.isValid() );
+
+    StreamingLogData logData( makeCaptureId(), tempDir.path() );
+    if ( StreamingLogDataTimerTestAccess::pending( logData ) ) {
+        StreamingLogDataTimerTestAccess::deliver( logData );
+    }
+
+    const auto subDir = tempDir.filePath( QStringLiteral( "nested" ) );
+    REQUIRE( QDir().mkpath( subDir ) );
+    const auto outputPath = QDir( subDir ).filePath( QStringLiteral( "capture.log" ) );
+    REQUIRE( logData.bindOutputFile( outputPath, ansiMode ) );
+    logData.appendUtf8( QByteArrayLiteral( "\x1b[32mline1\x1b[0m\n" ) );
+
+    if ( removeParentDirectory ) {
+        if ( !QDir( subDir ).removeRecursively() ) {
+            SUCCEED( "Platform does not allow deleting the parent directory of an open file" );
+            return;
+        }
+    }
+    else {
+        REQUIRE( QFile::remove( outputPath ) );
+    }
+
+    logData.appendUtf8( QByteArrayLiteral( "\x1b[31mline2\x1b[0m\ntrailing" ) );
+    logData.finishInput();
+
+    CHECK( QFileInfo::exists( outputPath ) );
+    CHECK( logData.hasActiveOutputBinding( outputPath, ansiMode ) );
+    CHECK_FALSE( logData.captureOutputError().has_value() );
+
+    QFile recreated( outputPath );
+    REQUIRE( recreated.open( QIODevice::ReadOnly ) );
+    const auto expected = ansiMode == LiveLogSaveAnsiMode::Preserve
+                              ? QByteArrayLiteral( "\x1b[32mline1\x1b[0m\n"
+                                                   "\x1b[31mline2\x1b[0m\ntrailing" )
+                              : QByteArrayLiteral( "line1\nline2\ntrailing" );
+    CHECK( recreated.readAll() == expected );
+
+    // Subsequent appends after recovery keep writing to the recreated file with
+    // the finalized record separator preserved.
+    logData.appendUtf8( QByteArrayLiteral( "after-recovery\n" ) );
+    logData.finishInput();
+    REQUIRE( recreated.seek( 0 ) );
+    CHECK( recreated.readAll() == expected + QByteArrayLiteral( "\nafter-recovery\n" ) );
+}
+
+TEST_CASE( "StreamingLogData reports degradation when a deleted bound output cannot be recreated",
+           "[streaming][capture-output][output-deleted-recovery]" )
+{
+    const auto ansiMode = GENERATE( LiveLogSaveAnsiMode::Strip, LiveLogSaveAnsiMode::Preserve );
+
+    QTemporaryDir tempDir;
+    REQUIRE( tempDir.isValid() );
+
+    StreamingLogData logData( makeCaptureId(), tempDir.path() );
+    if ( StreamingLogDataTimerTestAccess::pending( logData ) ) {
+        StreamingLogDataTimerTestAccess::deliver( logData );
+    }
+
+    const auto subDir = tempDir.filePath( QStringLiteral( "blocked" ) );
+    REQUIRE( QDir().mkpath( subDir ) );
+    const auto outputPath = QDir( subDir ).filePath( QStringLiteral( "capture.log" ) );
+    REQUIRE( logData.bindOutputFile( outputPath, ansiMode ) );
+    logData.appendUtf8( QByteArrayLiteral( "line1\n" ) );
+
+    if ( !QDir( subDir ).removeRecursively() ) {
+        SUCCEED( "Platform does not allow deleting the parent directory of an open file" );
+        return;
+    }
+
+    // Replace the deleted parent directory with a regular file so recreation fails.
+    QFile blocker( subDir );
+    REQUIRE( blocker.open( QIODevice::WriteOnly ) );
+    REQUIRE( blocker.write( QByteArrayLiteral( "not-a-directory" ) ) > 0 );
+    blocker.close();
+
+    SafeQSignalSpy outputSpy( &logData, SIGNAL( captureOutputChanged( bool, CaptureOutputError ) ) );
+    logData.finishInput();
+
+    REQUIRE( outputSpy.count() >= 1 );
+    CHECK( outputSpy.at( outputSpy.count() - 1 ).at( 0 ).toBool() == false );
+    CHECK( logData.captureOutputError() == CaptureOutputError::Open );
+    CHECK_FALSE( logData.hasActiveOutputBinding( outputPath, ansiMode ) );
+}
+
+TEST_CASE( "StreamingLogData recovers deleted rolling output before an append triggers rotation",
+           "[streaming][capture-output][output-deleted-recovery]" )
+{
+    const auto ansiMode = GENERATE( LiveLogSaveAnsiMode::Strip, LiveLogSaveAnsiMode::Preserve );
+
+    QTemporaryDir tempDir;
+    REQUIRE( tempDir.isValid() );
+
+    StreamingLogData logData( makeCaptureId(), tempDir.path() );
+    if ( StreamingLogDataTimerTestAccess::pending( logData ) ) {
+        StreamingLogDataTimerTestAccess::deliver( logData );
+    }
+
+    const auto outputPath = tempDir.filePath( QStringLiteral( "rolling.log" ) );
+    CaptureStore::Limits limits;
+    limits.rollingMaxFileSize = 10;
+    limits.rollingBackupCount = 2;
+    logData.setCaptureLimits( limits );
+    REQUIRE( logData.bindOutputFile( outputPath, ansiMode ) );
+    logData.appendUtf8( QByteArrayLiteral( "aaaa\n" ) );
+    REQUIRE( QFileInfo::exists( outputPath ) );
+
+    if ( !QFile::remove( outputPath ) ) {
+        SUCCEED( "Platform does not allow unlinking an open rolling file" );
+        return;
+    }
+    REQUIRE_FALSE( QFileInfo::exists( outputPath ) );
+
+    // Append enough bytes to exceed the 10-byte rolling limit BEFORE any flush
+    // timer fires; recovery must recreate the file before rotation runs.
+    logData.appendUtf8( QByteArrayLiteral( "bbbbbb\n" ) );
+    logData.finishInput();
+
+    CHECK( QFileInfo::exists( outputPath ) );
+    CHECK( logData.hasActiveOutputBinding( outputPath, ansiMode ) );
+    CHECK_FALSE( logData.captureOutputError().has_value() );
+}

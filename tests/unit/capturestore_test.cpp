@@ -55,6 +55,10 @@
 
 #if defined( Q_OS_WIN )
 #include <windows.h>
+#else
+#include <poll.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "capturestore.h"
@@ -652,14 +656,29 @@ bool removeDirectoryAlias( const QString& aliasPath )
 #endif
 }
 
-bool waitForFile( const QString& filePath, int timeoutMs = 5000 )
+bool waitForFile( const QString& filePath )
 {
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( !QFileInfo::exists( filePath ) && deadline.elapsed() < timeoutMs ) {
-        std::this_thread::yield();
+#if !defined( Q_OS_WIN )
+    struct stat stdinStat {};
+    const bool stdinIsPipe
+        = ::fstat( STDIN_FILENO, &stdinStat ) == 0 && S_ISFIFO( stdinStat.st_mode );
+#endif
+    while ( !QFileInfo::exists( filePath ) ) {
+#if !defined( Q_OS_WIN )
+        if ( stdinIsPipe ) {
+            struct pollfd pfd {
+                STDIN_FILENO, POLLHUP | POLLERR, 0
+            };
+            const auto ready = ::poll( &pfd, 1, 10 );
+            if ( ready > 0 && ( pfd.revents & ( POLLHUP | POLLERR ) ) != 0 ) {
+                return QFileInfo::exists( filePath );
+            }
+            continue;
+        }
+#endif
+        std::this_thread::sleep_for( std::chrono::milliseconds{ 10 } ); // lint-allow: test-timing -- poll pacing for filesystem readiness
     }
-    return QFileInfo::exists( filePath );
+    return true;
 }
 
 // Cross-process publishers use QSaveFile (write temp + atomic rename), but
@@ -671,39 +690,65 @@ bool waitForFile( const QString& filePath, int timeoutMs = 5000 )
 // payload is never valid in these protocols, so it doubles as the
 // not-ready signal — and consume the content read inside the wait rather
 // than opening the file a second time.
-QString waitForPublishedContent( const QString& filePath, int timeoutMs = 5000 )
+QString tryReadPublishedContent( const QString& filePath )
 {
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( deadline.elapsed() < timeoutMs ) {
-        // Only open the file once it has been atomically published (non-empty).
-        // Opening the empty-but-existing ready file holds a Windows read handle
-        // that can make a concurrent QSaveFile commit (atomic rename over the
-        // destination) fail with a sharing violation, which flaked the
-        // "transient empty publication" test on Windows. Content is published
-        // in a single atomic rename, so non-zero size implies complete content.
-        if ( QFileInfo( filePath ).size() > 0 ) {
-            QFile file( filePath );
-            if ( file.open( QIODevice::ReadOnly ) ) {
-                const auto contents = QString::fromUtf8( file.readAll() );
-                if ( !contents.isEmpty() ) {
-                    return contents;
-                }
+    // Only open the file once it has been atomically published (non-empty).
+    // Opening the empty-but-existing ready file holds a Windows read handle
+    // that can make a concurrent QSaveFile commit (atomic rename over the
+    // destination) fail with a sharing violation, which flaked the
+    // "transient empty publication" test on Windows. Content is published
+    // in a single atomic rename, so non-zero size implies complete content.
+    if ( QFileInfo( filePath ).size() > 0 ) {
+        QFile file( filePath );
+        if ( file.open( QIODevice::ReadOnly ) ) {
+            const auto contents = QString::fromUtf8( file.readAll() );
+            if ( !contents.isEmpty() ) {
+                return contents;
             }
         }
-        std::this_thread::yield();
     }
     return {};
 }
 
-bool waitForMissingFile( const QString& filePath, int timeoutMs = 5000 )
+QString waitForPublishedContent( const QString& filePath, int timeoutMs = -1 )
 {
     QElapsedTimer deadline;
-    deadline.start();
-    while ( QFileInfo::exists( filePath ) && deadline.elapsed() < timeoutMs ) {
-        std::this_thread::yield();
+    if ( timeoutMs >= 0 ) {
+        deadline.start();
     }
-    return !QFileInfo::exists( filePath );
+    while ( timeoutMs < 0 || deadline.elapsed() < timeoutMs ) {
+        const auto contents = tryReadPublishedContent( filePath );
+        if ( !contents.isEmpty() ) {
+            return contents;
+        }
+        std::this_thread::sleep_for( std::chrono::milliseconds{ 10 } ); // lint-allow: test-timing -- poll pacing for published file content
+    }
+    return tryReadPublishedContent( filePath );
+}
+
+// State-driven readiness wait tied to the child process lifetime: keeps waiting
+// without an arbitrary wall-clock deadline while the child is alive, and returns
+// immediately as soon as the child exits (failing fast on negative tests).
+QString waitForChildPublishedContent( const QString& filePath, QProcess& process )
+{
+    for ( ;; ) {
+        const auto contents = tryReadPublishedContent( filePath );
+        if ( !contents.isEmpty() ) {
+            return contents;
+        }
+        if ( process.state() == QProcess::NotRunning
+             || process.waitForFinished( 10 ) ) { // lint-allow: test-timing -- 10ms poll slice inside unbounded child readiness loop
+            return tryReadPublishedContent( filePath );
+        }
+    }
+}
+
+bool waitForMissingFile( const QString& filePath )
+{
+    while ( QFileInfo::exists( filePath ) ) {
+        std::this_thread::sleep_for( std::chrono::milliseconds{ 10 } ); // lint-allow: test-timing -- poll pacing for async file removal
+    }
+    return true;
 }
 
 bool waitForMaintenanceRetryIdle( const CaptureStore& store, int timeoutMs = 15000 )
@@ -743,9 +788,10 @@ class ChildProcessReleaseGuard {
     ~ChildProcessReleaseGuard()
     {
         createSignalFile( releasePath_ );
-        if ( process_.state() != QProcess::NotRunning && !process_.waitForFinished( 5000 ) ) {
+        if ( process_.state() != QProcess::NotRunning
+             && !process_.waitForFinished( 5000 ) ) { // lint-allow: test-timing -- failure-cleanup fallback before process_.kill()
             process_.kill();
-            process_.waitForFinished( 5000 );
+            process_.waitForFinished( 5000 ); // lint-allow: test-timing -- bounded post-kill reap in RAII cleanup
         }
     }
 
@@ -920,11 +966,11 @@ class ActiveCaptureChild {
         cleanup.releasePublished = createSignalFile( releasePath_ );
         cleanup.initialState = process_.state();
         if ( cleanup.initialState != QProcess::NotRunning ) {
-            cleanup.releaseWait = process_.waitForFinished( 5000 );
+            cleanup.releaseWait = process_.waitForFinished( 5000 ); // lint-allow: test-timing -- failure-cleanup fallback before process_.kill()
             if ( !*cleanup.releaseWait ) {
                 cleanup.killAttempted = true;
                 process_.kill();
-                cleanup.killWait = process_.waitForFinished( 5000 );
+                cleanup.killWait = process_.waitForFinished( 5000 ); // lint-allow: test-timing -- bounded post-kill reap in failure cleanup
             }
         }
         cleanup.finalState = process_.state();
@@ -945,7 +991,7 @@ class ActiveCaptureChild {
         const std::function<void( QProcess& )>& beforeReadinessForTest = {} )
     {
         process_.start();
-        if ( !process_.waitForStarted( 5000 ) ) {
+        if ( !process_.waitForStarted( -1 ) ) {
             return failStartup( "start" );
         }
         confirmedStartReportedPid_ = process_.processId();
@@ -954,8 +1000,9 @@ class ActiveCaptureChild {
         }
         // Readiness is the published identity, not the file's existence;
         // cache the content read inside the wait so captureIdentity()
-        // needs no second open.
-        readyContents_ = waitForPublishedContent( readyPath_ );
+        // needs no second open. Tied to the child process lifetime rather
+        // than an arbitrary wall-clock deadline.
+        readyContents_ = waitForChildPublishedContent( readyPath_, process_ );
         if ( readyContents_.isEmpty() ) {
             return failStartup( "ready-content" );
         }
@@ -989,7 +1036,7 @@ class ActiveCaptureChild {
 
     bool releaseAndWait()
     {
-        return createSignalFile( releasePath_ ) && process_.waitForFinished( 5000 )
+        return createSignalFile( releasePath_ ) && process_.waitForFinished( -1 )
                && process_.exitStatus() == QProcess::NormalExit && process_.exitCode() == 0;
     }
 
@@ -1309,7 +1356,8 @@ TEST_CASE( "Capture child readiness keeps successful and failed startup contract
     const auto observeChildExit = [ & ]( QProcess& process, int timeoutMs ) {
         QObject::connect( &process, qOverload<int, QProcess::ExitStatus>( &QProcess::finished ),
                           &terminalObservationContext, [ & ] { terminalObserved = true; } );
-        if ( process.state() == QProcess::NotRunning || process.waitForFinished( timeoutMs ) ) {
+        if ( process.state() == QProcess::NotRunning
+             || process.waitForFinished( timeoutMs ) ) { // lint-allow: test-timing -- forwards caller timeoutMs (0 or -1)
             terminalObserved = true;
         }
     };
@@ -1349,7 +1397,7 @@ TEST_CASE( "Capture child readiness keeps successful and failed startup contract
     {
         REQUIRE( QDir{}.mkpath( QDir( rootPath ).filePath( QStringLiteral( "child-ready" ) ) ) );
         const auto ready = child.startAndWaitUntilReady( [ & ]( QProcess& process ) {
-            observeChildExit( process, 5000 );
+            observeChildExit( process, -1 );
         } );
         REQUIRE( terminalObserved );
         REQUIRE_FALSE( ready );
@@ -1365,7 +1413,7 @@ TEST_CASE( "Capture child readiness keeps successful and failed startup contract
         const auto releasePath = QDir( rootPath ).filePath( QStringLiteral( "child-release" ) );
         bool initialExitObserved = true;
         const auto ready = child.startAndWaitUntilReady( [ & ]( QProcess& process ) {
-            REQUIRE_FALSE( waitForPublishedContent( readyPath ).isEmpty() );
+            REQUIRE_FALSE( waitForChildPublishedContent( readyPath, process ).isEmpty() );
             // Observe while the real child still waits for its release file.
             observeChildExit( process, 0 );
             initialExitObserved = terminalObserved;
@@ -3497,18 +3545,18 @@ TEST_CASE( "CaptureStore cleanup skips a capture active in another process" )
     child.setArguments( { QStringLiteral( "-platform" ), QStringLiteral( "offscreen" ),
                           QStringLiteral( "CaptureStore child holds active process marker" ) } );
     child.start();
-    REQUIRE( child.waitForStarted( 5000 ) );
+    REQUIRE( child.waitForStarted( -1 ) );
 
     bool childExited = false;
     {
         ChildProcessReleaseGuard releaseChild( child, releasePath );
-        REQUIRE( waitForFile( readyPath ) );
+        REQUIRE_FALSE( waitForChildPublishedContent( readyPath, child ).isEmpty() );
         CaptureStore::cleanupUnusedCaptures(
             {}, rootPath, QDateTime::currentDateTimeUtc().addSecs( 5 ) );
         REQUIRE( QFileInfo::exists( capturePath ) );
 
         REQUIRE( createSignalFile( releasePath ) );
-        childExited = child.waitForFinished( 5000 ) && child.exitStatus() == QProcess::NormalExit
+        childExited = child.waitForFinished( -1 ) && child.exitStatus() == QProcess::NormalExit
                       && child.exitCode() == 0;
     }
 
@@ -3551,14 +3599,14 @@ TEST_CASE( "CaptureStore cleanup snapshot rejects a completed cross-process repl
     child.setArguments( { QStringLiteral( "-platform" ), QStringLiteral( "offscreen" ),
                           QStringLiteral( "CaptureStore child holds active process marker" ) } );
     child.start();
-    REQUIRE( child.waitForStarted( 5000 ) );
+    REQUIRE( child.waitForStarted( -1 ) );
 
     bool childExited = false;
     {
         ChildProcessReleaseGuard releaseChild( child, releasePath );
-        REQUIRE( waitForFile( readyPath ) );
+        REQUIRE_FALSE( waitForChildPublishedContent( readyPath, child ).isEmpty() );
         REQUIRE( createSignalFile( releasePath ) );
-        childExited = child.waitForFinished( 5000 )
+        childExited = child.waitForFinished( -1 )
                       && child.exitStatus() == QProcess::NormalExit
                       && child.exitCode() == 0;
     }

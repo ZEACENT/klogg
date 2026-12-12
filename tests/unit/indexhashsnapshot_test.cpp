@@ -4,35 +4,41 @@
 #include <memory>
 #include <variant>
 #include <QFile>
-#include <QTemporaryFile>
+#include <QTemporaryDir>
 
 #include "logdataworker.h"
 
-TEST_CASE( "Index change-detection hashes describe retained bytes rather than a later source rewrite",
+TEST_CASE( "Index change-detection hashes describe indexed bytes rather than a later replacement",
            "[indexedcontent][index-hash-snapshot]" )
 {
-    QTemporaryFile file;
-    REQUIRE( file.open() );
-    REQUIRE( file.write( "first\n" ) == 6 );
-    REQUIRE( file.flush() );
-    const auto path = file.fileName();
-    file.close();
+    QTemporaryDir dir;
+    REQUIRE( dir.isValid() );
+    const auto path = dir.filePath( QStringLiteral( "source.log" ) );
+    const auto rotatedPath = dir.filePath( QStringLiteral( "source.rotated.log" ) );
+    {
+        QFile file{ path };
+        REQUIRE( file.open( QIODevice::WriteOnly ) );
+        REQUIRE( file.write( "first\n" ) == 6 );
+        REQUIRE( file.flush() );
+    }
     auto data = std::make_shared<IndexingData>();
     AtomicFlag cancelled;
     FullIndexOperation operation{ path, data, cancelled };
     std::atomic_bool attempted{ false };
-    std::atomic_bool rewritten{ false };
-    // Direct callback: complete the rewrite after the parser retains its last
-    // block, but before the coordinator finishes the indexing operation.
+    std::atomic_bool replaced{ false };
+    // Direct callback: rename the open source to a sibling path and create a
+    // replacement at the original pathname before final hash publication.
     QObject::connect( &operation, &IndexOperation::indexingProgressed, [&]( int progress ) {
         if ( progress != 100 || attempted.exchange( true ) ) return;
-        QFile changed{ path };
-        if ( changed.open( QIODevice::WriteOnly ) ) {
-            rewritten.store( changed.write( "other\n" ) == 6 && changed.flush() );
+        if ( QFile::rename( path, rotatedPath ) ) {
+            QFile changed{ path };
+            if ( changed.open( QIODevice::WriteOnly ) ) {
+                replaced.store( changed.write( "other\n" ) == 6 && changed.flush() );
+            }
         }
     } );
     REQUIRE( std::get<bool>( operation.run() ) );
-    REQUIRE( rewritten.load() );
+    REQUIRE( replaced.load() );
     IndexingData::ConstAccessor indexed{ data.get() };
     const auto snapshot = indexed.getContentSnapshot();
     REQUIRE( snapshot );

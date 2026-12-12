@@ -279,6 +279,9 @@ void AdbLogcatSource::retireTransport()
 
 void AdbLogcatSource::startTransport()
 {
+    if ( logData_ ) {
+        (void) logData_->ensureBoundOutputFile();
+    }
     persistenceSchedulingArmed_ = true;
     const auto generation = nextGeneration();
     reportedErrorGeneration_.reset();
@@ -344,6 +347,9 @@ bool AdbLogcatSource::reconnectSource()
     if ( sessionData_.readOnlyCompatibility ) {
         lastError_ = tr( "This compatibility session is read-only." );
         return false;
+    }
+    if ( logData_ ) {
+        (void) logData_->ensureBoundOutputFile();
     }
     if ( controllerRestart_ ) {
         lastError_.clear();
@@ -587,6 +593,9 @@ void AdbLogcatSource::openTransport( Generation generation,
             controllerFailure_( generation, error );
         }
         return;
+    }
+    if ( logData_ ) {
+        (void) logData_->ensureBoundOutputFile();
     }
     persistenceSchedulingArmed_ = true;
     beginDeliveryGeneration( generation );

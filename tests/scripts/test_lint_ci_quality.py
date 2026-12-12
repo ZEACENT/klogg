@@ -850,12 +850,12 @@ jobs:
             "PrefetchIosNativeSources": {"DependencyModePreflight"},
             "BuildIosNativeX64": {"SaveVersion", "PrefetchIosNativeSources"},
             "BuildIosNativeArm64": {"SaveVersion", "PrefetchIosNativeSources"},
-            "MacPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight"},
-            "MacArmPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight"},
+            "MacPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight", "BuildAdbMacX64", "BuildIosNativeX64"},
+            "MacArmPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight", "BuildAdbMacArm64", "BuildIosNativeArm64"},
             "MacSanitizers": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight"},
             "WindowsPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "PrefetchWindowsTools", "ReleaseQualificationPreflight"},
             "WindowsAsan": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "PrefetchWindowsTools", "ReleaseQualificationPreflight"},
-            "ci-gate": {"BuildAdbLinuxArm64", "BuildAdbWindowsX64", "BuildAdbMacX64", "BuildAdbMacArm64", "BuildIosNativeX64", "BuildIosNativeArm64", "LinuxPackages", "LinuxSanitizers", "LinuxTsan", "MacPackages", "MacArmPackages", "MacSanitizers", "WindowsPackages", "WindowsAsan"},
+            "ci-gate": {"BuildAdbLinuxArm64", "BuildAdbWindowsX64", "LinuxPackages", "LinuxSanitizers", "LinuxTsan", "MacPackages", "MacArmPackages", "MacSanitizers", "WindowsPackages", "WindowsAsan"},
             "DispatchContinuous": {"ci-gate"},
         }
         self.assertEqual(needs, expected_needs)
@@ -877,6 +877,11 @@ jobs:
                     MODULE.workflow_job_matrix_values(blocks[job]).get("label"),
                     labels,
                 )
+
+        # Peak macOS runner demand must stay <= 5 (GitHub hosted macOS cap):
+        # x86_64 producers -> MacPackages (<= 2), arm64 producers -> MacArmPackages (<= 2),
+        # and MacSanitizers with max-parallel: 1 (<= 1).
+        self.assertIn("max-parallel: 1", "\n".join(blocks["MacSanitizers"]))
 
     def test_static_matrix_exclude_fails_closed_for_mapping_row_fields(self):
         workflow = """\
@@ -2169,12 +2174,16 @@ jobs:
                 "PrefetchCpmCache",
                 "PrefetchBoost",
                 "ReleaseQualificationPreflight",
+                "BuildAdbMacX64",
+                "BuildIosNativeX64",
             },
             "MacArmPackages": {
                 "SaveVersion",
                 "PrefetchCpmCache",
                 "PrefetchBoost",
                 "ReleaseQualificationPreflight",
+                "BuildAdbMacArm64",
+                "BuildIosNativeArm64",
             },
             "WindowsPackages": {
                 "SaveVersion",
@@ -2197,10 +2206,6 @@ jobs:
             {
                 "BuildAdbLinuxArm64",
                 "BuildAdbWindowsX64",
-                "BuildAdbMacX64",
-                "BuildAdbMacArm64",
-                "BuildIosNativeX64",
-                "BuildIosNativeArm64",
                 "LinuxPackages",
                 "LinuxSanitizers",
                 "LinuxTsan",
@@ -4744,6 +4749,28 @@ jobs:
             "          SPOOF='trap rollback_continuous_promotion ERR'",
         )
         self.assertIn(self.CRITICAL_MESSAGE, self.issues("continuous", string_spoof))
+
+
+class WorkflowConcurrencyCancellationTest(unittest.TestCase):
+    def test_pr_and_push_ci_workflows_cancel_superseded_runs(self):
+        for name in (
+            "ci-build.yml",
+            "lint.yml",
+            "codeql-analysis.yml",
+            "coverage.yml",
+            "static-analysis.yml",
+        ):
+            with self.subTest(workflow=name):
+                text = (ROOT / ".github" / "workflows" / name).read_text()
+                block = MODULE.workflow_mapping_block(
+                    text.splitlines(), "concurrency", 0
+                )
+                self.assertIsNotNone(block)
+                assert block is not None
+                self.assertTrue(block.get("group", ("",))[0])
+                cancel = block.get("cancel-in-progress", ("",))[0]
+                self.assertTrue(cancel)
+                self.assertNotEqual(cancel.lower(), "false")
 
 
 if __name__ == "__main__":

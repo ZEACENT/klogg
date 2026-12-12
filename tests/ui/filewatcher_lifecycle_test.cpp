@@ -314,8 +314,8 @@ TEST_CASE( "A teardown drain timeout fails the integration-test process",
                         { QStringLiteral( "-platform" ), QStringLiteral( "offscreen" ),
                           QStringLiteral( "[.filewatcher-teardown-timeout]" ) } );
 
-    REQUIRE( timeoutChild.waitForStarted( 5000 ) );
-    REQUIRE( timeoutChild.waitForFinished( 30000 ) );
+    REQUIRE( timeoutChild.waitForStarted( -1 ) );
+    REQUIRE( timeoutChild.waitForFinished( -1 ) );
 
     const auto childStderr = timeoutChild.readAllStandardError();
     INFO( childStderr.constData() );

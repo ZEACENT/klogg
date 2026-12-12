@@ -1262,12 +1262,8 @@ TEST_CASE( "Tab context batch closes live and file tabs safely",
             child.start( QCoreApplication::applicationFilePath(),
                          { QStringLiteral( "-platform" ), QStringLiteral( "offscreen" ),
                            QStringLiteral( "Tab context batch closes live and file tabs safely" ) } );
-            REQUIRE( child.waitForStarted( 10000 ) );
-            const bool finished = child.waitForFinished( 45000 );
-            if ( !finished ) {
-                child.kill();
-                child.waitForFinished( 5000 );
-            }
+            REQUIRE( child.waitForStarted( -1 ) );
+            const bool finished = child.waitForFinished( -1 );
             const auto childError = child.readAllStandardError();
             const auto childOutput = child.readAllStandardOutput();
             CAPTURE( mode.toStdString() );

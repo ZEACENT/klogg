@@ -28,8 +28,13 @@ class EarlyMacCompilationTest(unittest.TestCase):
     def assert_overlap(self, text, job):
         block = QUALITY.workflow_job_blocks(text)[job]
         needs = QUALITY.workflow_job_direct_value(block, 'needs')
-        self.assertNotIn('BuildAdb', needs)
-        self.assertNotIn('BuildIosNative', needs)
+        expected_producers = (
+            ("BuildAdbMacX64", "BuildIosNativeX64")
+            if job == "MacPackages"
+            else ("BuildAdbMacArm64", "BuildIosNativeArm64")
+        )
+        for producer in expected_producers:
+            self.assertIn(producer, needs)
         rows = steps(text, job)
         prepare = next(i for i, (fields, children) in enumerate(rows)
                        if fields.get('uses') == './.github/actions/agent-build'

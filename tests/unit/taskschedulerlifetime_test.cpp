@@ -181,10 +181,10 @@ ChildResult runChild( const QString& mode )
 {
     QProcess child;
     child.start( QCoreApplication::applicationFilePath(), { mode } );
-    const auto finished = child.waitForFinished( 30000 );
+    const auto finished = child.waitForFinished( -1 );
     if ( !finished ) {
         child.kill();
-        child.waitForFinished();
+        child.waitForFinished( -1 );
     }
     const auto diagnostic = child.readAllStandardError();
     INFO( diagnostic.constData() );

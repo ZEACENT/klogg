@@ -2999,6 +2999,54 @@ bool CaptureStore::adoptPublishedOutputFile( RollingFileManager output,
     return true;
 }
 
+bool CaptureStore::ensureOutputFilePresent()
+{
+    const std::lock_guard<std::recursive_mutex> lock( mutex_ );
+    if ( boundOutputFile_.isEmpty() || !rollingOutput_.isValid()
+         || !rollingOutput_.isDeletedOnDisk() ) {
+        return true;
+    }
+
+    const auto outputPath = boundOutputFile_;
+    // Release the unlinked/delete-pending handle before republishing so NTFS
+    // frees the pathname for atomic sibling publication.
+    rollingOutput_.close();
+    rollingOutput_ = RollingFileManager();
+    resetOutputFlushCounters();
+
+    const auto failRecovery = [ this ]( OutputFailure failure ) {
+        boundOutputFile_.clear();
+        outputFailure_ = failure;
+        return false;
+    };
+
+    try {
+        auto recreated = klogg::stagedoutput::recreateMissingOutput(
+            outputPath, limits_.rollingMaxFileSize, limits_.rollingBackupCount,
+            [ this ]( QIODevice* output ) { return writeCaptureToDevice( output ); } );
+        switch ( recreated.result ) {
+        case klogg::stagedoutput::Result::Published:
+            break;
+        case klogg::stagedoutput::Result::WriteFailure:
+            return failRecovery( OutputFailure::Write );
+        case klogg::stagedoutput::Result::FlushFailure:
+            return failRecovery( OutputFailure::Flush );
+        case klogg::stagedoutput::Result::DestinationExists:
+        case klogg::stagedoutput::Result::OpenFailure:
+        case klogg::stagedoutput::Result::PublishFailure:
+            return failRecovery( OutputFailure::Open );
+        }
+        if ( !adoptPublishedOutputFile( std::move( recreated.output ), outputPath,
+                                        finalRecordUnterminated() ) ) {
+            return failRecovery( OutputFailure::Open );
+        }
+        return true;
+    }
+    catch ( ... ) {
+        return failRecovery( OutputFailure::Write );
+    }
+}
+
 std::optional<klogg::platform::FileIdentity>
 CaptureStore::suspendOutputForReplacement( const QString& outputPath )
 {

@@ -237,6 +237,10 @@ public:
     bool bindOutputFile( const QString& outputPath, bool preserveExisting = false );
     bool adoptPublishedOutputFile( RollingFileManager output, const QString& outputPath,
                                    bool needsSeparator );
+    // Recreates the currently bound output file from the capture when its
+    // pathname was deleted on disk. Leaves intact and externally replaced
+    // destinations untouched.
+    bool ensureOutputFilePresent();
     // The caller must exclude appends throughout suspension and publication.
     // Restore only after a failed commit; a published replacement has consumed
     // the old binding and a failed cutover must abandon it instead.

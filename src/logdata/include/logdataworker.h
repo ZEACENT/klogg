@@ -126,18 +126,6 @@ public:
         return data_->getNbLines();
     }
 
-    // Get the position (in byte from the beginning of the file)
-    // of the end of the passed line.
-    OffsetInFile getEndOfLineOffset( LineNumber line ) const
-    {
-        return data_->getEndOfLineOffset( line );
-    }
-
-    klogg::vector<OffsetInFile> getEndOfLineOffsets( LineNumber line, LinesCount count ) const
-    {
-      return data_->getEndOfLineOffsets(line, count);
-    }
-
     // Get the guessed encoding for the content.
     QTextCodec* getEncodingGuess() const
     {
@@ -157,12 +145,10 @@ public:
         return data_->forceEncoding( codec );
     }
 
-    // Atomically add to all the existing
-    // indexing data.
-    void addAll( const klogg::vector<char>& block, LineLength length,
-                 const FastLinePositionArray& linePosition, QTextCodec* encoding )
+    // Atomically update indexing metadata for a processed block.
+    void addAll( const klogg::vector<char>& block, LineLength length, QTextCodec* encoding )
     {
-        data_->addAll( block, length, linePosition, encoding );
+        data_->addAll( block, length, encoding );
     }
 
     void setHeaderHash( quint64 digest, qint64 size )
@@ -227,11 +213,6 @@ private:
     // Get the total number of lines
     LinesCount getNbLines() const;
 
-    // Get the position (in byte from the beginning of the file)
-    // of the end of the passed line.
-    OffsetInFile getEndOfLineOffset( LineNumber line ) const;
-    klogg::vector<OffsetInFile> getEndOfLineOffsets( LineNumber line, LinesCount count ) const;
-
     // Get the guessed encoding for the content.
     QTextCodec* getEncodingGuess() const;
     void setEncodingGuess( QTextCodec* codec );
@@ -239,10 +220,8 @@ private:
     QTextCodec* getForcedEncoding() const;
     void forceEncoding( QTextCodec* codec );
 
-    // Atomically add to all the existing
-    // indexing data.
-    void addAll( const klogg::vector<char>& block, LineLength length,
-                 const FastLinePositionArray& linePosition, QTextCodec* encoding );
+    // Atomically update indexing metadata for a processed block.
+    void addAll( const klogg::vector<char>& block, LineLength length, QTextCodec* encoding );
 
     // Completely clear the indexing data.
     void clear();
@@ -255,9 +234,6 @@ private:
 
 private:
     mutable SharedMutex dataMutex_;
-
-    using LinePositionArrayType = std::variant<LinePositionArray, FastLinePositionArray>;
-    LinePositionArrayType linePosition_;
 
     LineLength maxLength_;
 
@@ -287,6 +263,11 @@ struct IndexingState {
 
     QTextCodec* encodingGuess{};
     QTextCodec* fileTextCodec{};
+
+    FileDigest headerDigest;
+    qint64 headerHashedBytes{};
+    bool preserveExistingHeaderHash{};
+    klogg::vector<char> tailWindow;
 };
 
 using OperationResult = std::variant<bool, MonitoredFileStatus>;
@@ -338,8 +319,9 @@ protected:
     const IndexingSettings settings_;
 
 private:
-    FastLinePositionArray parseDataBlock( OffsetInFile::UnderlyingType blockBegining,
-                                          const BlockBuffer& block, IndexingState& state ) const;
+    void parseDataBlock( OffsetInFile::UnderlyingType blockBeginning,
+                         const BlockBuffer& block, IndexingState& state,
+                         std::optional<LineLength> maximumLineLength );
 
     void guessEncoding( const BlockBuffer& block, IndexingData::MutateAccessor& scopedAccessor,
                         IndexingState& state ) const;

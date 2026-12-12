@@ -136,6 +136,7 @@ class StreamingLogData : public SearchableLogData {
     bool bindOutputFile( const QString& outputPath );
     bool bindOutputFile( const QString& outputPath, LiveLogSaveAnsiMode ansiMode );
     bool bindOutputFile( const QString& outputPath, LiveLogSaveAnsiMode ansiMode, OutputBindMode mode );
+    bool ensureBoundOutputFile();
     QString boundOutputFile() const;
     bool hasActiveOutputBinding( const QString& outputPath,
                                  LiveLogSaveAnsiMode ansiMode ) const;

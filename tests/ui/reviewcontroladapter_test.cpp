@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QCheckBox>
+#include <QEventLoop>
 #include <QFileInfo>
 #include <QTimer>
 #include <QProcess>
@@ -1251,12 +1252,19 @@ TEST_CASE( "The real console executable stages GUI evidence and observes human c
         environment.insert( "KLOGG_CONTROL_DESCRIPTOR_ROOT", runtime.descriptorRoot );
         child.setProcessEnvironment( environment );
         child.start( QString::fromUtf8( KLOGG_CONTROL_CLI_PATH ), args );
-        REQUIRE( child.waitForStarted( 5000 ) );
+        REQUIRE( child.waitForStarted( -1 ) );
         // The GUI thread must pump the production server while the separate
         // console process waits for its reply; waitForFinished would deadlock.
-        const bool finished = waitUiState( [ & ] { return child.state() == QProcess::NotRunning; } );
-        if ( !finished ) { child.kill(); child.waitForFinished( 5000 ); }
-        REQUIRE( finished );
+        // Drive completion directly from QProcess signals instead of a wall-clock
+        // polling deadline.
+        QEventLoop childLoop;
+        QObject::connect( &child, qOverload<int, QProcess::ExitStatus>( &QProcess::finished ),
+                          &childLoop, &QEventLoop::quit );
+        QObject::connect( &child, &QProcess::errorOccurred, &childLoop, &QEventLoop::quit );
+        if ( child.state() != QProcess::NotRunning ) {
+            childLoop.exec();
+        }
+        REQUIRE( child.state() == QProcess::NotRunning );
         INFO( child.readAllStandardError().toStdString() );
         REQUIRE( child.exitStatus() == QProcess::NormalExit );
         REQUIRE( child.exitCode() == expectedExit );

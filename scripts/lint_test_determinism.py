@@ -40,6 +40,15 @@ repository:
   Assertion polarity matters: ``CHECK_FALSE( elapsed < N )`` and
   ``CHECK( elapsed >= N )`` demand a *minimum* duration, so they are
   correctness assertions and stay in the default CI run.
+* Fixed ``QProcess`` wait timeouts (``waitForStarted( N )``,
+  ``waitForFinished( N )`` with any argument other than ``-1`` or ``0``, and
+  zero-argument ``waitForStarted()``, which silently defaults to 30000 ms)
+  flake under heavy sanitizer CI load. Use OS-event waits
+  (``waitForStarted( -1 )`` / ``waitForFinished( -1 )`` or ``QEventLoop`` on
+  ``QProcess::finished``) and let CTest bound genuine hangs. When a finite
+  timeout is genuinely intentional (for example a failure-cleanup fallback
+  before ``kill()`` or a bounded crash-diagnostic launcher), add a reasoned
+  ``// lint-allow: test-timing -- <nonempty reason>`` comment on the call.
 * ``KLOGG_CHECK_PERF_BUDGET( expr )`` never evaluates ``expr`` in CI --
   the macro only fires when ``KLOGG_PERF_GATES=1`` is set, and CI never
   sets it. Every call site therefore needs a
@@ -82,6 +91,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lint_platform_fragile import _strip_cpp_comments, _strip_cpp_literals
 
 TIMING_MARKERS = ("lint-allow: test-timing", "lint-allow: platform-fragile")
+TIMING_REASONED_MARKER_RE = re.compile(
+    r"//[ \t]*lint-allow: test-timing[ \t]+--[ \t]+\S"
+)
 PERF_MARKER_RE = re.compile(r"//[ \t]*lint-allow: perf-budget[ \t]+--[ \t]+\S")
 
 MAX_QWAIT_MS = 500
@@ -92,6 +104,9 @@ QSLEEP_RE = re.compile(r"\bQTest::qSleep\s*\(")
 QWAIT_RE = re.compile(r"\bQTest::qWait\s*\(\s*(\d+)")
 THREAD_SLEEP_RE = re.compile(
     r"\bQThread::(?:m|u)?sleep\s*\(|\bstd::this_thread::sleep_for\s*\("
+)
+PROCESS_WAIT_RE = re.compile(
+    r"(?:\.|->)\s*(waitForStarted|waitForFinished)\s*\(([^()]*)\)", re.DOTALL
 )
 ASSERT_RE = re.compile(r"\b(?:CHECK|REQUIRE|CHECK_FALSE|REQUIRE_FALSE)\s*\(")
 # An assertion opcode that inverts its expression. The `<` matchers below only
@@ -274,6 +289,42 @@ def _unicode_filter_findings(
     return findings
 
 
+def _process_wait_findings(
+    code: str, comment_lines: list[str], path: Path
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for match in PROCESS_WAIT_RE.finditer(code):
+        method = match.group(1)
+        arg = match.group(2).strip()
+        # Zero-arg waitForFinished() is used by QFuture/QFutureWatcher and is
+        # not a wall-clock timeout. -1 waits on OS process events without a
+        # short wall-clock cutoff; 0 is a non-blocking state probe.
+        if method == "waitForFinished" and not arg:
+            continue
+        if arg in ("-1", "0"):
+            continue
+        start_line = code.count("\n", 0, match.start())
+        end_line = code.count("\n", 0, match.end())
+        if any(
+            TIMING_REASONED_MARKER_RE.search(line)
+            for line in comment_lines[start_line : end_line + 1]
+        ):
+            continue
+        findings.append(
+            Finding(
+                "fixed-process-wait-timeout",
+                path,
+                start_line + 1,
+                "Fixed QProcess wait timeouts (and zero-argument waitForStarted(), "
+                "which defaults to 30000 ms) flake under loaded sanitizer CI runners. "
+                "Use waitForStarted( -1 ) / waitForFinished( -1 ) (or QEventLoop "
+                "on QProcess::finished) and let CTest bound genuine hangs, or add "
+                "'// lint-allow: test-timing -- <reason>' on the call.",
+            )
+        )
+    return findings
+
+
 def check_text(text: str, path: Path) -> list[Finding]:
     if not _is_test_source(path):
         return []
@@ -289,6 +340,7 @@ def check_text(text: str, path: Path) -> list[Finding]:
     code_masked = _strip_cpp_literals(comment_masked)
     stripped = code_masked.splitlines()
     findings = _unicode_filter_findings(comment_masked, code_masked, comment_lines, path)
+    findings.extend(_process_wait_findings(code_masked, comment_lines, path))
     for index, code in enumerate(stripped):
         original = original_lines[index] if index < len(original_lines) else ""
         line_no = index + 1

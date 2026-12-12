@@ -42,10 +42,10 @@ int main( int argc, char* argv[] )
     child.setProcessChannelMode( QProcess::ForwardedChannels );
     child.start( arguments.at( 1 ), { QStringLiteral( "-platform" ), QStringLiteral( "offscreen" ),
                                       arguments.at( 2 ) } );
-    if ( !child.waitForStarted( StartTimeoutMs ) ) {
+    if ( !child.waitForStarted( StartTimeoutMs ) ) { // lint-allow: test-timing -- bounded crash-diagnostic launcher contract
         if ( child.state() != QProcess::NotRunning ) {
             child.kill();
-            if ( !child.waitForFinished( CleanupTimeoutMs )
+            if ( !child.waitForFinished( CleanupTimeoutMs ) // lint-allow: test-timing -- bounded crash-diagnostic launcher cleanup
                  && child.state() != QProcess::NotRunning ) {
                 return CleanupFailure;
             }
@@ -55,12 +55,12 @@ int main( int argc, char* argv[] )
 
     // These waits also leave room for QProcess's bounded destructor fallback
     // inside the outer 120-second CTest deadline. Only this owned child is stopped.
-    if ( child.state() != QProcess::NotRunning && !child.waitForFinished( RunTimeoutMs )
+    if ( child.state() != QProcess::NotRunning && !child.waitForFinished( RunTimeoutMs ) // lint-allow: test-timing -- bounded crash-diagnostic launcher run cap
          && child.state() != QProcess::NotRunning ) {
         child.terminate();
-        if ( !child.waitForFinished( CleanupTimeoutMs ) && child.state() != QProcess::NotRunning ) {
+        if ( !child.waitForFinished( CleanupTimeoutMs ) && child.state() != QProcess::NotRunning ) { // lint-allow: test-timing -- bounded crash-diagnostic launcher terminate fallback
             child.kill();
-            if ( !child.waitForFinished( CleanupTimeoutMs )
+            if ( !child.waitForFinished( CleanupTimeoutMs ) // lint-allow: test-timing -- bounded crash-diagnostic launcher kill cleanup
                  && child.state() != QProcess::NotRunning ) {
                 return CleanupFailure;
             }

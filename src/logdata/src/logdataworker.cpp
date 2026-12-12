@@ -36,6 +36,7 @@
  * along with klogg.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <exception>
@@ -63,6 +64,7 @@
 #include "log.h"
 #include "logdata.h"
 #include "memory_info.h"
+#include "platform/platform_files.h"
 #include "progress.h"
 #include "readablesize.h"
 
@@ -94,23 +96,7 @@ LineLength IndexingData::getMaxLength() const
 
 LinesCount IndexingData::getNbLines() const
 {
-    return LinesCount( std::visit( []( const auto& linePosition ) { return linePosition.size(); },
-                                   linePosition_ ) );
-}
-
-OffsetInFile IndexingData::getEndOfLineOffset( LineNumber line ) const
-{
-    return std::visit(
-        [ line ]( const auto& linePosition ) { return linePosition.at( line.get() ); },
-        linePosition_ );
-}
-
-klogg::vector<OffsetInFile> IndexingData::getEndOfLineOffsets( LineNumber line,
-                                                               LinesCount count ) const
-{
-    return std::visit(
-        [ line, count ]( const auto& linePosition ) { return linePosition.range( line, count ); },
-        linePosition_ );
+    return contentSnapshot_ ? contentSnapshot_->lineCount() : 0_lcount;
 }
 
 QTextCodec* IndexingData::getEncodingGuess() const
@@ -134,13 +120,9 @@ QTextCodec* IndexingData::getForcedEncoding() const
 }
 
 void IndexingData::addAll( const klogg::vector<char>& block, LineLength length,
-                           const FastLinePositionArray& newLinePosition, QTextCodec* encoding )
-
+                           QTextCodec* encoding )
 {
     maxLength_ = std::max( maxLength_, length );
-    std::visit(
-        [ &newLinePosition ]( auto& linePosition ) { linePosition.append_list( newLinePosition ); },
-        linePosition_ );
 
     if ( !block.empty() ) {
         hash_.size += klogg::ssize( block );
@@ -175,12 +157,6 @@ void IndexingData::clear( const IndexingSettings& settings )
     hash_ = {};
     hashBuilder_.reset();
     contentSnapshot_.reset();
-    if ( settings.compressedIndex ) {
-        linePosition_ = LinePositionArrayType( LinePositionArray{} );
-    }
-    else {
-        linePosition_ = LinePositionArrayType( FastLinePositionArray{} );
-    }
     encodingGuess_ = nullptr;
     encodingForced_ = nullptr;
 
@@ -190,8 +166,7 @@ void IndexingData::clear( const IndexingSettings& settings )
 
 size_t IndexingData::allocatedSize() const
 {
-    return std::visit( []( const auto& linePosition ) { return linePosition.allocatedSize(); },
-                       linePosition_ );
+    return contentSnapshot_ ? contentSnapshot_->residentBytes() : 0;
 }
 
 LogDataWorker::LogDataWorker( const std::shared_ptr<IndexingData>& indexing_data )
@@ -410,9 +385,9 @@ findNextLineFeed( const klogg::vector<char>& block, int posWithinBlock, const In
 }
 } // namespace parse_data_block
 
-FastLinePositionArray IndexOperation::parseDataBlock( OffsetInFile::UnderlyingType blockBeginning,
-                                                      const klogg::vector<char>& block,
-                                                      IndexingState& state ) const
+void IndexOperation::parseDataBlock( OffsetInFile::UnderlyingType blockBeginning,
+                                     const klogg::vector<char>& block, IndexingState& state,
+                                     std::optional<LineLength> maximumLineLength )
 {
     using namespace parse_data_block;
 
@@ -425,7 +400,15 @@ FastLinePositionArray IndexOperation::parseDataBlock( OffsetInFile::UnderlyingTy
     }
 
     bool isEndOfBlock = false;
-    FastLinePositionArray linePositions;
+    const qint64 blockEndOffset = blockBeginning + static_cast<qint64>( block.size() );
+    std::array<OffsetInFile, 4096> lineBatch{};
+    size_t batchCount = 0;
+    const auto flushBatch = [&]() {
+        if ( batchCount > 0 ) {
+            contentBuilder_->appendFileLineEnds( lineBatch.data(), batchCount, blockEndOffset );
+            batchCount = 0;
+        }
+    };
 
     while ( !isEndOfBlock ) {
         if ( state.pos > blockBeginning + klogg::ssize( block ) ) {
@@ -450,16 +433,22 @@ FastLinePositionArray IndexOperation::parseDataBlock( OffsetInFile::UnderlyingTy
             currentDataEnd - state.pos, state.additional_spaces, state.encodingParams.lineFeedWidth );
 
         state.max_length = std::max( state.max_length, length );
+        if ( maximumLineLength && state.max_length > maximumLineLength->get() ) {
+            throw IndexingLimitError{};
+        }
 
         if ( !isEndOfBlock ) {
             state.end = currentDataEnd;
             state.pos = state.end + state.encodingParams.lineFeedWidth;
             state.additional_spaces = 0;
-            linePositions.append( OffsetInFile( state.pos ) );
+            lineBatch[ batchCount++ ] = OffsetInFile( state.pos );
+            if ( batchCount == lineBatch.size() ) {
+                flushBatch();
+            }
         }
     }
 
-    return linePositions;
+    flushBatch();
 }
 
 void IndexOperation::guessEncoding( const klogg::vector<char>& block,
@@ -533,6 +522,13 @@ std::chrono::microseconds IndexOperation::readFileInBlocks( QFile& file,
 
         ioDuration += duration_cast<microseconds>( ioT2 - ioT1 );
 
+        // Avoid polluting OS page cache during sequential multi-gigabyte scans.
+        constexpr qint64 AdviseThresholdBytes = qint64{ 64 } * 1024 * 1024;
+        if ( blockData.first >= AdviseThresholdBytes && !blockData.second->empty() ) {
+            klogg::platform::adviseDontNeed( file, blockData.first,
+                                             static_cast<qint64>( blockData.second->size() ) );
+        }
+
         if ( sentBlocksCount % 10 == 0 ) {
             LOG_INFO << "Sending block " << blockData.first << " size " << blockData.second->size();
         }
@@ -570,14 +566,33 @@ void IndexOperation::indexNextBlock( IndexingState& state, const BlockData& bloc
     }
 
     if ( !block.empty() ) {
-        const auto linePositions = parseDataBlock( blockBeginning, block, state );
-        if ( maximumLineLength && state.max_length > maximumLineLength->get() ) {
-            throw IndexingLimitError{};
+        contentBuilder_->setEncodingParameters( state.encodingParams );
+        parseDataBlock( blockBeginning, block, state, maximumLineLength );
+        contentBuilder_->advanceFileExtent( blockBeginning, block.size() );
+
+        // Compute change-detection header/tail windows inline from the parsed
+        // bytes without rewinding or re-reading the source file.
+        const auto bSize = static_cast<qint64>( block.size() );
+        if ( !state.preserveExistingHeaderHash && state.headerHashedBytes < IndexingBlockSize ) {
+            const auto take = std::min<qint64>( bSize, IndexingBlockSize - state.headerHashedBytes );
+            state.headerDigest.addData( block.data(), static_cast<size_t>( take ) );
+            state.headerHashedBytes += take;
         }
-        // Retain exactly the bytes parsed above, before releasing the block.
-        // Spill writes and boundary reads must stay outside the index mutex.
-        contentBuilder_->appendBlock( blockBeginning, block.data(), block.size(),
-                                      linePositions.range( 0_lnum, linePositions.size() ) );
+        if ( bSize >= IndexingBlockSize ) {
+            state.tailWindow.assign( block.data() + ( bSize - IndexingBlockSize ),
+                                     block.data() + bSize );
+        }
+        else if ( static_cast<qint64>( state.tailWindow.size() ) + bSize <= IndexingBlockSize ) {
+            state.tailWindow.insert( state.tailWindow.end(), block.data(), block.data() + bSize );
+        }
+        else {
+            const auto drop
+                = static_cast<qint64>( state.tailWindow.size() ) + bSize - IndexingBlockSize;
+            state.tailWindow.erase( state.tailWindow.begin(),
+                                    state.tailWindow.begin() + static_cast<std::ptrdiff_t>( drop ) );
+            state.tailWindow.insert( state.tailWindow.end(), block.data(), block.data() + bSize );
+        }
+
         const auto snapshot = contentBuilder_->snapshot( state.fileTextCodec->name() );
         IndexingData::MutateAccessor scopedAccessor{ indexing_data_.get() };
         auto maxLength = state.max_length;
@@ -588,7 +603,7 @@ void IndexOperation::indexNextBlock( IndexingState& state, const BlockData& bloc
 
         scopedAccessor.addAll(
             block, LineLength( type_safe::narrow_cast<LineLength::UnderlyingType>( maxLength ) ),
-            linePositions, state.encodingGuess );
+            state.encodingGuess );
         scopedAccessor.setContentSnapshot( snapshot );
 
         // Update the caller for progress indication
@@ -618,7 +633,8 @@ void IndexOperation::doIndex( OffsetInFile initialPosition )
     if ( initialPosition.get() != 0 && !previousContent ) {
         throw IndexedContentError( "Indexed bytes are unavailable for append continuation" );
     }
-    if ( !( file.isOpen() || file.open( QIODevice::ReadOnly ) ) ) {
+    if ( !( file.isOpen()
+            || klogg::platform::openFileSharedForReplacement( file, QIODevice::ReadOnly ) ) ) {
         // TODO: Check that the file is seekable?
         // If the file cannot be open, we do as if it was empty
         LOG_WARNING << "Cannot open file " << fileName_.toStdString();
@@ -651,15 +667,16 @@ void IndexOperation::doIndex( QFile& file, OffsetInFile initialPosition,
                              std::optional<qint64> extent,
                              std::optional<LineLength> maximumLineLength )
 {
-    contentBuilder_ = std::make_unique<IndexedContentBuilder>( previousContent );
     IndexingState state;
     state.pos = initialPosition.get();
     state.file_size = extent ? *extent : file.size();
     LOG_INFO << "Indexing extent " << state.file_size;
 
+    IndexedHash existingHash;
     {
         IndexingData::ConstAccessor scopedAccessor{ indexing_data_.get() };
 
+        existingHash = scopedAccessor.getHash();
         state.fileTextCodec = scopedAccessor.getForcedEncoding();
         if ( !state.fileTextCodec ) {
             state.fileTextCodec = scopedAccessor.getEncodingGuess();
@@ -669,6 +686,57 @@ void IndexOperation::doIndex( QFile& file, OffsetInFile initialPosition,
         LOG_INFO << "Initial encoding "
                  << ( state.fileTextCodec != nullptr ? state.fileTextCodec->name().toStdString()
                                                      : std::string{ "auto" } );
+    }
+
+    const auto currentIdentity = klogg::platform::fileIdentity( file );
+    const auto previousIdentity = previousContent ? previousContent->fileIdentity() : std::nullopt;
+    const bool canContinuePrevious
+        = previousContent
+          && !( previousContent->isFileBacked() && currentIdentity && previousIdentity
+                && *currentIdentity != *previousIdentity );
+
+    if ( canContinuePrevious ) {
+        contentBuilder_ = std::make_unique<IndexedContentBuilder>( previousContent );
+        if ( previousContent->byteSize() >= IndexingBlockSize ) {
+            state.preserveExistingHeaderHash = true;
+            state.headerHashedBytes = IndexingBlockSize;
+        }
+        else if ( previousContent->byteSize() > 0 ) {
+            const auto prevBytes = previousContent->readBytes( 0, previousContent->byteSize() );
+            state.headerDigest.addData( prevBytes.constData(),
+                                        static_cast<size_t>( prevBytes.size() ) );
+            state.headerHashedBytes = prevBytes.size();
+            state.tailWindow.assign( prevBytes.constData(),
+                                     prevBytes.constData() + prevBytes.size() );
+        }
+    }
+    else {
+        if ( previousContent ) {
+            // The pathname now points to a different file object; restart from
+            // offset 0 on the newly opened handle instead of extending a stale
+            // handle's snapshot.
+            LOG_INFO << "Source file object changed; rebuilding index from offset 0";
+            state.pos = 0;
+            IndexingData::MutateAccessor scopedAccessor{ indexing_data_.get() };
+            const auto forced = scopedAccessor.getForcedEncoding();
+            scopedAccessor.clear( settings_ );
+            scopedAccessor.forceEncoding( forced );
+            state.fileTextCodec = forced;
+            state.encodingGuess = nullptr;
+        }
+        QString handleError;
+        auto readHandle = klogg::platform::SharedReadOnlyHandle::duplicateFrom( file, &handleError );
+        if ( !readHandle ) {
+            throw IndexedContentError( "Cannot acquire read handle for indexing: "
+                                       + handleError.toStdString() );
+        }
+        const EncodingParameters initialParams
+            = state.fileTextCodec ? EncodingParameters( state.fileTextCodec ) : EncodingParameters{};
+        contentBuilder_ = std::make_unique<IndexedContentBuilder>(
+            IndexedContentBuilder::createFileBacked( std::move( readHandle ), initialParams,
+                                                     settings_.lineIndexMemoryBudget,
+                                                     settings_.compressedIndex,
+                                                     currentIdentity ) );
     }
 
     const auto prefetchBufferSize = settings_.prefetchBlockCount;
@@ -738,39 +806,38 @@ void IndexOperation::doIndex( QFile& file, OffsetInFile initialPosition,
         state.fileTextCodec = state.encodingGuess;
     }
     const auto finalSnapshot = contentBuilder_->snapshot( state.fileTextCodec->name(), true );
-    const auto finalLine = finalSnapshot->lineCount().get() > 0
-                              ? finalSnapshot->lineEnd( LineNumber( finalSnapshot->lineCount().get() - 1 ) )
-                              : 0_offset;
-    // Change detection must describe the indexed version, not a second read of
-    // an original source that may already have changed. Spill IO stays outside
-    // the index mutex, just like retained-block publication above.
+    // Change-detection hashes describe the indexed bytes consumed during this
+    // pass without rewinding or re-reading the original QFile.
     const auto hashSize = std::min<qint64>( finalSnapshot->byteSize(), IndexingBlockSize );
-    const auto digestRange = [&]( qint64 offset ) {
-        const auto bytes = finalSnapshot->readBytes( offset, hashSize );
-        FileDigest digest;
-        digest.addData( bytes.constData(), static_cast<size_t>( bytes.size() ) );
-        return digest.digest();
-    };
-    const auto headerHash = digestRange( 0 );
+    const auto headerHash
+        = state.preserveExistingHeaderHash ? existingHash.headerDigest : state.headerDigest.digest();
     const auto tailOffset = finalSnapshot->byteSize() - hashSize;
-    const auto tailHash = tailOffset == 0 ? headerHash : digestRange( tailOffset );
+    quint64 tailHash = headerHash;
+    if ( tailOffset > 0 ) {
+        FileDigest tailDigest;
+        const auto tailWindowSize = static_cast<qint64>( state.tailWindow.size() );
+        if ( tailWindowSize < hashSize ) {
+            const auto prefixNeeded = hashSize - tailWindowSize;
+            const auto prefixBytes = finalSnapshot->readBytes( tailOffset, prefixNeeded );
+            tailDigest.addData( prefixBytes.constData(), static_cast<size_t>( prefixBytes.size() ) );
+        }
+        if ( tailWindowSize > 0 ) {
+            const auto offsetInWindow
+                = tailWindowSize > hashSize ? static_cast<size_t>( tailWindowSize - hashSize ) : 0u;
+            const auto take = static_cast<size_t>( std::min( tailWindowSize, hashSize ) );
+            tailDigest.addData( state.tailWindow.data() + offsetInWindow, take );
+        }
+        tailHash = tailDigest.digest();
+    }
     IndexingData::MutateAccessor scopedAccessor{ indexing_data_.get() };
 
     LOG_DEBUG << "Indexed up to " << state.pos;
 
-    // A synthetic LF belongs to the retained extent, not a stale stat size.
-    if ( !interruptRequest_ && finalLine.get() > finalSnapshot->byteSize() ) {
-        LOG_WARNING << "Non LF terminated file, adding a fake end of line";
-
-        FastLinePositionArray line_position;
-        line_position.append( finalLine );
-        line_position.setFakeFinalLF();
-
-        scopedAccessor.addAll( {}, 0_length, line_position, state.encodingGuess );
-    }
-
     scopedAccessor.setHeaderHash( headerHash, hashSize );
     scopedAccessor.setTailHash( tailHash, tailOffset, hashSize );
+
+    scopedAccessor.setEncodingGuess( state.encodingGuess );
+    scopedAccessor.setContentSnapshot( finalSnapshot );
 
     const auto indexingEndTime = high_resolution_clock::now();
     const auto duration = duration_cast<microseconds>( indexingEndTime - indexingStartTime );
@@ -786,9 +853,6 @@ void IndexOperation::doIndex( QFile& file, OffsetInFile initialPosition,
                     / ( 1024 * 1024 )
              << " MiB/s";
     LOG_INFO << "Memory usage " << readableSize( usedMemory() );
-
-    scopedAccessor.setEncodingGuess( state.encodingGuess );
-    scopedAccessor.setContentSnapshot( finalSnapshot );
 
     if ( interruptRequest_ ) {
         scopedAccessor.clear( settings_ );
@@ -955,7 +1019,13 @@ OperationResult CheckFileChangesOperation::run()
 MonitoredFileStatus CheckFileChangesOperation::doCheckFileChanges()
 {
     QFileInfo info( fileName_ );
-    const auto indexedHash = IndexingData::ConstAccessor{ indexing_data_.get() }.getHash();
+    IndexedHash indexedHash;
+    IndexedContentSnapshot::Ptr previousSnapshot;
+    {
+        IndexingData::ConstAccessor accessor{ indexing_data_.get() };
+        indexedHash = accessor.getHash();
+        previousSnapshot = accessor.getContentSnapshot();
+    }
     const auto realFileSize = info.size();
 
     if ( realFileSize == 0 || realFileSize < indexedHash.size ) {
@@ -969,9 +1039,19 @@ MonitoredFileStatus CheckFileChangesOperation::doCheckFileChanges()
 
         bool isFileModified = false;
 
-        if ( !file.isOpen() && !file.open( QIODevice::ReadOnly ) ) {
+        if ( !file.isOpen()
+             && !klogg::platform::openFileSharedForReplacement( file, QIODevice::ReadOnly ) ) {
             LOG_INFO << "File failed to open";
             return MonitoredFileStatus::Truncated;
+        }
+
+        const auto openedId = klogg::platform::fileIdentity( file );
+        if ( previousSnapshot && previousSnapshot->isFileBacked() ) {
+            const auto previousId = previousSnapshot->fileIdentity();
+            if ( previousId && openedId && *previousId != *openedId ) {
+                LOG_INFO << "File object replaced on disk";
+                return MonitoredFileStatus::Truncated;
+            }
         }
 
         const auto getDigest = [ &file, &buffer ]( const qint64 indexedSize ) {
@@ -1020,6 +1100,14 @@ MonitoredFileStatus CheckFileChangesOperation::doCheckFileChanges()
             LOG_INFO << "current xxhash " << realHashDigest;
 
             isFileModified = realHashDigest != indexedHash.fullDigest;
+        }
+
+        if ( openedId ) {
+            const auto pathIdAfterHash = klogg::platform::fileIdentity( fileName_ );
+            if ( !pathIdAfterHash || *pathIdAfterHash != *openedId ) {
+                LOG_INFO << "File object replaced on disk during modification check";
+                return MonitoredFileStatus::Truncated;
+            }
         }
 
         if ( isFileModified ) {

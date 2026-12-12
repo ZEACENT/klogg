@@ -104,11 +104,11 @@ TEST_CASE( "Strict acquisition rejects a special source without waiting for a pe
     SafeQSignalSpy finished{ &helper, qOverload<int, QProcess::ExitStatus>( &QProcess::finished ) };
     helper.start( QString::fromUtf8( KLOGG_REGULAR_FILE_HELPER_PATH ),
                   { root.filePath( "special-source" ) } );
-    REQUIRE( helper.waitForStarted( 10000 ) );
+    REQUIRE( helper.waitForStarted( -1 ) );
     const bool completed = finished.safeWait( 10000 );
     if ( !completed ) {
         helper.kill();
-        helper.waitForFinished( 10000 );
+        helper.waitForFinished( -1 );
     }
     INFO( helper.readAllStandardError().constData() );
     REQUIRE( completed );

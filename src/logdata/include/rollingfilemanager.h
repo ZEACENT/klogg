@@ -56,6 +56,7 @@ class RollingFileManager {
     // TOCTOU window between that check and the actual open().
     bool openedNewFile() const;
     bool refersToPath( const QString& path ) const;
+    bool isDeletedOnDisk() const;
     // QSaveFile replacement on Windows requires the destination writer closed,
     // even with FILE_SHARE_DELETE. Flush and close only when this handle owns
     // path (including aliases). Serialize writes across the entire transaction;

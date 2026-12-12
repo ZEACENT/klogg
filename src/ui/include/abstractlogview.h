@@ -515,6 +515,9 @@ class AbstractLogView : public QAbstractScrollArea, public SearchableWidgetInter
     // Total size of all margins and decorations in pixels
     int leftMarginPx_ = 0;
 
+    // Uncapped 64-bit logical scroll maximum corresponding to verticalScrollBar()->maximum().
+    uint64_t logicalScrollMax_ = 0;
+
     // Digits buffer (for numeric keyboard entry)
     DigitsBuffer digitsBuffer_;
 

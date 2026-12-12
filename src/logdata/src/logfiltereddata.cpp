@@ -287,6 +287,7 @@ SearchResultArray LogFilteredData::presentedRows( const SearchableLogData::ReadS
         const auto remaining = count - line - 1;
         rows.addRange( first, line + 1 + std::min( after, remaining ) );
     }
+    rows.runOptimize();
     return rows;
 }
 
@@ -477,13 +478,15 @@ LineNumber LogFilteredData::getMatchingLineNumber( LineNumber matchNum ) const
         return matchNum;
     }
 
-    // If context lines are enabled, get the line number from context lines list
+    // If context lines are enabled, get the line number from context lines bitmap
     if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
         if ( !contextLinesListValid_ ) {
             rebuildContextLinesList();
         }
-        if ( matchNum.get() < static_cast<LineNumber::UnderlyingType>( contextLinesList_.size() ) ) {
-            return contextLinesList_[ matchNum.get() ];
+        uint64_t line = 0;
+        if ( contextLinesList_.select( matchNum.get(), &line ) ) {
+            // NOLINTNEXTLINE(modernize-return-braced-init-list) -- The strong typedef constructor is explicit.
+            return LineNumber( line );
         }
         return maxValue<LineNumber>();
     }
@@ -561,13 +564,14 @@ LogFilteredData::LineType LogFilteredData::lineTypeByIndex( LineNumber index ) c
         return lineTypeByLine( index );
     }
 
-    // If context lines are enabled, get the line number from context lines list
+    // If context lines are enabled, get the line number from context lines bitmap
     if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
         if ( !contextLinesListValid_ ) {
             rebuildContextLinesList();
         }
-        if ( index.get() < static_cast<LineNumber::UnderlyingType>( contextLinesList_.size() ) ) {
-            return lineTypeByLine( contextLinesList_[ index.get() ] );
+        uint64_t line = 0;
+        if ( contextLinesList_.select( index.get(), &line ) ) {
+            return lineTypeByLine( LineNumber( line ) );
         }
         return LineTypeFlags::Plain;
     }
@@ -655,7 +659,7 @@ struct LogFilteredData::PreparedMarksUpdate {
     std::shared_ptr<const MarksUpdateCapture> captured;
     SearchResultArray marks;
     SearchResultArray combined;
-    klogg::vector<LineNumber> context;
+    SearchResultArray context;
     bool consumed = false;
 };
 struct LogFilteredData::MarksUpdatePublication::State {
@@ -674,8 +678,6 @@ bool LogFilteredData::MarksUpdatePublication::install() noexcept
 {
     static_assert( std::is_nothrow_move_assignable_v<SearchResultArray>,
                    "Mark publication requires allocation-free bitmap moves" );
-    static_assert( std::is_nothrow_move_assignable_v<klogg::vector<LineNumber>>,
-                   "Mark publication requires allocation-free context moves" );
     auto& owner = *state_->owner;
     auto& prepared = *state_->prepared;
     Q_ASSERT( QThread::currentThread() == owner.thread() );
@@ -1043,61 +1045,91 @@ void LogFilteredData::rebuildContextLinesList() const
         if ( !sourceLogData_ ) return;
         totalLines = presentedSource_ ? presentedSource_->lineCount() : sourceLogData_->getNbLine();
     }
-    contextLinesList_ = buildContextLines( matching_lines_, marks_, visibility_,
-                                           contextLinesBefore_, contextLinesAfter_, totalLines );
+    try {
+        contextLinesList_ = buildContextLines( matching_lines_, marks_, visibility_,
+                                               contextLinesBefore_, contextLinesAfter_, totalLines );
+    }
+    catch ( const std::exception& err ) {
+        LOG_ERROR
+            << "Failed to rebuild context lines bitmap; falling back to unexpanded matches/marks: "
+            << err.what();
+        contextLinesList_ = {};
+        // Only reuse resident bitmaps as fallback; if a set has spilled chunks,
+        // the failure may have come from reading that spill file.
+        const bool canReuseMatches
+            = visibility_.testFlag( VisibilityFlags::Matches )
+              && matching_lines_.spilledChunkCount() == 0;
+        const bool canReuseMarks
+            = visibility_.testFlag( VisibilityFlags::Marks ) && marks_.spilledChunkCount() == 0;
+        try {
+            if ( canReuseMatches ) {
+                contextLinesList_ |= matching_lines_;
+            }
+            if ( canReuseMarks ) {
+                contextLinesList_ |= marks_;
+            }
+        }
+        catch ( const std::exception& fallbackErr ) {
+            LOG_ERROR << "Failed to compose fallback context lines bitmap: "
+                      << fallbackErr.what();
+            contextLinesList_ = {};
+        }
+    }
     contextLinesListValid_ = true;
 }
 
-klogg::vector<LineNumber> LogFilteredData::buildContextLines(
+SearchResultArray LogFilteredData::buildContextLines(
     const SearchResultArray& matches, const SearchResultArray& marks, Visibility visibility,
     int before, int after, LinesCount totalLines )
 {
-    klogg::vector<LineNumber> lines;
+    SearchResultArray seeds;
     // Both visible matches and visible marks seed context, matching the native
     // display contract. Membership never decodes payload or accesses an owner.
+    if ( visibility.testFlag( VisibilityFlags::Matches ) ) seeds |= matches;
+    if ( visibility.testFlag( VisibilityFlags::Marks ) ) seeds |= marks;
     if ( before == 0 && after == 0 ) {
-        SearchResultArray combinedLines;
-        if ( visibility.testFlag( VisibilityFlags::Matches ) ) combinedLines |= matches;
-        if ( visibility.testFlag( VisibilityFlags::Marks ) ) combinedLines |= marks;
-        lines.reserve( combinedLines.cardinality() );
-        combinedLines.iterate(
-            []( uint64_t line, void* context ) -> bool {
-                static_cast<klogg::vector<LineNumber>*>( context )->emplace_back( LineNumber( line ) );
-                return true;
-            },
-            static_cast<void*>( &lines ) );
-        return lines;
+        seeds.runOptimize();
+        return seeds;
     }
 
-    std::set<LineNumber::UnderlyingType> linesSet;
-    struct ContextData {
-        std::set<LineNumber::UnderlyingType>* linesSet;
-        LineNumber::UnderlyingType totalLines;
-        uint64_t contextLinesBefore;
-        uint64_t contextLinesAfter;
-    };
-    ContextData contextData = { &linesSet, totalLines.get(),
-                                static_cast<uint64_t>( before ), static_cast<uint64_t>( after ) };
-    auto addLineWithContext = []( uint64_t matchLine, void* context ) -> bool {
-        auto* data = static_cast<ContextData*>( context );
-        data->linesSet->insert( matchLine );
-        for ( uint64_t i = 1; i <= data->contextLinesBefore; ++i ) {
-            const LineNumber::UnderlyingType contextLine = matchLine >= i ? matchLine - i : 0;
-            if ( contextLine < data->totalLines ) data->linesSet->insert( contextLine );
+    SearchResultArray result;
+    const auto limit = totalLines.get();
+    if ( limit == 0 || seeds.isEmpty() ) {
+        return result;
+    }
+
+    const auto beforeCount = static_cast<uint64_t>( before );
+    const auto afterCount = static_cast<uint64_t>( after );
+    uint64_t pendingStart = 0;
+    uint64_t pendingEnd = 0;
+    bool hasPending = false;
+
+    for ( const auto matchLine : seeds ) {
+        if ( matchLine >= limit ) {
+            continue;
         }
-        for ( uint64_t i = 1; i <= data->contextLinesAfter; ++i ) {
-            const LineNumber::UnderlyingType contextLine = matchLine + i;
-            if ( contextLine < data->totalLines ) data->linesSet->insert( contextLine );
+        const uint64_t rangeStart = matchLine >= beforeCount ? matchLine - beforeCount : 0;
+        const uint64_t remaining = limit - 1 - matchLine;
+        const uint64_t rangeEnd = matchLine + 1 + std::min( afterCount, remaining );
+        if ( !hasPending ) {
+            pendingStart = rangeStart;
+            pendingEnd = rangeEnd;
+            hasPending = true;
         }
-        return true;
-    };
-    if ( visibility.testFlag( VisibilityFlags::Matches ) )
-        matches.iterate( addLineWithContext, static_cast<void*>( &contextData ) );
-    if ( visibility.testFlag( VisibilityFlags::Marks ) )
-        marks.iterate( addLineWithContext, static_cast<void*>( &contextData ) );
-    lines.reserve( linesSet.size() );
-    for ( const auto line : linesSet ) lines.emplace_back( LineNumber( line ) );
-    return lines;
+        else if ( rangeStart <= pendingEnd ) {
+            pendingEnd = std::max( pendingEnd, rangeEnd );
+        }
+        else {
+            result.addRange( pendingStart, pendingEnd );
+            pendingStart = rangeStart;
+            pendingEnd = rangeEnd;
+        }
+    }
+    if ( hasPending ) {
+        result.addRange( pendingStart, pendingEnd );
+    }
+    result.runOptimize();
+    return result;
 }
 
 void LogFilteredData::updateSearchResultsCache()
@@ -1329,24 +1361,22 @@ LineNumber LogFilteredData::findFilteredLine( LineNumber lineNum ) const
         return lineNum;
     }
 
-    // If context lines are enabled, search in context lines list
+    // If context lines are enabled, search in context lines bitmap
     if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
         if ( !contextLinesListValid_ ) {
             rebuildContextLinesList();
         }
-        if ( contextLinesList_.empty() ) {
+        if ( contextLinesList_.isEmpty() ) {
             return maxValue<LineNumber>();
         }
 
         // Match the no-context mapping semantics: select the last visible row at
         // or before the source line, clamped to the first/last visible row.
-        auto contextLineIt
-            = std::upper_bound( contextLinesList_.begin(), contextLinesList_.end(), lineNum );
-        if ( contextLineIt != contextLinesList_.begin() ) {
-            --contextLineIt;
+        LineNumber::UnderlyingType index = contextLinesList_.rank( lineNum.get() );
+        if ( index > 0 ) {
+            --index;
         }
-        const auto distance = std::distance( contextLinesList_.begin(), contextLineIt );
-        return LineNumber{ static_cast<LineNumber::UnderlyingType>( distance ) };
+        return LineNumber{ index };
     }
     
     // No context lines: use original logic
@@ -1362,13 +1392,13 @@ LineNumber LogFilteredData::findFilteredLine( LineNumber lineNum ) const
 QString LogFilteredData::doGetLineString( LineNumber index ) const
 {
     if ( presentedSource_ ) {
-        const auto line = getMatchingLineNumber( index );
-        if ( line >= presentedSource_->lineCount() ) return {};
         try {
+            const auto line = getMatchingLineNumber( index );
+            if ( line >= presentedSource_->lineCount() ) return {};
             return presentedSource_->lineString( line );
         } catch ( const std::exception& error ) {
-            // Retained storage and strict decoding can also throw standard
-            // exceptions. Contain them only at the presentation boundary.
+            // Retained storage, lazy bitmap reloads, and strict decoding can throw
+            // standard exceptions. Contain them only at the presentation boundary.
             LOG_ERROR << "Cannot read presented row: " << error.what();
             return {};
         }
@@ -1382,20 +1412,26 @@ QString LogFilteredData::doGetLineString( LineNumber index ) const
         return sourceLogData_->getLineString( index );
     }
 
-    // If context lines are enabled, use the context lines list
-    if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
-        if ( !contextLinesListValid_ ) {
-            rebuildContextLinesList();
+    try {
+        // If context lines are enabled, use the context lines bitmap
+        if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
+            if ( !contextLinesListValid_ ) {
+                rebuildContextLinesList();
+            }
+            uint64_t line = 0;
+            if ( contextLinesList_.select( index.get(), &line ) ) {
+                return sourceLogData_->getLineString( LineNumber( line ) );
+            }
+            return {};
         }
-        if ( index.get() < static_cast<LineNumber::UnderlyingType>( contextLinesList_.size() ) ) {
-            return sourceLogData_->getLineString( contextLinesList_[ index.get() ] );
-        }
-        return QString();
+
+        // No context lines: use original logic
+        const auto line = findLogDataLine( index );
+        return sourceLogData_->getLineString( line );
+    } catch ( const std::exception& error ) {
+        LOG_ERROR << "Cannot resolve filtered row: " << error.what();
+        return {};
     }
-    
-    // No context lines: use original logic
-    const auto line = findLogDataLine( index );
-    return sourceLogData_->getLineString( line );
 }
 
 // Implementation of the virtual function.
@@ -1413,28 +1449,34 @@ QString LogFilteredData::doGetExpandedLineString( LineNumber index ) const
         return sourceLogData_->getExpandedLineString( index );
     }
 
-    // If context lines are enabled, use the context lines list
-    if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
-        if ( !contextLinesListValid_ ) {
-            rebuildContextLinesList();
+    try {
+        // If context lines are enabled, use the context lines bitmap
+        if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
+            if ( !contextLinesListValid_ ) {
+                rebuildContextLinesList();
+            }
+            uint64_t line = 0;
+            if ( contextLinesList_.select( index.get(), &line ) ) {
+                return sourceLogData_->getExpandedLineString( LineNumber( line ) );
+            }
+            return {};
         }
-        if ( index.get() < static_cast<LineNumber::UnderlyingType>( contextLinesList_.size() ) ) {
-            return sourceLogData_->getExpandedLineString( contextLinesList_[ index.get() ] );
-        }
-        return QString();
+
+        // No context lines: use original logic
+        const auto line = findLogDataLine( index );
+        return sourceLogData_->getExpandedLineString( line );
+    } catch ( const std::exception& error ) {
+        LOG_ERROR << "Cannot resolve filtered expanded row: " << error.what();
+        return {};
     }
-    
-    // No context lines: use original logic
-    const auto line = findLogDataLine( index );
-    return sourceLogData_->getExpandedLineString( line );
 }
 
 klogg::vector<AnsiColorSpan> LogFilteredData::doGetLineAnsiColors( LineNumber index ) const
 {
     if ( presentedSource_ ) {
-        const auto line = getMatchingLineNumber( index );
-        if ( line >= presentedSource_->lineCount() ) return {};
         try {
+            const auto line = getMatchingLineNumber( index );
+            if ( line >= presentedSource_->lineCount() ) return {};
             auto colors = presentedSource_->getLinesRaw( line, 1_lcount ).decodeLineAnsiColors();
             return colors.empty() ? klogg::vector<AnsiColorSpan>{} : std::move( colors.front() );
         } catch ( const std::exception& error ) {
@@ -1450,17 +1492,23 @@ klogg::vector<AnsiColorSpan> LogFilteredData::doGetLineAnsiColors( LineNumber in
         return sourceLogData_->getLineAnsiColors( index );
     }
 
-    if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
-        if ( !contextLinesListValid_ ) {
-            rebuildContextLinesList();
+    try {
+        if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
+            if ( !contextLinesListValid_ ) {
+                rebuildContextLinesList();
+            }
+            uint64_t line = 0;
+            if ( contextLinesList_.select( index.get(), &line ) ) {
+                return sourceLogData_->getLineAnsiColors( LineNumber( line ) );
+            }
+            return {};
         }
-        if ( index.get() < static_cast<LineNumber::UnderlyingType>( contextLinesList_.size() ) ) {
-            return sourceLogData_->getLineAnsiColors( contextLinesList_[ index.get() ] );
-        }
+
+        return sourceLogData_->getLineAnsiColors( findLogDataLine( index ) );
+    } catch ( const std::exception& error ) {
+        LOG_ERROR << "Cannot resolve filtered row colors: " << error.what();
         return {};
     }
-
-    return sourceLogData_->getLineAnsiColors( findLogDataLine( index ) );
 }
 
 // Implementation of the virtual function.
@@ -1499,13 +1547,15 @@ LineNumber LogFilteredData::doGetLineNumber(LineNumber index) const
         return index;
     }
 
-    // If context lines are enabled, return the line number from context lines list
+    // If context lines are enabled, return the line number from context lines bitmap
     if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
         if ( !contextLinesListValid_ ) {
             rebuildContextLinesList();
         }
-        if ( index.get() < static_cast<LineNumber::UnderlyingType>( contextLinesList_.size() ) ) {
-            return contextLinesList_[ index.get() ];
+        uint64_t line = 0;
+        if ( contextLinesList_.select( index.get(), &line ) ) {
+            // NOLINTNEXTLINE(modernize-return-braced-init-list) -- The strong typedef constructor is explicit.
+            return LineNumber( line );
         }
         return maxValue<LineNumber>();
     }
@@ -1521,12 +1571,13 @@ LinesCount LogFilteredData::doGetNbLine() const
         return sourceLogData_ ? sourceLogData_->getNbLine() : 0_lcount;
     }
 
-    // If context lines are enabled, return the size of context lines list
+    // If context lines are enabled, return the cardinality of context lines bitmap
     if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
         if ( !contextLinesListValid_ ) {
             rebuildContextLinesList();
         }
-        return LinesCount( contextLinesList_.size() );
+        // NOLINTNEXTLINE(modernize-return-braced-init-list) -- The strong typedef constructor is explicit.
+        return LinesCount( contextLinesList_.cardinality() );
     }
     
     // No context lines: use original logic
@@ -1546,11 +1597,12 @@ LineLength LogFilteredData::doGetMaxLength() const
         if ( !contextLinesListValid_ ) {
             rebuildContextLinesList();
         }
+        constexpr uint64_t MaxContextLengthScanLines = 4096;
         if ( !maxLengthContext_ ) {
             LineLength maximum = 0_length;
-            if ( sourceLogData_ ) {
+            if ( sourceLogData_ && contextLinesList_.cardinality() <= MaxContextLengthScanLines ) {
                 for ( const auto line : contextLinesList_ ) {
-                    maximum = qMax( maximum, sourceLogData_->getLineLength( line ) );
+                    maximum = qMax( maximum, sourceLogData_->getLineLength( LineNumber( line ) ) );
                 }
             }
             maxLengthContext_ = maximum;
@@ -1558,14 +1610,24 @@ LineLength LogFilteredData::doGetMaxLength() const
         result = qMax( result, *maxLengthContext_ );
     }
 
-    // Fall back to the source data's max length so the horizontal scrollbar
-    // range always covers every line in the file.  Without this the filtered
-    // view scrollbar range can be too small when matching lines are shorter
-    // than other lines that may become visible (e.g. through marks or
-    // context lines), causing log content to extend beyond the window even
-    // when scrolled to the far right.
+    // The source's indexed max length bounds single-/two-byte encodings directly;
+    // for 4-byte encodings (UTF-32), a supplementary code point indexes as 1
+    // unit but decodes into 2 UTF-16 code units in QString.
     if ( sourceLogData_ ) {
-        result = qMax( result, sourceLogData_->getMaxLength() );
+        auto sourceBound = sourceLogData_->getMaxLength();
+        if ( ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 )
+             && contextLinesList_.cardinality() > 4096 ) {
+            if ( const auto* codec = sourceLogData_->getDisplayEncoding() ) {
+                if ( EncodingParameters( codec ).lineFeedWidth == 4 ) {
+                    const auto maxAllowed = std::numeric_limits<LineLength::UnderlyingType>::max();
+                    const auto doubled = sourceBound.get() > maxAllowed / 2
+                                             ? maxAllowed
+                                             : sourceBound.get() * 2;
+                    sourceBound = LineLength( doubled );
+                }
+            }
+        }
+        result = qMax( result, sourceBound );
     }
     return result;
 }
@@ -1585,13 +1647,14 @@ LineLength LogFilteredData::doGetLineLength( LineNumber lineNum ) const
         return sourceLogData_->getLineLength( lineNum );
     }
 
-    // If context lines are enabled, use the context lines list
+    // If context lines are enabled, use the context lines bitmap
     if ( contextLinesBefore_ > 0 || contextLinesAfter_ > 0 ) {
         if ( !contextLinesListValid_ ) {
             rebuildContextLinesList();
         }
-        if ( lineNum.get() < static_cast<LineNumber::UnderlyingType>( contextLinesList_.size() ) ) {
-            return sourceLogData_->getLineLength( contextLinesList_[ lineNum.get() ] );
+        uint64_t line = 0;
+        if ( contextLinesList_.select( lineNum.get(), &line ) ) {
+            return sourceLogData_->getLineLength( LineNumber( line ) );
         }
         return 0_length;
     }

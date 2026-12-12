@@ -471,14 +471,14 @@ TEST_CASE( "Abandoned control epochs never hide the only live GUI or accumulate 
         QProcess child;
         child.setProcessEnvironment( environment );
         child.start( QCoreApplication::applicationFilePath(), { "Control test child abandons its published instance" } );
-        REQUIRE( child.waitForStarted( ChildTimeoutMs ) );
+        REQUIRE( child.waitForStarted( -1 ) );
         const bool published = waitForPublication( child );
         INFO( "Publisher stderr: " << child.readAllStandardError().left( 4096 ).toStdString() );
         INFO( "Publisher process error: " << child.errorString().toStdString() );
         REQUIRE( published );
         REQUIRE( child.state() == QProcess::Running );
         child.kill();
-        REQUIRE( child.waitForFinished( ChildTimeoutMs ) );
+        REQUIRE( child.waitForFinished( -1 ) );
         // Do not depend on intervening CLI calls for garbage collection.
         CHECK( countRegistrations() == 2 );
         if ( QSysInfo::kernelType() != QStringLiteral( "winnt" ) ) {

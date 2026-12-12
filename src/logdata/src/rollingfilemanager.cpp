@@ -352,6 +352,12 @@ bool RollingFileManager::refersToPath( const QString& path ) const
            && currentIdentity.value() == pathIdentity.value();
 }
 
+bool RollingFileManager::isDeletedOnDisk() const
+{
+    return currentFile_ != nullptr && currentFile_->isOpen() && !basePath_.isEmpty()
+           && klogg::platform::isFileDeletedAtPath( *currentFile_, basePath_ );
+}
+
 std::optional<klogg::platform::FileIdentity>
 RollingFileManager::suspendForReplacement( const QString& path )
 {

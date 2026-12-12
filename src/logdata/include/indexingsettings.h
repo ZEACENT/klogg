@@ -10,6 +10,7 @@ struct IndexingSettings {
     std::size_t prefetchBlockCount = 1;
     bool compressedIndex = true;
     bool fastModificationDetection = true;
+    std::size_t lineIndexMemoryBudget = std::size_t{ 16 } * 1024 * 1024;
 
     static IndexingSettings capture();
 };

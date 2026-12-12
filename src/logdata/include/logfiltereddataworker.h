@@ -53,14 +53,13 @@
 #include <thread>
 
 #ifndef Q_MOC_RUN
-#include <roaring.hh>
-#include <roaring64map.hh>
 #include <tbb/task_group.h>
 #endif
 
 #include "atomicflag.h"
 #include "linetypes.h"
 #include "matchercache.h"
+#include "pagedsearchresults.h"
 #include "regularexpression.h"
 #include "synchronization.h"
 #include "searchablelogdata.h"
@@ -95,7 +94,7 @@ private:
 // This is an array of matching lines.
 // It shall be implemented for random lookup speed, so
 // a fixed "in-place" array (vector) is probably fine.
-using SearchResultArray = roaring::Roaring64Map;
+using SearchResultArray = klogg::PagedSearchResultSet;
 
 struct SearchResults {
     SearchResultArray newMatches;

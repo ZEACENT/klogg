@@ -18,7 +18,13 @@ runs:
     - name: test
       shell: sh
       run: |
-        cd $KLOGG_BUILD_ROOT
+        cd "$KLOGG_BUILD_ROOT"
         # nproc is unavailable on stock macOS; getconf is portable across
         # Linux, macOS and the MSYS2 sh used on Windows runners.
-        ctest --verbose --output-on-failure --parallel "$(getconf _NPROCESSORS_ONLN)"
+        jobs="$(getconf _NPROCESSORS_ONLN)"
+        if [ "${KLOGG_SANITIZER:-}" = "thread" ] && [ "$jobs" -gt 2 ]; then
+          # TSan test binaries each spawn worker threads and child processes;
+          # cap CTest fan-out to avoid CPU starvation and false timeouts on CI VMs.
+          jobs=2
+        fi
+        ctest --verbose --output-on-failure --parallel "$jobs"
