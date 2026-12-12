@@ -827,7 +827,7 @@ public:
         // a barrier or a full pipe. Reap only the QProcess this fixture created.
         if ( process_ != nullptr && process_->state() != QProcess::NotRunning ) {
             process_->kill();
-            process_->waitForFinished( AsyncWaitTimeoutMs );
+            process_->waitForFinished( -1 );
         }
     }
 
@@ -2126,7 +2126,7 @@ TEST_CASE( "Qt helper fixture reaps a released child held at a publication barri
     // Rescue only this fixture's own child if the cleanup contract regresses.
     if ( child != nullptr && child->state() != QProcess::NotRunning ) {
         child->kill();
-        REQUIRE( child->waitForFinished( AsyncWaitTimeoutMs ) );
+        REQUIRE( child->waitForFinished( -1 ) );
     }
 }
 

@@ -736,7 +736,8 @@ QString waitForChildPublishedContent( const QString& filePath, QProcess& process
         if ( !contents.isEmpty() ) {
             return contents;
         }
-        if ( process.state() == QProcess::NotRunning || process.waitForFinished( 10 ) ) {
+        if ( process.state() == QProcess::NotRunning
+             || process.waitForFinished( 10 ) ) { // lint-allow: test-timing -- 10ms poll slice inside unbounded child readiness loop
             return tryReadPublishedContent( filePath );
         }
     }
@@ -787,9 +788,10 @@ class ChildProcessReleaseGuard {
     ~ChildProcessReleaseGuard()
     {
         createSignalFile( releasePath_ );
-        if ( process_.state() != QProcess::NotRunning && !process_.waitForFinished( 5000 ) ) {
+        if ( process_.state() != QProcess::NotRunning
+             && !process_.waitForFinished( 5000 ) ) { // lint-allow: test-timing -- failure-cleanup fallback before process_.kill()
             process_.kill();
-            process_.waitForFinished( 5000 );
+            process_.waitForFinished( 5000 ); // lint-allow: test-timing -- bounded post-kill reap in RAII cleanup
         }
     }
 
@@ -964,11 +966,11 @@ class ActiveCaptureChild {
         cleanup.releasePublished = createSignalFile( releasePath_ );
         cleanup.initialState = process_.state();
         if ( cleanup.initialState != QProcess::NotRunning ) {
-            cleanup.releaseWait = process_.waitForFinished( 5000 );
+            cleanup.releaseWait = process_.waitForFinished( 5000 ); // lint-allow: test-timing -- failure-cleanup fallback before process_.kill()
             if ( !*cleanup.releaseWait ) {
                 cleanup.killAttempted = true;
                 process_.kill();
-                cleanup.killWait = process_.waitForFinished( 5000 );
+                cleanup.killWait = process_.waitForFinished( 5000 ); // lint-allow: test-timing -- bounded post-kill reap in failure cleanup
             }
         }
         cleanup.finalState = process_.state();
@@ -1354,7 +1356,8 @@ TEST_CASE( "Capture child readiness keeps successful and failed startup contract
     const auto observeChildExit = [ & ]( QProcess& process, int timeoutMs ) {
         QObject::connect( &process, qOverload<int, QProcess::ExitStatus>( &QProcess::finished ),
                           &terminalObservationContext, [ & ] { terminalObserved = true; } );
-        if ( process.state() == QProcess::NotRunning || process.waitForFinished( timeoutMs ) ) {
+        if ( process.state() == QProcess::NotRunning
+             || process.waitForFinished( timeoutMs ) ) { // lint-allow: test-timing -- forwards caller timeoutMs (0 or -1)
             terminalObserved = true;
         }
     };

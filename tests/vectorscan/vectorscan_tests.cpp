@@ -991,13 +991,13 @@ ChildRunResult runChildProcess( const ChildOptions& options )
                                 + joinIndexes( options.indexes ) } );
     process.start();
 
-    result.started = process.waitForStarted();
+    result.started = process.waitForStarted( -1 );
     if ( !result.started ) {
         result.processError = process.errorString();
         return result;
     }
 
-    result.finished = process.waitForFinished( kChildTimeoutMs );
+    result.finished = process.waitForFinished( kChildTimeoutMs ); // lint-allow: test-timing -- bounded parallel Vectorscan child timeout
     result.output = QString::fromUtf8( process.readAllStandardOutput() );
     result.exitStatus = process.exitStatus();
     result.exitCode = process.exitCode();
