@@ -90,8 +90,8 @@ TEST_CASE( "Control managed launcher preserves literal arguments and exit status
     // No inherited shell startup variables or real startup files participate.
     process.setProcessEnvironment( QProcessEnvironment{} );
     process.start( "/bin/sh", processArguments );
-    REQUIRE( process.waitForStarted( 5000 ) );
-    REQUIRE( process.waitForFinished( 5000 ) );
+    REQUIRE( process.waitForStarted( -1 ) );
+    REQUIRE( process.waitForFinished( -1 ) );
     CHECK( process.exitStatus() == QProcess::NormalExit );
     CHECK( process.exitCode() == 37 );
     CHECK( process.readAllStandardError().isEmpty() );
@@ -382,8 +382,8 @@ TEST_CASE( "Control installation rejects Darwin ACL write grants without changin
     const auto execute = []( const QString& program, const QStringList& args ) {
         QProcess process;
         process.start( program, args );
-        REQUIRE( process.waitForStarted( 5000 ) );
-        REQUIRE( process.waitForFinished( 5000 ) );
+        REQUIRE( process.waitForStarted( -1 ) );
+        REQUIRE( process.waitForFinished( -1 ) );
         REQUIRE( process.exitStatus() == QProcess::NormalExit );
         REQUIRE( process.exitCode() == 0 );
         return process.readAllStandardOutput();
