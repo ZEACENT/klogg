@@ -203,7 +203,7 @@ class BuildMetricsUploadWorkflowTest(unittest.TestCase):
                     self.assertEqual(settings.get("env"), {
                         "KLOGG_CI_ENVIRONMENT_IDENTITY": "${{ steps.linux-environment.outputs.image }}",
                         "KLOGG_CI_CACHE_ARTIFACT_ID": "${{ steps.restore-shared-compiler-cache.outputs.artifact-id }}",
-                        "KLOGG_CI_CACHE_RESTORE_KEY": "${{ steps.restore-ccache.outputs.cache-matched-key }}"})
+                        "KLOGG_CI_CACHE_RESTORE_KEY": "${{ steps.restore-pr-ccache.outputs.cache-matched-key || steps.restore-ccache.outputs.cache-matched-key }}"})
                     self.assertIn("scripts/ci_build_observation.py bind-environment", binding.get("run", ""))
                     self.assertIn('--identity "$KLOGG_CI_ENVIRONMENT_IDENTITY"', binding["run"])
                     resolver = next(row for row, _ in parsed if row.get("id") == "linux-environment")

@@ -96,7 +96,7 @@ class RunCiQualityTest(unittest.TestCase):
             MODULE.subprocess, "run", return_value=completed
         ), mock.patch.object(
             MODULE.time, "monotonic", side_effect=[1.0, 1.25] * command_count
-        ), mock.patch.object(sys, "argv", [str(SCRIPT), "--json"]):
+        ), mock.patch.object(sys, "argv", [str(SCRIPT), "--json", "--jobs", "1"]):
             output = io.StringIO()
             with redirect_stdout(output):
                 returncode = MODULE.main()
@@ -107,6 +107,36 @@ class RunCiQualityTest(unittest.TestCase):
         self.assertIs(payload["dirty"], True)
         self.assertEqual(len(payload["checks"]), command_count)
         self.assertTrue(all(check["durationSeconds"] == 0.25 for check in payload["checks"]))
+
+    def test_partition_test_modules_covers_every_module_without_duplicates(self) -> None:
+        modules = MODULE.discover_script_test_modules(ROOT)
+        self.assertGreater(len(modules), 10)
+        shards = MODULE.partition_test_modules(modules, 4)
+        self.assertEqual(len(shards), 4)
+        flattened = [name for shard in shards for name in shard]
+        self.assertEqual(sorted(flattened), sorted(name for name, _ in modules))
+        self.assertEqual(len(flattened), len(set(flattened)))
+
+    def test_parallel_run_shards_discovery_and_propagates_failure(self) -> None:
+        seen: list[list[str]] = []
+
+        def run(command: list[str], **_: object) -> Result:
+            seen.append(command)
+            if command[:3] == [sys.executable, "-m", "unittest"] and "test_run_ci_quality" in command:
+                return Result(returncode=3, stderr="synthetic shard failure\n")
+            return Result(returncode=0)
+
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=run):
+            result = MODULE.run_quality_checks(ROOT, jobs=4)
+
+        self.assertEqual(result["returncode"], 3)
+        self.assertEqual(len(result["checks"]), len(MODULE.quality_commands(ROOT)))
+        self.assertEqual(seen[0][-1], "test_ci_reuse_lock_compatibility.py")
+        shard_calls = [
+            cmd for cmd in seen if cmd[:3] == [sys.executable, "-m", "unittest"] and "discover" not in cmd
+        ]
+        self.assertEqual(len(shard_calls), 4)
+        self.assertIn("synthetic shard failure", result["checks"][-1]["stderr"])
 
 
 if __name__ == "__main__":

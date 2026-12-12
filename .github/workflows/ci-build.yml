@@ -1133,9 +1133,21 @@ jobs:
           print(f"current={today.isoformat()}")
           PY
 
+      - name: Restore own-PR ccache for the Linux build
+        id: restore-pr-ccache
+        if: ${{ env.KLOGG_SANITIZER != 'thread' && github.event_name == 'pull_request' && github.repository == 'ZEACENT/klogg' && github.event.pull_request.head.repo.full_name == github.repository && toJSON(github.event.pull_request.head.repo.id) == github.repository_id && github.event.pull_request.number > 0 }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          # GitHub scopes PR caches to refs/pull/N/merge; this explicit namespace
+          # keeps trusted own-PR caches isolated from master push keys and forks.
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ env.KLOGG_LABEL }}-ccache-v2-pr-${{ github.event.pull_request.number }}-${{ steps.ccache-generation.outputs.current }}
+          restore-keys: |
+            ${{ env.KLOGG_LABEL }}-ccache-v2-pr-${{ github.event.pull_request.number }}-
+
       - name: Restore ccache for the Linux build
         id: restore-ccache
-        if: ${{ env.KLOGG_SANITIZER != 'thread' }}
+        if: ${{ env.KLOGG_SANITIZER != 'thread' && steps.restore-pr-ccache.outputs.cache-matched-key == '' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           # The container compiles with CCACHE_DIR=/usr/local/.ccache, which is
@@ -1144,8 +1156,7 @@ jobs:
           # per-commit SHA): per-sha entries exhausted the repo-wide 10GB cache
           # budget, evicting every restore before the next run. The bounded v2
           # generation tries the current UTC day, then the newest retained v2
-          # generation. This survives quiet weekends without creating per-run
-          # entries; PRs restore but never write throwaway caches of their own.
+          # generation, falling back to master on own-PR misses.
           path: ${{ github.workspace }}/.ccache
           key: ${{ env.KLOGG_LABEL }}-ccache-v2-${{ steps.ccache-generation.outputs.current }}
           restore-keys: |
@@ -1252,7 +1263,7 @@ jobs:
         env:
           KLOGG_CI_ENVIRONMENT_IDENTITY: ${{ steps.linux-environment.outputs.image }}
           KLOGG_CI_CACHE_ARTIFACT_ID: ${{ steps.restore-shared-compiler-cache.outputs.artifact-id }}
-          KLOGG_CI_CACHE_RESTORE_KEY: ${{ steps.restore-ccache.outputs.cache-matched-key }}
+          KLOGG_CI_CACHE_RESTORE_KEY: ${{ steps.restore-pr-ccache.outputs.cache-matched-key || steps.restore-ccache.outputs.cache-matched-key }}
         shell: bash
         run: >-
           python3 scripts/ci_build_observation.py bind-environment
@@ -1371,7 +1382,7 @@ jobs:
             "/packages/klogg-${KLOGG_VERSION}-appimage-${KLOGG_PACKAGE_TAG}.AppImage"
 
       - name: Bound Linux ccache before save
-        if: ${{ success() && env.KLOGG_SANITIZER != 'thread' && (github.event_name == 'push' || steps.shared-cache-descriptor.outputs.eligible == 'true') }}
+        if: ${{ success() && env.KLOGG_SANITIZER != 'thread' && (github.event_name == 'push' || steps.restore-pr-ccache.outcome == 'success' || steps.shared-cache-descriptor.outputs.eligible == 'true') }}
         shell: bash
         env:
           KLOGG_CCACHE_CONTAINER_CONFIG: ${{ steps.shared-cache-descriptor.outputs.container-config-path }}
@@ -1390,6 +1401,16 @@ jobs:
           # Only validated master builds seed bounded daily generations.
           # Transport failures after this point must not discard their cache.
           key: ${{ env.KLOGG_LABEL }}-ccache-v2-${{ steps.ccache-generation.outputs.current }}
+
+      - name: Save own-PR ccache for the Linux build
+        # A successful guarded restore (including a miss) authorizes only this
+        # PR's namespace. Skipped fork/missing-metadata restores cannot save.
+        if: ${{ success() && env.KLOGG_SANITIZER != 'thread' && github.event_name == 'pull_request' && steps.restore-pr-ccache.outcome == 'success' }}
+        uses: ./.github/actions/save-verified-compiler-cache
+        with:
+          descriptor: ${{ steps.shared-cache-descriptor.outputs.descriptor }}
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ env.KLOGG_LABEL }}-ccache-v2-pr-${{ github.event.pull_request.number }}-${{ steps.ccache-generation.outputs.current }}
 
       - name: Export shared application compiler objects
         id: export-shared-compiler-cache
@@ -1926,8 +1947,11 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  # Serialize arm64 native producers (BuildAdbMacArm64 -> BuildIosNativeArm64 ->
+  # MacArmPackages) so peak arm64 demand stays <= 1 while both MacSanitizers legs
+  # run in parallel and total macOS concurrency never exceeds GitHub's 5-job cap.
   BuildIosNativeArm64:
-    needs: [SaveVersion, PrefetchIosNativeSources]
+    needs: [SaveVersion, PrefetchIosNativeSources, BuildAdbMacArm64]
     permissions: *artifact_attestation_permissions
     if: ${{ ((github.event_name != 'workflow_dispatch' || (inputs.environment-mode == 'off' && inputs.dependency-mode == 'off')) || (github.event_name == 'workflow_dispatch' && (inputs.dependency-mode == 'qualify' || inputs.dependency-mode == 'publish'))) && !contains(github.event.head_commit.message, '[skip ci]') }}
     name: "${{ github.event_name == 'workflow_dispatch' && inputs.environment-mode != 'off' && '[producer-mode skipped] ' || '' }}iOS native stack arm64"
@@ -2428,10 +2452,9 @@ jobs:
           compression-level: 0
 
   MacArmPackages:
-    # Stage behind arm64 native producers so peak macOS concurrency stays <= 5
-    # (GitHub's hosted macOS concurrency cap) and arm64 jobs never starve behind
-    # their own consumers.
-    needs: [SaveVersion, PrefetchCpmCache, PrefetchBoost, ReleaseQualificationPreflight, BuildAdbMacArm64, BuildIosNativeArm64]
+    # BuildAdbMacArm64 is sequenced before BuildIosNativeArm64, keeping the entire
+    # arm64 chain at <= 1 concurrent macos-26 runner and total macOS demand <= 5.
+    needs: [SaveVersion, PrefetchCpmCache, PrefetchBoost, ReleaseQualificationPreflight, BuildIosNativeArm64]
     permissions: *artifact_verification_permissions
     if: ${{ (github.event_name != 'workflow_dispatch' || (inputs.environment-mode == 'off' && inputs.dependency-mode == 'off')) && !contains(github.event.head_commit.message, '[skip ci]') }}
     name: "${{ github.event_name == 'workflow_dispatch' && (inputs.environment-mode != 'off' || inputs.dependency-mode != 'off') && '[producer-mode skipped] ' || '' }}macOS arm64-qt6 [vs-arm64]"
@@ -2475,10 +2498,6 @@ jobs:
       KLOGG_SANITIZER: ${{ matrix.config.sanitizer }}
     strategy:
       fail-fast: false
-      # Run one macOS sanitizer leg at a time so Wave 1 (4 native producers + 1
-      # sanitizer) and Wave 2 (MacPackages + MacArmPackages + 1 sanitizer) never
-      # exceed GitHub's 5-job macOS concurrency cap.
-      max-parallel: 1
       matrix:
         config:
           # Package-free sanitizer legs start without ADB or iOS native producers.

@@ -89,7 +89,11 @@ class CacheSaveLifecycleTest(unittest.TestCase):
                 for own_pr in (True, False):
                     with self.subTest(job=job, event=event, own_pr=own_pr):
                         _, saves = lifecycle(text, job, event, own_pr=own_pr)
-                        expected = event == "push" or (job == "MacPackages" and event == "pull_request" and own_pr)
+                        expected = event == "push" or (
+                            job in ("LinuxPackages", "MacPackages")
+                            and event == "pull_request"
+                            and own_pr
+                        )
                         self.assertEqual(len(saves), int(expected))
 
     def test_lint_rejects_late_unconditional_or_spoofed_saves(self):
