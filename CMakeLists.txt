@@ -299,6 +299,23 @@ endif()
 message("Qt version ${KLOGG_QT_VERSION}")
 message("LTO ${KLOGG_USE_LTO}")
 
+if(KLOGG_USE_LTO)
+  # Bound parallel LTO linkers under Ninja so 10+ test/app executables do not
+  # thrash memory and CPU cores simultaneously on 3-4 core CI VMs.
+  if(CMAKE_GENERATOR MATCHES "Ninja")
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS klogg_lto_link=2)
+    set(CMAKE_JOB_POOL_LINK klogg_lto_link)
+  endif()
+  # Share Apple ld64's ThinLTO native-object cache across all executables
+  # linking klogg's static libraries (klogg, klogg_grep, tests, benchmarks),
+  # avoiding 10x redundant ThinLTO codegen of the same bitcode modules.
+  if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(_klogg_lto_cache_dir "${CMAKE_BINARY_DIR}/lto_cache")
+    file(MAKE_DIRECTORY "${_klogg_lto_cache_dir}")
+    add_link_options("LINKER:-cache_path_lto,${_klogg_lto_cache_dir}")
+  endif()
+endif()
+
 if(APPLE)
   if(${KLOGG_OSX_DEPLOYMENT_TARGET})
     set(CMAKE_OSX_DEPLOYMENT_TARGET ${KLOGG_OSX_DEPLOYMENT_TARGET})

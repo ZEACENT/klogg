@@ -137,8 +137,8 @@ class CcacheBudgetTest(unittest.TestCase):
                                     env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(result.stdout)
-            self.assertEqual(report["budget_bytes"], 500_000_000)
-            self.assertEqual(report["effective_max_size_bytes"], 500_000_000)
+            self.assertEqual(report["budget_bytes"], 1_000_000_000)
+            self.assertEqual(report["effective_max_size_bytes"], 1_000_000_000)
             self.assertLessEqual(report["payload_bytes"], report["budget_bytes"])
             self.assertIn("max_size", report["effective_config"])
 
@@ -235,7 +235,7 @@ class CcacheBudgetTest(unittest.TestCase):
             if external_config:
                 config = root / "trusted-config" / "ccache.conf"
                 config.parent.mkdir()
-                config.write_text("max_size = 500M\ncompiler_check = mtime\n")
+                config.write_text("max_size = 1G\ncompiler_check = mtime\n")
                 env.update(KLOGG_CCACHE_CONTAINER_CONFIG=str(config),
                            CCACHE_PREFIX="/nonexistent-inherited-prefix",
                            CCACHE_PREFIX_CPP="/nonexistent-inherited-preprocessor",
@@ -264,7 +264,7 @@ class CcacheBudgetTest(unittest.TestCase):
             built = subprocess.run(["cmake", "--build", str(root / "build"), "--verbose"],
                                    env=env, text=True, capture_output=True)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
-            self.assertIn("CCACHE_MAXSIZE=500M", built.stdout)
+            self.assertIn("CCACHE_MAXSIZE=1G", built.stdout)
             if external_config:
                 self.assertIn("CCACHE_CONFIGPATH=" + str(config), built.stdout)
                 self.assertIn("CCACHE_PREFIX=", built.stdout)
@@ -277,7 +277,7 @@ class CcacheBudgetTest(unittest.TestCase):
             effective = [line for line in log.read_text().splitlines() if "max_size =" in line]
             self.assertTrue(effective)
             for line in effective:
-                self.assertEqual(module.size_bytes(line.split("max_size =", 1)[1]), 500_000_000)
+                self.assertEqual(module.size_bytes(line.split("max_size =", 1)[1]), 1_000_000_000)
 
 
 if __name__ == "__main__":

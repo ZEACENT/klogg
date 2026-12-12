@@ -19,6 +19,11 @@ function(klogg_configure_test_target target)
     add_dependencies(klogg_test_build ${target})
   endif()
 
+  # Test executables never ship to users; keep LTO disabled on test sources so
+  # large Catch2 translation units avoid unnecessary bitcode codegen overhead
+  # while release binaries (klogg, klogg_portable, klogg_grep) retain full LTO.
+  set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
+
   if(MSVC)
     if(KLOGG_TEST_KEEP_DEBUG_SYMBOLS)
       set(_klogg_debug_option /DEBUG:FULL)
