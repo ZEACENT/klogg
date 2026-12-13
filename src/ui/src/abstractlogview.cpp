@@ -536,6 +536,10 @@ void AbstractLogView::mousePressEvent( QMouseEvent* mouseEvent )
             return;
         }
 
+        if ( line.has_value() ) {
+            disableFollow();
+        }
+
         if ( line.has_value()
              && mouseEvent->modifiers() & klogg::platform::PrimaryMod ) {
             // Command+click on macOS and Ctrl+click elsewhere toggle the line's
@@ -3784,8 +3788,13 @@ QPixmap AbstractLogView::drawPullToFollowBar( int width, qreal pixelRatio )
 
 void AbstractLogView::disableFollow()
 {
-    Q_EMIT followModeChanged( false );
+    const bool wasFollowing = followMode_ || followElasticHook_.isHooked();
+    followMode_ = false;
     followElasticHook_.hook( false );
+    if ( wasFollowing ) {
+        Q_EMIT followModeChanged( false );
+        forceRefresh();
+    }
 }
 
 void AbstractLogView::setColorLabel( QAction* action )

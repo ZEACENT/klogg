@@ -333,6 +333,7 @@ class CrawlerWidget : public QSplitter,
     void applyContextLines();
 
     void fireThrottledSearchUpdate();
+    void syncFollowModeFromView( bool enabled );
 
   private:
     // State machine holding the state of the search, used to allow/disallow
@@ -515,6 +516,8 @@ class CrawlerWidget : public QSplitter,
     QTimer searchUpdateThrottleTimer_;
     bool searchUpdatePending_ = false;
     LineNumber pendingSearchEndLine_;
+    bool searchEndTracksEof_ = true;
+    bool syncingFollowMode_ = false;
 
     const InitialFocusPolicy initialFocusPolicy_;
     bool resourcesRetiring_ = false;

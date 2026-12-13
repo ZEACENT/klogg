@@ -5157,3 +5157,171 @@ TEST_CASE( "Inactive CrawlerWidget keeps marks authoritative and defers their pr
     visitor.flushPresentationCatchUp();
     CHECK( visitor.filteredUpdateCount() == 1 );
 }
+
+TEST_CASE( "Follow mode restores onto both views and propagates to kept filtered panes",
+           "[ui][phase2-follow]" )
+{
+    QTemporaryFile file{ "crawler_phase2_follow_sync_XXXXXX" };
+    REQUIRE( generateDataFiles( file ) );
+
+    auto& config = Configuration::get();
+    const bool prevNative = config.nativeFileWatchEnabled();
+    const bool prevPoll = config.pollingEnabled();
+    struct RestoreWatch {
+        bool native;
+        bool poll;
+        ~RestoreWatch()
+        {
+            Configuration::get().setNativeFileWatchEnabled( native );
+            Configuration::get().setPollingEnabled( poll );
+        }
+    } restoreWatch{ prevNative, prevPoll };
+    config.setNativeFileWatchEnabled( true );
+    config.setPollingEnabled( true );
+
+    Session session;
+    CrawlerWidgetVisitor visitor;
+    visitor.crawler.reset( static_cast<CrawlerWidget*>(
+        session.open( file.fileName(), [] { return new CrawlerWidget(); } ) ) );
+    REQUIRE( waitUiState( [ & ] { return visitor.isLoadingFinished(); } ) );
+
+    // Enable follow via view context restore (doSetViewContext).
+    Q_EMIT visitor.crawler->followSet( true );
+    REQUIRE( visitor.isFollowModeEnabled() );
+    REQUIRE( visitor.isFilteredFollowModeEnabled() );
+    const auto savedContext = visitor.crawler->context();
+
+    // Open a fresh widget and apply the saved view context: both views must restore follow.
+    CrawlerWidgetVisitor restored;
+    restored.crawler.reset( static_cast<CrawlerWidget*>(
+        session.open( file.fileName(), [] { return new CrawlerWidget(); } ) ) );
+    REQUIRE( waitUiState( [ & ] { return restored.isLoadingFinished(); } ) );
+    restored.crawler->setViewContext( savedContext->toString() );
+    CHECK( restored.isFollowModeEnabled() );
+    CHECK( restored.isFilteredFollowModeEnabled() );
+
+    // Create a kept filtered view while follow mode is active: new pane must inherit follow.
+    restored.createAdditionalFilteredView();
+    CHECK( restored.isFilteredFollowModeEnabled() );
+}
+
+TEST_CASE( "Clicking in main view disables follow mode locally and across sibling views",
+           "[ui][phase2-follow]" )
+{
+    QTemporaryFile file{ "crawler_phase2_click_follow_XXXXXX" };
+    REQUIRE( generateDataFiles( file ) );
+
+    Session session;
+    CrawlerWidgetVisitor visitor;
+    visitor.crawler.reset( static_cast<CrawlerWidget*>(
+        session.open( file.fileName(), [] { return new CrawlerWidget(); } ) ) );
+    REQUIRE( waitUiState( [ & ] { return visitor.isLoadingFinished(); } ) );
+    visitor.crawler->resize( 640, 480 );
+    visitor.crawler->show();
+    QCoreApplication::processEvents();
+
+    Q_EMIT visitor.crawler->followSet( true );
+    REQUIRE( visitor.isFollowModeEnabled() );
+    REQUIRE( visitor.isFilteredFollowModeEnabled() );
+
+    // Click inside main view text area (to the right of bullet margin) without MainWindow mux.
+    auto* mainView = visitor.crawler->findChild<LogMainView*>();
+    REQUIRE( mainView != nullptr );
+    const QPoint clickPos{ mainView->viewport()->width() / 2, 10 };
+    QTest::mousePress( mainView->viewport(), Qt::LeftButton, Qt::NoModifier, clickPos );
+    QTest::mouseRelease( mainView->viewport(), Qt::LeftButton, Qt::NoModifier, clickPos );
+    QCoreApplication::processEvents();
+
+    CHECK_FALSE( visitor.isFollowModeEnabled() );
+    CHECK_FALSE( visitor.isFilteredFollowModeEnabled() );
+}
+
+TEST_CASE( "Incremental append preserves explicit search limits and suppresses NEW_DATA in follow mode",
+           "[ui][phase2-follow]" )
+{
+    QTemporaryFile file{ "crawler_phase2_limits_XXXXXX" };
+    REQUIRE( generateDataFiles( file ) );
+
+    Session session;
+    CrawlerWidgetVisitor visitor;
+    visitor.crawler.reset( static_cast<CrawlerWidget*>(
+        session.open( file.fileName(), [] { return new CrawlerWidget(); } ) ) );
+    REQUIRE( waitUiState( [ & ] { return visitor.isLoadingFinished(); } ) );
+
+    // Set explicit search limits and enable follow mode.
+    visitor.setSearchLimitsForTest( 5_lnum, 50_lnum );
+    Q_EMIT visitor.crawler->followSet( true );
+    REQUIRE( visitor.isFollowModeEnabled() );
+
+    QSignalSpy statusSpy{ visitor.crawler.get(), &CrawlerWidget::dataStatusChanged };
+    REQUIRE( statusSpy.isValid() );
+    QSignalSpy loadedSpy{ visitor.crawler.get(), &CrawlerWidget::loadingFinished };
+    REQUIRE( loadedSpy.isValid() );
+
+    // Append new lines on disk and trigger incremental refresh.
+    {
+        QFile appendFile{ file.fileName() };
+        REQUIRE( appendFile.open( QIODevice::WriteOnly | QIODevice::Append ) );
+        REQUIRE( appendFile.write( "appended line 1\nappended line 2\n" ) > 0 );
+        REQUIRE( appendFile.flush() );
+    }
+    REQUIRE( QMetaObject::invokeMethod( &FileWatcher::getFileWatcher(), "checkWatches",
+                                        Qt::DirectConnection ) );
+    REQUIRE( waitUiState( [ & ] {
+        return loadedSpy.count() > 0 && visitor.getLogNbLines().get() == SL_NB_LINES + 2;
+    } ) );
+
+    // Explicit search limits must NOT be clobbered by incremental append.
+    CHECK( visitor.filteredSearchEnd() == 50_lnum );
+
+    // In active follow mode, incremental append must not mark the tab as NEW_DATA.
+    bool sawNewData = false;
+    for ( const auto& args : statusSpy ) {
+        if ( args.at( 0 ).value<DataStatus>() == DataStatus::NEW_DATA ) {
+            sawNewData = true;
+        }
+    }
+    CHECK_FALSE( sawNewData );
+}
+
+TEST_CASE( "Truncation clears all kept filtered views, not only the active pane",
+           "[ui][phase2-follow]" )
+{
+    QTemporaryFile file{ "crawler_phase2_kept_trunc_XXXXXX" };
+    REQUIRE( generateDataFiles( file ) );
+
+    Session session;
+    CrawlerWidgetVisitor visitor;
+    visitor.crawler.reset( static_cast<CrawlerWidget*>(
+        session.open( file.fileName(), [] { return new CrawlerWidget(); } ) ) );
+    REQUIRE( waitUiState( [ & ] { return visitor.isLoadingFinished(); } ) );
+
+    // Run a search on the first filtered pane and mark a line.
+    auto* firstData = visitor.rawFilteredData();
+    REQUIRE( firstData != nullptr );
+    firstData->addMark( 1_lnum );
+    firstData->runSearch( RegularExpressionPattern{ QStringLiteral( "line" ) } );
+    REQUIRE( waitUiState( [ & ] { return firstData->isSearchComplete(); } ) );
+    REQUIRE( firstData->getNbMatches() > 0_lcount );
+    REQUIRE( firstData->getNbMarks() == 1_lcount );
+
+    // Create a second (kept) filtered pane, making the second pane active.
+    visitor.createAdditionalFilteredView();
+    auto* secondData = visitor.rawFilteredData();
+    REQUIRE( secondData != firstData );
+
+    // Truncate file on disk and trigger watcher refresh.
+    {
+        QFile truncFile{ file.fileName() };
+        REQUIRE( truncFile.open( QIODevice::WriteOnly | QIODevice::Truncate ) );
+        REQUIRE( truncFile.flush() );
+    }
+    REQUIRE( QMetaObject::invokeMethod( &FileWatcher::getFileWatcher(), "checkWatches",
+                                        Qt::DirectConnection ) );
+    REQUIRE( waitUiState( [ & ] { return visitor.getLogNbLines() == 0_lcount; } ) );
+
+    // Both the active pane and the inactive kept pane must have cleared marks & matches.
+    CHECK( firstData->getNbMatches() == 0_lcount );
+    CHECK( firstData->getNbMarks() == 0_lcount );
+    CHECK( secondData->getNbMatches() == 0_lcount );
+}

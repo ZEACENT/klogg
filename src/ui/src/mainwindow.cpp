@@ -589,7 +589,9 @@ void MainWindow::reloadSession()
     if ( current_file_index >= 0 ) {
         mainTabWidget_.setCurrentIndex( current_file_index );
 
-        if ( followFileOnLoad ) {
+        const auto* currentDoc = currentDocument();
+        if ( followFileOnLoad && currentDoc
+             && session_.getDocumentKind( currentDoc ) == DocumentKind::File ) {
             followAction->setChecked( true );
         }
     }
@@ -2328,7 +2330,10 @@ void MainWindow::options()
                                     static_cast<logging::LogLevel>( config.loggingLevel() ) );
 
         newWindowAction->setVisible( config.allowMultipleWindows() );
-        followAction->setEnabled( config.anyFileWatchEnabled() );
+        const auto* const doc = currentDocument();
+        const bool isLiveDocument = doc != nullptr && session_.getAdbLogcatSource( doc ) != nullptr;
+        followAction->setEnabled( doc != nullptr
+                                  && ( isLiveDocument || config.anyFileWatchEnabled() ) );
 
         updateShortcuts();
         updateRecentFileActions();
