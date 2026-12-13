@@ -54,6 +54,7 @@
 
 #include "simdutf_wrapper.h"
 
+#include "coalescingtimer.h"
 #include "configuration.h"
 #include "containers.h"
 #include "linetypes.h"
@@ -232,12 +233,18 @@ LogData::LogData( std::shared_ptr<IndexingData> index, const QString& preparedPa
     if ( defaultEncodingMib >= 0 ) {
         codec_.setCodec( QTextCodec::codecForMib( defaultEncodingMib ) );
     }
+
+    managedLoadingFinishedTimer_.setSingleShot( true );
+    connect( &managedLoadingFinishedTimer_, &QTimer::timeout, this,
+             &LogData::deliverManagedLoadingFinished );
 }
 
 LogData::~LogData()
 {
     LOG_DEBUG << "Destroying log data";
     shuttingDown_ = true;
+    managedLoadingFinishedTimer_.stop();
+    managedLoadingFinishedQueued_ = false;
     QObject::disconnect( fileWatcherConnection_ );
 
     // Stop worker activity so no more queued worker callbacks are produced while
@@ -318,6 +325,259 @@ void LogData::attachFile( const QString& fileName )
     operationQueue_.enqueueOperation<AttachOperation>( fileName );
 }
 
+bool LogData::attachManagedFile( const QString& fileName )
+{
+    LOG_DEBUG << "LogData::attachManagedFile " << fileName.toStdString();
+
+    if ( retiring_ || shuttingDown_ ) return false;
+    if ( attached_file_ ) {
+        throw CantReattachErr();
+    }
+
+    QFile file( fileName );
+    if ( !klogg::platform::openFileSharedForReplacement( file, QIODevice::ReadOnly ) ) {
+        LOG_ERROR << "LogData::attachManagedFile failed to open " << fileName.toStdString();
+        return false;
+    }
+
+    const auto settings = IndexingSettings::capture();
+    if ( !klogg::indexing::indexManagedFileInitial( *indexing_data_, file, settings ) ) {
+        return false;
+    }
+
+    indexingFileName_ = fileName;
+    watchedFilePath_ = QDir::cleanPath( QFileInfo( indexingFileName_ ).absoluteFilePath() );
+    managedFile_ = true;
+    attached_file_.reset( new FileHolder( keepFileClosed_ ) );
+    attached_file_->open( indexingFileName_ );
+    operationQueue_.setWorkerFileName( indexingFileName_ );
+
+    syncDetectedDisplayEncoding( false );
+    hasCompletedLoad_ = true;
+    fileChangedOnDisk_ = MonitoredFileStatus::Unchanged;
+
+    FileWatcher::getFileWatcher().addFile( indexingFileName_, this );
+    fileWatcherRegistered_ = true;
+
+    const QFileInfo fileInfo( indexingFileName_ );
+    if ( fileInfo.exists() ) {
+        lastModifiedDate_ = fileInfo.lastModified();
+    }
+
+    scheduleManagedLoadingFinished( 0 );
+    return true;
+}
+
+bool LogData::indexManagedAppend( const char* data, size_t size, qint64 expectedNewFileSize,
+                                  const std::optional<klogg::platform::FileIdentity>& identity )
+{
+    if ( retiring_ || shuttingDown_ || !managedFile_ || !attached_file_ ) {
+        return false;
+    }
+    if ( size == 0 ) {
+        return true;
+    }
+
+    const auto previousLineCount = doGetNbLine();
+    const auto settings = IndexingSettings::capture();
+    if ( !klogg::indexing::indexManagedFileAppend( *indexing_data_, data, size,
+                                                   expectedNewFileSize, identity, settings ) ) {
+        // Backing file diverged (e.g. external modification/rotation); rebuild cleanly.
+        return resetManagedFile( indexingFileName_ );
+    }
+
+    syncDetectedDisplayEncoding( true );
+    lastModifiedDate_ = QDateTime::currentDateTime();
+
+    const auto currentLineCount = doGetNbLine();
+    if ( currentLineCount != previousLineCount ) {
+        Q_EMIT fileChanged( MonitoredFileStatus::DataAdded );
+    }
+    scheduleManagedLoadingFinished( klogg::kIncrementalPresentationIntervalMs );
+    return true;
+}
+
+bool LogData::rebindManagedFile( const QString& newFileName,
+                                 const std::optional<klogg::platform::FileIdentity>& expectedIdentity,
+                                 bool preserveIndex )
+{
+    if ( retiring_ || shuttingDown_ || !managedFile_ || !attached_file_ ) {
+        return false;
+    }
+
+    operationQueue_.interrupt();
+    operationQueue_.waitForWorkerDone();
+
+    QFile file( newFileName );
+    if ( !klogg::platform::openFileSharedForReplacement( file, QIODevice::ReadOnly ) ) {
+        LOG_ERROR << "LogData::rebindManagedFile failed to open " << newFileName.toStdString();
+        return false;
+    }
+    const auto actualIdentity = klogg::platform::fileIdentity( file );
+    if ( expectedIdentity && actualIdentity && *expectedIdentity != *actualIdentity ) {
+        LOG_ERROR << "LogData::rebindManagedFile identity mismatch for "
+                  << newFileName.toStdString();
+        return false;
+    }
+
+    QString handleError;
+    auto readHandle = klogg::platform::SharedReadOnlyHandle::duplicateFrom( file, &handleError );
+    if ( !readHandle ) {
+        LOG_ERROR << "LogData::rebindManagedFile failed to duplicate handle: " << handleError;
+        return false;
+    }
+
+    const QString oldFileName = indexingFileName_;
+    if ( fileWatcherRegistered_ && oldFileName != newFileName ) {
+        FileWatcher::getFileWatcher().removeFile( oldFileName, this );
+        fileWatcherRegistered_ = false;
+    }
+
+    indexingFileName_ = newFileName;
+    watchedFilePath_ = QDir::cleanPath( QFileInfo( indexingFileName_ ).absoluteFilePath() );
+    attached_file_.reset( new FileHolder( keepFileClosed_ ) );
+    attached_file_->open( indexingFileName_ );
+    operationQueue_.setWorkerFileName( indexingFileName_ );
+
+    const auto previousContent = indexedContentSnapshot();
+    const bool canPreserve = preserveIndex && previousContent && previousContent->isFileBacked()
+                             && file.size() == previousContent->byteSize();
+    if ( canPreserve ) {
+        IndexedContentBuilder builder( previousContent );
+        builder.rebindFileHandle( std::move( readHandle ), actualIdentity );
+    }
+    else {
+        const auto settings = IndexingSettings::capture();
+        QTextCodec* forcedEncoding
+            = IndexingData::ConstAccessor{ indexing_data_.get() }.getForcedEncoding();
+        if ( !klogg::indexing::indexManagedFileInitial( *indexing_data_, file, settings,
+                                                        forcedEncoding ) ) {
+            return false;
+        }
+        syncDetectedDisplayEncoding( true );
+        Q_EMIT fileChanged( MonitoredFileStatus::Truncated );
+        scheduleManagedLoadingFinished( 0 );
+    }
+
+    if ( !fileWatcherRegistered_ ) {
+        FileWatcher::getFileWatcher().addFile( indexingFileName_, this );
+        fileWatcherRegistered_ = true;
+    }
+
+    const QFileInfo fileInfo( indexingFileName_ );
+    if ( fileInfo.exists() ) {
+        lastModifiedDate_ = fileInfo.lastModified();
+    }
+    return true;
+}
+
+bool LogData::resetManagedFile( const QString& fileName )
+{
+    if ( retiring_ || shuttingDown_ || !managedFile_ || !attached_file_ ) {
+        return false;
+    }
+
+    operationQueue_.interrupt();
+    operationQueue_.waitForWorkerDone();
+
+    QFile file( fileName );
+    if ( !klogg::platform::openFileSharedForReplacement( file, QIODevice::ReadOnly ) ) {
+        LOG_ERROR << "LogData::resetManagedFile failed to open " << fileName.toStdString();
+        return false;
+    }
+
+    const QString oldFileName = indexingFileName_;
+    if ( fileWatcherRegistered_ && oldFileName != fileName ) {
+        FileWatcher::getFileWatcher().removeFile( oldFileName, this );
+        fileWatcherRegistered_ = false;
+    }
+
+    indexingFileName_ = fileName;
+    watchedFilePath_ = QDir::cleanPath( QFileInfo( indexingFileName_ ).absoluteFilePath() );
+    attached_file_.reset( new FileHolder( keepFileClosed_ ) );
+    attached_file_->open( indexingFileName_ );
+    operationQueue_.setWorkerFileName( indexingFileName_ );
+
+    const auto settings = IndexingSettings::capture();
+    QTextCodec* forcedEncoding
+        = IndexingData::ConstAccessor{ indexing_data_.get() }.getForcedEncoding();
+    if ( !klogg::indexing::indexManagedFileInitial( *indexing_data_, file, settings,
+                                                    forcedEncoding ) ) {
+        return false;
+    }
+
+    if ( !fileWatcherRegistered_ ) {
+        FileWatcher::getFileWatcher().addFile( indexingFileName_, this );
+        fileWatcherRegistered_ = true;
+    }
+
+    syncDetectedDisplayEncoding( true );
+    const QFileInfo fileInfo( indexingFileName_ );
+    if ( fileInfo.exists() ) {
+        lastModifiedDate_ = fileInfo.lastModified();
+    }
+
+    fileChangedOnDisk_ = MonitoredFileStatus::Truncated;
+    Q_EMIT fileChanged( MonitoredFileStatus::Truncated );
+    scheduleManagedLoadingFinished( 0 );
+    return true;
+}
+
+void LogData::flushManagedLoadingFinished()
+{
+    if ( !managedLoadingFinishedQueued_ ) {
+        return;
+    }
+    managedLoadingFinishedTimer_.stop();
+    deliverManagedLoadingFinished();
+}
+
+void LogData::scheduleManagedLoadingFinished( int delayMs )
+{
+    if ( retiring_ || shuttingDown_ ) {
+        return;
+    }
+    if ( managedLoadingFinishedQueued_ ) {
+        if ( delayMs == 0
+             || ( managedLoadingFinishedTimer_.isActive()
+                  && managedLoadingFinishedTimer_.remainingTime() > delayMs ) ) {
+            managedLoadingFinishedTimer_.start( delayMs );
+        }
+        return;
+    }
+    managedLoadingFinishedQueued_ = true;
+    managedLoadingFinishedTimer_.start( delayMs );
+}
+
+void LogData::deliverManagedLoadingFinished()
+{
+    if ( !managedLoadingFinishedQueued_ ) {
+        return;
+    }
+    managedLoadingFinishedQueued_ = false;
+    if ( retiring_ || shuttingDown_ ) {
+        return;
+    }
+    fileChangedOnDisk_ = MonitoredFileStatus::Unchanged;
+    Q_EMIT loadingFinished( LoadingStatus::Successful );
+}
+
+void LogData::syncDetectedDisplayEncoding( bool allowInterpretationSignal )
+{
+    if ( displayEncodingExplicit_ ) {
+        return;
+    }
+    if ( auto* detected = getDetectedEncoding() ) {
+        const bool codecChanged = codec_.mibEnum() != detected->mibEnum();
+        if ( codecChanged ) {
+            codec_.setCodec( detected );
+            if ( allowInterpretationSignal && hasCompletedLoad_ ) {
+                notifyInterpretationChanged();
+            }
+        }
+    }
+}
+
 std::unique_ptr<LogData> LogData::fromPrepared( std::unique_ptr<PreparedFileSource>& source )
 {
     if ( !source ) return {};
@@ -382,6 +642,8 @@ QFuture<void> LogData::retire()
 {
     if ( !retiring_ ) {
         retiring_ = true;
+        managedLoadingFinishedTimer_.stop();
+        managedLoadingFinishedQueued_ = false;
         retirementCompletion_.reportStarted();
         QObject::disconnect( fileWatcherConnection_ );
         if ( operationQueue_.beginRetirement() ) retirementCompletion_.reportFinished();
@@ -433,6 +695,18 @@ void LogData::fileChangedOnDisk( const QString& filename )
     }
 
     QFileInfo info( indexingFileName_ );
+    if ( managedFile_ ) {
+        // Ignore self-triggered FileWatcher echoes when our managed in-process
+        // append already indexed the exact file identity and byte extent.
+        const auto snapshot = indexedContentSnapshot();
+        const auto diskIdentity = klogg::platform::fileIdentity( indexingFileName_ );
+        if ( snapshot && snapshot->isFileBacked() && info.exists()
+             && info.size() == snapshot->byteSize() && diskIdentity
+             && snapshot->fileIdentity() && *diskIdentity == *snapshot->fileIdentity() ) {
+            return;
+        }
+    }
+
     const auto currentFileId = FileId::getFileId( indexingFileName_ );
     const auto attachedFileId = attached_file_->getFileId();
 
@@ -491,17 +765,7 @@ void LogData::indexingFinished( LoadingStatus status )
              << IndexingData::ConstAccessor{ indexing_data_.get() }.getNbLines() << " lines.";
 
     if ( status == LoadingStatus::Successful ) {
-        if ( !displayEncodingExplicit_ ) {
-            if ( auto* detected = getDetectedEncoding() ) {
-                const bool codecChanged = codec_.mibEnum() != detected->mibEnum();
-                if ( codecChanged ) {
-                    codec_.setCodec( detected );
-                    if ( hasCompletedLoad_ ) {
-                        notifyInterpretationChanged();
-                    }
-                }
-            }
-        }
+        syncDetectedDisplayEncoding( true );
         hasCompletedLoad_ = true;
 
         FileWatcher::getFileWatcher().addFile( indexingFileName_, this );

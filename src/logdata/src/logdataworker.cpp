@@ -1211,3 +1211,357 @@ MonitoredFileStatus CheckFileChangesOperation::doCheckFileChanges()
         }
     }
 }
+
+namespace klogg::indexing {
+
+namespace {
+
+void parseBlockIntoBuilder( OffsetInFile::UnderlyingType blockBeginning,
+                            const klogg::vector<char>& block, IndexingState& state,
+                            IndexedContentBuilder& builder )
+{
+    using namespace parse_data_block;
+
+    FindDelimeter findNextDelimeter = state.encodingParams.lineFeedWidth == 1
+        ? findNextSingleByteDelimeter
+        : findNextMultiByteDelimeter;
+
+    bool isEndOfBlock = false;
+    const qint64 blockEndOffset = blockBeginning + static_cast<qint64>( block.size() );
+    std::array<OffsetInFile, 4096> lineBatch{};
+    size_t batchCount = 0;
+    const auto flushBatch = [&]() {
+        if ( batchCount > 0 ) {
+            builder.appendFileLineEnds( lineBatch.data(), batchCount, blockEndOffset );
+            batchCount = 0;
+        }
+    };
+
+    while ( !isEndOfBlock ) {
+        if ( state.pos > blockBeginning + klogg::ssize( block ) ) {
+            break;
+        }
+
+        auto posWithinBlock = type_safe::narrow_cast<int>(
+            state.pos >= blockBeginning ? ( state.pos - blockBeginning ) : 0 );
+
+        isEndOfBlock = posWithinBlock == klogg::ssize( block );
+
+        if ( !isEndOfBlock ) {
+            std::tie( isEndOfBlock, posWithinBlock, state.additional_spaces )
+                = findNextLineFeed( block, posWithinBlock, state, findNextDelimeter );
+        }
+
+        const auto currentDataEnd = posWithinBlock + blockBeginning;
+        const auto length = klogg::indexing::lineLength(
+            currentDataEnd - state.pos, state.additional_spaces,
+            state.encodingParams.lineFeedWidth );
+        state.max_length = std::max( state.max_length, length );
+
+        if ( !isEndOfBlock ) {
+            state.end = currentDataEnd;
+            state.pos = state.end + state.encodingParams.lineFeedWidth;
+            state.additional_spaces = 0;
+            lineBatch[ batchCount++ ] = OffsetInFile( state.pos );
+            if ( batchCount == lineBatch.size() ) {
+                flushBatch();
+            }
+        }
+    }
+
+    flushBatch();
+}
+
+void updateBlockDigests( IndexingState& state, const char* data, size_t size )
+{
+    const auto bSize = static_cast<qint64>( size );
+    if ( !state.preserveExistingHeaderHash && state.headerHashedBytes < IndexingBlockSize ) {
+        const auto take = std::min<qint64>( bSize, IndexingBlockSize - state.headerHashedBytes );
+        state.headerDigest.addData( data, static_cast<size_t>( take ) );
+        state.headerHashedBytes += take;
+    }
+    if ( bSize >= IndexingBlockSize ) {
+        state.tailWindow.assign( data + ( bSize - IndexingBlockSize ), data + bSize );
+    }
+    else if ( static_cast<qint64>( state.tailWindow.size() ) + bSize <= IndexingBlockSize ) {
+        state.tailWindow.insert( state.tailWindow.end(), data, data + bSize );
+    }
+    else {
+        const auto drop
+            = static_cast<qint64>( state.tailWindow.size() ) + bSize - IndexingBlockSize;
+        state.tailWindow.erase(
+            state.tailWindow.begin(),
+            state.tailWindow.begin() + static_cast<std::ptrdiff_t>( drop ) );
+        state.tailWindow.insert( state.tailWindow.end(), data, data + bSize );
+    }
+}
+
+void finalizeManagedHashes( IndexingData::MutateAccessor& accessor, const IndexingState& state,
+                            const IndexedHash& existingHash,
+                            const IndexedContentSnapshot::Ptr& finalSnapshot )
+{
+    const auto hashSize = std::min<qint64>( finalSnapshot->byteSize(), IndexingBlockSize );
+    const auto headerHash = state.preserveExistingHeaderHash ? existingHash.headerDigest
+                                                             : state.headerDigest.digest();
+    const auto tailOffset = finalSnapshot->byteSize() - hashSize;
+    quint64 tailHash = headerHash;
+    if ( tailOffset > 0 ) {
+        FileDigest tailDigest;
+        const auto tailWindowSize = static_cast<qint64>( state.tailWindow.size() );
+        if ( tailWindowSize < hashSize ) {
+            const auto prefixNeeded = hashSize - tailWindowSize;
+            const auto prefixBytes = finalSnapshot->readBytes( tailOffset, prefixNeeded );
+            tailDigest.addData( prefixBytes.constData(),
+                                static_cast<size_t>( prefixBytes.size() ) );
+        }
+        if ( tailWindowSize > 0 ) {
+            const auto offsetInWindow
+                = tailWindowSize > hashSize ? static_cast<size_t>( tailWindowSize - hashSize ) : 0u;
+            const auto take = static_cast<size_t>( std::min( tailWindowSize, hashSize ) );
+            tailDigest.addData( state.tailWindow.data() + offsetInWindow, take );
+        }
+        tailHash = tailDigest.digest();
+    }
+    accessor.setHeaderHash( headerHash, hashSize );
+    accessor.setTailHash( tailHash, tailOffset, hashSize );
+}
+
+QTextCodec* resolveFallbackCodec( const IndexingSettings& settings )
+{
+    QTextCodec* fallback = settings.defaultEncodingMib >= 0
+        ? QTextCodec::codecForMib( settings.defaultEncodingMib )
+        : nullptr;
+    return fallback ? fallback : QTextCodec::codecForName( "UTF-8" );
+}
+
+} // namespace
+
+bool indexManagedFileInitial( IndexingData& indexingData, QFile& file,
+                              const IndexingSettings& settings, QTextCodec* forcedEncoding )
+{
+    if ( !file.isOpen() || !file.isReadable() ) {
+        return false;
+    }
+
+    QString handleError;
+    auto readHandle = klogg::platform::SharedReadOnlyHandle::duplicateFrom( file, &handleError );
+    if ( !readHandle ) {
+        LOG_ERROR << "Cannot acquire read handle for managed file: " << handleError;
+        return false;
+    }
+
+    const auto identity = klogg::platform::fileIdentity( file );
+    const auto fileSize = file.size();
+    {
+        IndexingData::MutateAccessor accessor{ &indexingData };
+        accessor.clear( settings );
+        accessor.forceEncoding( forcedEncoding );
+    }
+
+    IndexingState state;
+    state.file_size = fileSize;
+    state.fileTextCodec = forcedEncoding;
+    state.encodingGuess = nullptr;
+
+    const EncodingParameters initialParams
+        = state.fileTextCodec ? EncodingParameters( state.fileTextCodec ) : EncodingParameters{};
+    auto builder = IndexedContentBuilder::createFileBacked(
+        std::move( readHandle ), initialParams, settings.lineIndexMemoryBudget,
+        settings.compressedIndex, identity );
+
+    if ( !file.seek( 0 ) ) {
+        return false;
+    }
+
+    qint64 offset = 0;
+    klogg::vector<char> block;
+    while ( offset < fileSize ) {
+        const auto toRead = std::min<qint64>( IndexingBlockSize, fileSize - offset );
+        block.resize( static_cast<size_t>( toRead ) );
+        const auto readBytes = file.read( block.data(), toRead );
+        if ( readBytes <= 0 ) {
+            break;
+        }
+        block.resize( static_cast<size_t>( readBytes ) );
+
+        if ( !state.encodingGuess ) {
+            state.encodingGuess = EncodingDetector::getInstance().detectEncoding(
+                block, settings.defaultEncodingMib );
+        }
+        if ( !state.fileTextCodec ) {
+            state.fileTextCodec = forcedEncoding ? forcedEncoding : state.encodingGuess;
+        }
+        state.encodingParams = EncodingParameters( state.fileTextCodec );
+        builder.setEncodingParameters( state.encodingParams );
+
+        parseBlockIntoBuilder( offset, block, state, builder );
+        builder.advanceFileExtent( offset, block.size() );
+        updateBlockDigests( state, block.data(), block.size() );
+
+        IndexingData::MutateAccessor accessor{ &indexingData };
+        const auto maxLength = std::min<LineLength::UnderlyingType>(
+            state.max_length, std::numeric_limits<LineLength::UnderlyingType>::max() );
+        accessor.addAll( block, LineLength( maxLength ), state.encodingGuess );
+        offset += readBytes;
+    }
+
+    if ( !state.encodingGuess ) {
+        state.encodingGuess = resolveFallbackCodec( settings );
+    }
+    if ( !state.fileTextCodec ) {
+        state.fileTextCodec = state.encodingGuess;
+    }
+
+    const auto finalSnapshot = builder.snapshot( state.fileTextCodec->name(), true );
+    IndexingData::MutateAccessor accessor{ &indexingData };
+    const IndexedHash emptyHash{};
+    finalizeManagedHashes( accessor, state, emptyHash, finalSnapshot );
+    accessor.setEncodingGuess( state.encodingGuess );
+    accessor.setContentSnapshot( finalSnapshot );
+    accessor.setProgress( 100 );
+    return true;
+}
+
+bool indexManagedFileAppend( IndexingData& indexingData, const char* data, size_t size,
+                             qint64 expectedNewFileSize,
+                             const std::optional<klogg::platform::FileIdentity>& identity,
+                             const IndexingSettings& settings )
+{
+    if ( size == 0 ) {
+        return true;
+    }
+
+    IndexedContentSnapshot::Ptr previousContent;
+    IndexedHash existingHash;
+    QTextCodec* forcedEncoding = nullptr;
+    QTextCodec* existingGuess = nullptr;
+    LineLength existingMaxLength{ 0 };
+    {
+        IndexingData::ConstAccessor accessor{ &indexingData };
+        previousContent = accessor.getContentSnapshot();
+        existingHash = accessor.getHash();
+        forcedEncoding = accessor.getForcedEncoding();
+        existingGuess = accessor.getEncodingGuess();
+        existingMaxLength = accessor.getMaxLength();
+    }
+
+    if ( !previousContent || !previousContent->isFileBacked() ) {
+        return false;
+    }
+    const auto previousSize = previousContent->byteSize();
+    if ( previousSize + static_cast<qint64>( size ) != expectedNewFileSize ) {
+        return false;
+    }
+    const auto previousIdentity = previousContent->fileIdentity();
+    if ( identity && previousIdentity && *identity != *previousIdentity ) {
+        return false;
+    }
+
+    IndexedContentBuilder builder( previousContent );
+    IndexingState state;
+    state.pos = previousSize;
+    state.file_size = expectedNewFileSize;
+    state.max_length = existingMaxLength.get();
+
+    qint64 carryBytes = 0;
+    if ( previousSize == 0 ) {
+        state.encodingGuess = nullptr;
+        state.fileTextCodec = forcedEncoding;
+    }
+    else {
+        state.encodingGuess = existingGuess;
+        state.fileTextCodec = forcedEncoding ? forcedEncoding : existingGuess;
+
+        if ( previousSize >= IndexingBlockSize ) {
+            state.preserveExistingHeaderHash = true;
+            state.headerHashedBytes = IndexingBlockSize;
+        }
+        else {
+            const auto prevBytes = previousContent->readBytes( 0, previousSize );
+            state.headerDigest.addData( prevBytes.constData(),
+                                        static_cast<size_t>( prevBytes.size() ) );
+            state.headerHashedBytes = prevBytes.size();
+            state.tailWindow.assign( prevBytes.constData(),
+                                     prevBytes.constData() + prevBytes.size() );
+        }
+
+        const auto lastComplete = builder.lastCompleteEnd();
+        if ( previousSize > lastComplete ) {
+            const auto trailingBytes = previousSize - lastComplete;
+            const EncodingParameters params = state.fileTextCodec
+                ? EncodingParameters( state.fileTextCodec )
+                : EncodingParameters{};
+            carryBytes = params.lineFeedWidth > 1 ? ( trailingBytes % params.lineFeedWidth )
+                                                  : qint64{ 0 };
+            state.pos = lastComplete;
+
+            const auto prefixLength = trailingBytes - carryBytes;
+            if ( prefixLength > 0 ) {
+                using namespace parse_data_block;
+                const auto findDelimeter = params.lineFeedWidth == 1
+                    ? findNextSingleByteDelimeter
+                    : findNextMultiByteDelimeter;
+                auto scanned = qint64{ 0 };
+                while ( scanned < prefixLength ) {
+                    const auto chunkLen
+                        = std::min<qint64>( prefixLength - scanned, IndexingBlockSize );
+                    const auto chunk = previousContent->readBytes( lastComplete + scanned, chunkLen );
+                    klogg::vector<char> chunkVec( chunk.constData(),
+                                                  chunk.constData() + chunk.size() );
+                    state.additional_spaces = expandTabsInLine(
+                        chunkVec, std::string_view( chunkVec.data(), chunkVec.size() ), 0,
+                        params, findDelimeter, state.additional_spaces );
+                    scanned += chunk.size();
+                    if ( chunk.isEmpty() ) break;
+                }
+            }
+        }
+    }
+
+    klogg::vector<char> parseBlock;
+    qint64 parseBlockStart = previousSize;
+    if ( carryBytes > 0 ) {
+        const auto carry = previousContent->readBytes( previousSize - carryBytes, carryBytes );
+        parseBlock.reserve( static_cast<size_t>( carry.size() ) + size );
+        parseBlock.insert( parseBlock.end(), carry.constData(), carry.constData() + carry.size() );
+        parseBlock.insert( parseBlock.end(), data, data + size );
+        parseBlockStart = previousSize - carryBytes;
+    }
+    else {
+        parseBlock.assign( data, data + size );
+    }
+
+    if ( !state.encodingGuess ) {
+        state.encodingGuess = EncodingDetector::getInstance().detectEncoding(
+            parseBlock, settings.defaultEncodingMib );
+    }
+    if ( !state.fileTextCodec ) {
+        state.fileTextCodec = forcedEncoding ? forcedEncoding : state.encodingGuess;
+    }
+    state.encodingParams = EncodingParameters( state.fileTextCodec );
+    builder.setEncodingParameters( state.encodingParams );
+
+    parseBlockIntoBuilder( parseBlockStart, parseBlock, state, builder );
+    builder.advanceFileExtent( previousSize, size );
+    updateBlockDigests( state, data, size );
+
+    const auto finalSnapshot = builder.snapshot( state.fileTextCodec->name(), true );
+
+    IndexingData::MutateAccessor accessor{ &indexingData };
+    const auto maxLength = std::min<LineLength::UnderlyingType>(
+        state.max_length, std::numeric_limits<LineLength::UnderlyingType>::max() );
+    if ( carryBytes == 0 ) {
+        accessor.addAll( parseBlock, LineLength( maxLength ), state.encodingGuess );
+    }
+    else {
+        klogg::vector<char> appendedOnly( data, data + size );
+        accessor.addAll( appendedOnly, LineLength( maxLength ), state.encodingGuess );
+    }
+    finalizeManagedHashes( accessor, state, existingHash, finalSnapshot );
+    accessor.setEncodingGuess( state.encodingGuess );
+    accessor.setContentSnapshot( finalSnapshot );
+    accessor.setProgress( 100 );
+    return true;
+}
+
+} // namespace klogg::indexing

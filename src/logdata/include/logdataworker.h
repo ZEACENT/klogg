@@ -467,4 +467,24 @@ Q_SIGNALS:
     std::thread opThread_;
 };
 
+namespace klogg::indexing {
+
+// Synchronously initialize file-backed IndexingData from an already-opened
+// file (0 bytes or existing content). Used by managed appendable files (live
+// streams) so they reuse the exact same FileBackedIndexedStorage,
+// BoundedLinePositionStorage, EncodingDetector, and IndexedHash pipeline.
+bool indexManagedFileInitial( IndexingData& indexingData, QFile& file,
+                              const IndexingSettings& settings,
+                              QTextCodec* forcedEncoding = nullptr );
+
+// Synchronously extend file-backed IndexingData with bytes just written to the
+// backing file. Returns false if the existing index does not match the backing
+// file's extent/identity (caller should reset/re-index).
+bool indexManagedFileAppend( IndexingData& indexingData, const char* data, size_t size,
+                             qint64 expectedNewFileSize,
+                             const std::optional<klogg::platform::FileIdentity>& identity,
+                             const IndexingSettings& settings );
+
+} // namespace klogg::indexing
+
 #endif

@@ -27,6 +27,7 @@ add_library(
   ${CMAKE_CURRENT_SOURCE_DIR}/src/indexedcontent.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/include/linekind.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/linepositionarray.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/include/livestreamfilesink.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/loadingstatus.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/logdata.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/logdataoperation.h
@@ -56,6 +57,7 @@ add_library(
   ${CMAKE_CURRENT_SOURCE_DIR}/src/encodingdetector.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/foldersearchengine.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/foldersearchresults.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/livestreamfilesink.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/logdata.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/logdataoperation.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/logdataworker.cpp

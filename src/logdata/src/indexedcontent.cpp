@@ -180,9 +180,21 @@ public:
     }
 
     uint64_t identity() const noexcept { return identity_; }
-    std::optional<klogg::platform::FileIdentity> fileIdentity() const noexcept
+    std::optional<klogg::platform::FileIdentity> fileIdentity() const
     {
+        const std::lock_guard<std::mutex> lock( mutex_ );
         return fileIdentity_;
+    }
+
+    void rebindHandle( std::shared_ptr<klogg::platform::SharedReadOnlyHandle> newHandle,
+                       std::optional<klogg::platform::FileIdentity> newIdentity )
+    {
+        if ( !newHandle || !newHandle->isValid() ) {
+            throw IndexedContentError( "File-backed indexed content requires a valid read-only handle" );
+        }
+        const std::lock_guard<std::mutex> lock( mutex_ );
+        handle_ = std::move( newHandle );
+        fileIdentity_ = newIdentity;
     }
 
     void setEncodingParameters( const EncodingParameters& encodingParams )
@@ -278,8 +290,13 @@ public:
             return {};
         }
         QByteArray result( static_cast<int>( length ), Qt::Uninitialized );
+        std::shared_ptr<klogg::platform::SharedReadOnlyHandle> handle;
+        {
+            const std::lock_guard<std::mutex> lock( mutex_ );
+            handle = handle_;
+        }
         QString error;
-        const qint64 bytesRead = handle_->readAt( offset, result.data(), length, &error );
+        const qint64 bytesRead = handle->readAt( offset, result.data(), length, &error );
         if ( bytesRead != length ) {
             throw IndexedContentError( "Cannot read file-backed indexed content: "
                                        + ( error.isEmpty() ? std::string{ "unexpected end of file" }
@@ -492,6 +509,16 @@ void IndexedContentBuilder::setEncodingParameters( const EncodingParameters& enc
     if ( fileBacked_ ) {
         fileBacked_->setEncodingParameters( encodingParams );
     }
+}
+
+void IndexedContentBuilder::rebindFileHandle(
+    std::shared_ptr<klogg::platform::SharedReadOnlyHandle> handle,
+    std::optional<klogg::platform::FileIdentity> fileIdentity )
+{
+    if ( !fileBacked_ ) {
+        throw IndexedContentError( "Rebinding file handle requires a file-backed builder" );
+    }
+    fileBacked_->rebindHandle( std::move( handle ), fileIdentity );
 }
 
 void IndexedContentBuilder::appendFileLineEnds( const OffsetInFile* ends, size_t count,

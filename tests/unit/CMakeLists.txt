@@ -344,6 +344,7 @@ add_executable(klogg_tests
     sessionpreparedsource_test.cpp
     shortcut_bindings_test.cpp
     styles_test.cpp
+    livestreamfilesink_test.cpp
     streaminglogdata_test.cpp
     coalescingtimer_test.cpp
     tabgroupdropresolver_test.cpp

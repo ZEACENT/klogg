@@ -81,6 +81,14 @@ void OperationQueue::setWorker( std::unique_ptr<LogDataWorker>&& worker )
     worker_ = std::move( worker );
 }
 
+void OperationQueue::setWorkerFileName( const QString& fileName )
+{
+    ScopedLock guard( mutex_ );
+    if ( worker_ ) {
+        worker_->attachFile( fileName );
+    }
+}
+
 void OperationQueue::interrupt()
 {
     ScopedLock guard( mutex_ );
