@@ -62,6 +62,7 @@
 #include "downloader.h"
 #include "iconloader.h"
 #include "livelogclosetransaction.h"
+#include "livestreamtypes.h"
 #include "pathline.h"
 #include "quickfindmux.h"
 #include "quickfindwidget.h"
@@ -79,7 +80,6 @@ class IosLiveServices;
 class Session;
 class RecentFiles;
 class HighlightersMenu;
-enum class LiveLogSaveAnsiMode;
 
 // Main window of the application, creates menus, toolbar and
 // the CrawlerWidget

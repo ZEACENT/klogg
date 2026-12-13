@@ -1154,6 +1154,24 @@ void LogFilteredData::updateSearchResultsCache()
                  << std::get<0>( currentSearchKey_ ).pattern << "_"
                  << std::get<1>( currentSearchKey_ ) << "_" << std::get<2>( currentSearchKey_ );
 
+        // Evict entries from obsolete source versions before inserting so
+        // repeated incremental appends (especially zero-match patterns) do not
+        // accumulate unbounded stale cache entries.
+        const auto currentSourceKey
+            = ( completedResult_ && completedResult_->source )
+                  ? completedResult_->source->cacheKey()
+                  : std::nullopt;
+        for ( auto entry = searchResultsCache_.begin(); entry != searchResultsCache_.end(); ) {
+            const auto& completed = entry->second.completed;
+            if ( !currentSourceKey || !completed || !completed->source
+                 || completed->source->cacheKey() != currentSourceKey ) {
+                entry = searchResultsCache_.erase( entry );
+            }
+            else {
+                ++entry;
+            }
+        }
+
         searchResultsCache_[ currentSearchKey_ ] = { matching_lines_, maxLength_, completedResult_ };
         auto cacheSize = std::accumulate( searchResultsCache_.cbegin(), searchResultsCache_.cend(),
                                           uint64_t{ 0 }, []( const auto& acc, const auto& next ) {

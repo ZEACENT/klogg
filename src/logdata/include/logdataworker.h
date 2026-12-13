@@ -77,6 +77,7 @@ struct IndexedHash {
     qint64 tailSize = 0;
     qint64 tailOffset = 0;
     quint64 tailDigest = 0;
+    bool tailHashStale = false;
 };
 
 template <typename Data, typename LockGuard>
@@ -162,6 +163,79 @@ public:
         data_->hash_.tailSize = size;
         data_->hash_.tailOffset = offset;
         data_->hash_.tailDigest = digest;
+        data_->hash_.tailHashStale = false;
+    }
+
+    void markTailHashStale()
+    {
+        data_->hash_.tailHashStale = true;
+    }
+
+    quint64 appendManagedHeaderDigest( const char* data, size_t size, qint64 maxHeaderBytes )
+    {
+        if ( data_->managedHeaderBytes_ < maxHeaderBytes ) {
+            const auto take = std::min<qint64>( static_cast<qint64>( size ),
+                                                maxHeaderBytes - data_->managedHeaderBytes_ );
+            if ( take > 0 ) {
+                data_->managedHeaderDigest_.addData( data, static_cast<size_t>( take ) );
+                data_->managedHeaderBytes_ += take;
+            }
+            data_->hash_.headerSize = data_->managedHeaderBytes_;
+            data_->hash_.headerDigest = data_->managedHeaderDigest_.digest();
+        }
+        return data_->hash_.headerDigest;
+    }
+
+    std::optional<LineLength::UnderlyingType> getTrailingAdditionalSpaces() const
+    {
+        if ( !data_->trailingAdditionalSpacesValid_ ) {
+            return std::nullopt;
+        }
+        return data_->trailingAdditionalSpaces_;
+    }
+
+    void setTrailingAdditionalSpaces( LineLength::UnderlyingType spaces )
+    {
+        data_->trailingAdditionalSpaces_ = spaces;
+        data_->trailingAdditionalSpacesValid_ = true;
+    }
+
+    void clearTrailingAdditionalSpaces()
+    {
+        data_->trailingAdditionalSpaces_ = 0;
+        data_->trailingAdditionalSpacesValid_ = false;
+    }
+
+    void restoreSnapshotState( IndexedContentSnapshot::Ptr snapshot, IndexedHash hash,
+                               LineLength maxLength, QTextCodec* encodingGuess )
+    {
+        data_->contentSnapshot_ = std::move( snapshot );
+        data_->hash_ = hash;
+        data_->maxLength_ = maxLength;
+        data_->encodingGuess_ = encodingGuess;
+        data_->trailingAdditionalSpaces_ = 0;
+        data_->trailingAdditionalSpacesValid_ = false;
+    }
+
+    void commitManagedInitial( const IndexingSettings& settings, QTextCodec* forcedEncoding,
+                               QTextCodec* encodingGuess, LineLength maxLength,
+                               FileDigest&& fullDigest, FileDigest&& headerDigest,
+                               qint64 headerBytes, const IndexedHash& hash,
+                               LineLength::UnderlyingType trailingSpaces,
+                               IndexedContentSnapshot::Ptr snapshot )
+    {
+        data_->clear( settings );
+        data_->encodingForced_ = forcedEncoding;
+        data_->encodingGuess_ = encodingGuess;
+        data_->maxLength_ = maxLength;
+        data_->hashBuilder_ = std::move( fullDigest );
+        data_->managedHeaderDigest_ = std::move( headerDigest );
+        data_->managedHeaderBytes_ = headerBytes;
+        data_->hash_ = hash;
+        data_->trailingAdditionalSpaces_ = trailingSpaces;
+        data_->trailingAdditionalSpacesValid_ = true;
+        data_->contentSnapshot_ = std::move( snapshot );
+        data_->progress_ = 100;
     }
 
     int getProgress() const
@@ -240,8 +314,12 @@ private:
     int progress_{};
 
     FileDigest hashBuilder_;
+    FileDigest managedHeaderDigest_;
+    qint64 managedHeaderBytes_ = 0;
     IndexedHash hash_;
     IndexedContentSnapshot::Ptr contentSnapshot_;
+    LineLength::UnderlyingType trailingAdditionalSpaces_ = 0;
+    bool trailingAdditionalSpacesValid_ = false;
 
     QTextCodec* encodingGuess_{};
     QTextCodec* encodingForced_{};

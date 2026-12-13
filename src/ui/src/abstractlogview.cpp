@@ -1918,7 +1918,8 @@ void AbstractLogView::setSearchStart()
     const auto selectedLine = selection_.selectedLine();
     searchStart_
         = selectedLine.has_value() ? displayLineNumber( *selectedLine ) - 1_lcount : 0_lnum;
-    updateSearchLimits();
+    forceRefresh();
+    Q_EMIT changeSearchStart( searchStart_ );
 }
 
 void AbstractLogView::setSearchEnd()

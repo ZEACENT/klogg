@@ -1006,8 +1006,9 @@ void CrawlerWidget::setFollowAllowedWithoutFileWatch( bool allowed )
     }
     if ( tabbedFilteredView_ ) {
         for ( auto i = 0; i < tabbedFilteredView_->count(); ++i ) {
-            if ( auto* fv = qobject_cast<FilteredView*>( tabbedFilteredView_->widget( i ) ) ) {
-                fv->allowFollowMode( isFollowModeAllowed );
+            if ( auto* filteredView
+                 = qobject_cast<FilteredView*>( tabbedFilteredView_->widget( i ) ) ) {
+                filteredView->allowFollowMode( isFollowModeAllowed );
             }
         }
     }
@@ -1359,6 +1360,16 @@ void CrawlerWidget::activityDetected()
     changeDataStatus( DataStatus::OLD_DATA );
 }
 
+void CrawlerWidget::setSearchStart( LineNumber startLine )
+{
+    logMainView_->invalidateMatchSelection();
+    filteredView_->invalidateMatchSelection();
+    searchStartLine_ = startLine;
+
+    logMainView_->setSearchLimits( searchStartLine_, searchEndLine_ );
+    filteredView_->setSearchLimits( searchStartLine_, searchEndLine_ );
+}
+
 void CrawlerWidget::setSearchLimits( LineNumber startLine, LineNumber endLine )
 {
     // Explicit user range changes replace the snapshot. Automatic append-only
@@ -1679,6 +1690,9 @@ void CrawlerWidget::setup()
     // Detect activity in the views
     connect( logMainView_, &LogMainView::activity, this, &CrawlerWidget::activityDetected );
 
+    connect( logMainView_, &LogMainView::changeSearchStart, this,
+             &CrawlerWidget::setSearchStart );
+
     connect( logMainView_, &LogMainView::changeSearchLimits, this,
              &CrawlerWidget::setSearchLimits );
 
@@ -1812,6 +1826,8 @@ void CrawlerWidget::connectAllFilteredViewSlots( FilteredView* view )
     connect( this, &CrawlerWidget::textWrapSet, view, &FilteredView::textWrapSet );
 
     connect( view, &FilteredView::activity, this, &CrawlerWidget::activityDetected );
+
+    connect( view, &FilteredView::changeSearchStart, this, &CrawlerWidget::setSearchStart );
 
     connect( view, &FilteredView::changeSearchLimits, this, &CrawlerWidget::setSearchLimits );
 

@@ -966,9 +966,14 @@ CaseResult benchmarkCaseStreaming( const BenchmarkOptions& options, const SizeSp
     const auto streamMib = static_cast<double>( streamBytes ) / ( 1024.0 * 1024.0 );
 
     for ( int iteration = 0; iteration < options.iterations; ++iteration ) {
+        QTemporaryDir benchCaptureRoot;
+        if ( !benchCaptureRoot.isValid() ) {
+            err << "Failed to create private streaming benchmark capture root\n";
+            break;
+        }
         auto captureId = QString( "bench-stream-%1" ).arg( iteration );
         auto streamingLogData = std::make_shared<LogData>();
-        klogg::LiveStreamFileSink liveSink( captureId, streamingLogData );
+        klogg::LiveStreamFileSink liveSink( captureId, streamingLogData, benchCaptureRoot.path() );
         if ( options.streamingRenderAnsi ) {
             streamingLogData->setAnsiProcessingMode( AnsiProcessingMode::Render );
         }

@@ -321,6 +321,7 @@ class CrawlerWidget : public QSplitter,
     // Called when there was activity in the views
     void activityDetected();
 
+    void setSearchStart( LineNumber startLine );
     void setSearchLimits( LineNumber startLine, LineNumber endLine );
     void clearSearchLimits();
 

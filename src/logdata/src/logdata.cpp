@@ -348,7 +348,7 @@ bool LogData::attachManagedFile( const QString& fileName )
     indexingFileName_ = fileName;
     watchedFilePath_ = QDir::cleanPath( QFileInfo( indexingFileName_ ).absoluteFilePath() );
     managedFile_ = true;
-    attached_file_.reset( new FileHolder( keepFileClosed_ ) );
+    attached_file_ = std::make_unique<FileHolder>( keepFileClosed_ );
     attached_file_->open( indexingFileName_ );
     operationQueue_.setWorkerFileName( indexingFileName_ );
 
@@ -376,6 +376,13 @@ bool LogData::indexManagedAppend( const char* data, size_t size, qint64 expected
     }
     if ( size == 0 ) {
         return true;
+    }
+
+    // Serialize managed appends against any in-flight asynchronous reindexing
+    // (e.g. Reload or encoding change) so the worker cannot mutate the same
+    // FileBackedIndexedStorage concurrently or overwrite our newer snapshot.
+    if ( operationQueue_.isBusy() ) {
+        operationQueue_.waitForWorkerDone();
     }
 
     const auto previousLineCount = doGetNbLine();
@@ -427,6 +434,26 @@ bool LogData::rebindManagedFile( const QString& newFileName,
         return false;
     }
 
+    const auto previousContent = indexedContentSnapshot();
+    const bool canPreserve = preserveIndex && previousContent && previousContent->isFileBacked()
+                             && file.size() == previousContent->byteSize();
+    if ( !canPreserve ) {
+        const auto settings = IndexingSettings::capture();
+        QTextCodec* forcedEncoding
+            = IndexingData::ConstAccessor{ indexing_data_.get() }.getForcedEncoding();
+        // Prepare and commit the replacement index before mutating the active
+        // path, reader, worker filename, or watcher. On failure, indexManagedFileInitial
+        // leaves indexing_data_ untouched so the prior binding remains intact.
+        if ( !klogg::indexing::indexManagedFileInitial( *indexing_data_, file, settings,
+                                                        forcedEncoding ) ) {
+            return false;
+        }
+    }
+    else {
+        IndexedContentBuilder builder( previousContent );
+        builder.rebindFileHandle( std::move( readHandle ), actualIdentity );
+    }
+
     const QString oldFileName = indexingFileName_;
     if ( fileWatcherRegistered_ && oldFileName != newFileName ) {
         FileWatcher::getFileWatcher().removeFile( oldFileName, this );
@@ -435,25 +462,11 @@ bool LogData::rebindManagedFile( const QString& newFileName,
 
     indexingFileName_ = newFileName;
     watchedFilePath_ = QDir::cleanPath( QFileInfo( indexingFileName_ ).absoluteFilePath() );
-    attached_file_.reset( new FileHolder( keepFileClosed_ ) );
+    attached_file_ = std::make_unique<FileHolder>( keepFileClosed_ );
     attached_file_->open( indexingFileName_ );
     operationQueue_.setWorkerFileName( indexingFileName_ );
 
-    const auto previousContent = indexedContentSnapshot();
-    const bool canPreserve = preserveIndex && previousContent && previousContent->isFileBacked()
-                             && file.size() == previousContent->byteSize();
-    if ( canPreserve ) {
-        IndexedContentBuilder builder( previousContent );
-        builder.rebindFileHandle( std::move( readHandle ), actualIdentity );
-    }
-    else {
-        const auto settings = IndexingSettings::capture();
-        QTextCodec* forcedEncoding
-            = IndexingData::ConstAccessor{ indexing_data_.get() }.getForcedEncoding();
-        if ( !klogg::indexing::indexManagedFileInitial( *indexing_data_, file, settings,
-                                                        forcedEncoding ) ) {
-            return false;
-        }
+    if ( !canPreserve ) {
         syncDetectedDisplayEncoding( true );
         Q_EMIT fileChanged( MonitoredFileStatus::Truncated );
         scheduleManagedLoadingFinished( 0 );
@@ -486,6 +499,14 @@ bool LogData::resetManagedFile( const QString& fileName )
         return false;
     }
 
+    const auto settings = IndexingSettings::capture();
+    QTextCodec* forcedEncoding
+        = IndexingData::ConstAccessor{ indexing_data_.get() }.getForcedEncoding();
+    if ( !klogg::indexing::indexManagedFileInitial( *indexing_data_, file, settings,
+                                                    forcedEncoding ) ) {
+        return false;
+    }
+
     const QString oldFileName = indexingFileName_;
     if ( fileWatcherRegistered_ && oldFileName != fileName ) {
         FileWatcher::getFileWatcher().removeFile( oldFileName, this );
@@ -494,17 +515,9 @@ bool LogData::resetManagedFile( const QString& fileName )
 
     indexingFileName_ = fileName;
     watchedFilePath_ = QDir::cleanPath( QFileInfo( indexingFileName_ ).absoluteFilePath() );
-    attached_file_.reset( new FileHolder( keepFileClosed_ ) );
+    attached_file_ = std::make_unique<FileHolder>( keepFileClosed_ );
     attached_file_->open( indexingFileName_ );
     operationQueue_.setWorkerFileName( indexingFileName_ );
-
-    const auto settings = IndexingSettings::capture();
-    QTextCodec* forcedEncoding
-        = IndexingData::ConstAccessor{ indexing_data_.get() }.getForcedEncoding();
-    if ( !klogg::indexing::indexManagedFileInitial( *indexing_data_, file, settings,
-                                                    forcedEncoding ) ) {
-        return false;
-    }
 
     if ( !fileWatcherRegistered_ ) {
         FileWatcher::getFileWatcher().addFile( indexingFileName_, this );
@@ -671,6 +684,10 @@ void LogData::reload( QTextCodec* forcedEncoding )
 {
     if ( retiring_ || shuttingDown_ || !attached_file_
          || preparedPhase_ != PreparedPhase::Native ) return;
+    // Cancel any pending coalesced managed-append completion so it cannot emit
+    // Successful while Reload has cleared or partially rebuilt the index.
+    managedLoadingFinishedTimer_.stop();
+    managedLoadingFinishedQueued_ = false;
     operationQueue_.interrupt();
 
     // Re-open the file, useful in case the file has been moved
@@ -700,9 +717,11 @@ void LogData::fileChangedOnDisk( const QString& filename )
         // append already indexed the exact file identity and byte extent.
         const auto snapshot = indexedContentSnapshot();
         const auto diskIdentity = klogg::platform::fileIdentity( indexingFileName_ );
+        const auto snapshotIdentity
+            = snapshot ? snapshot->fileIdentity() : std::optional<klogg::platform::FileIdentity>{};
         if ( snapshot && snapshot->isFileBacked() && info.exists()
-             && info.size() == snapshot->byteSize() && diskIdentity
-             && snapshot->fileIdentity() && *diskIdentity == *snapshot->fileIdentity() ) {
+             && info.size() == snapshot->byteSize() && diskIdentity && snapshotIdentity
+             && *diskIdentity == *snapshotIdentity ) {
             return;
         }
     }

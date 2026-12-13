@@ -278,6 +278,11 @@ bool RollingFileManager::isValid() const
     return !basePath_.isEmpty();
 }
 
+bool RollingFileManager::isOpen() const
+{
+    return currentFile_ != nullptr && currentFile_->isOpen();
+}
+
 bool RollingFileManager::open( bool truncate )
 {
     if ( !isValid() ) {

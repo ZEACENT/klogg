@@ -659,11 +659,17 @@ void LogFilteredDataWorker::dispatchLoop()
                     && prefix->generation == request.generation
                     && prefix->startLine == request.startLine
                     && prefix->processedLines.get() <= request.endLine.get();
+                LineNumber resumePosition = request.position;
                 if ( canUsePrefix
                      && ( !searchDataComplete_ || searchDataGeneration_ != request.generation ) ) {
                     searchData_.restoreFromCompleted( *prefix );
                     searchDataComplete_ = true;
                     searchDataGeneration_ = request.generation;
+                    resumePosition = LineNumber( prefix->processedLines.get() );
+                }
+                else if ( canUsePrefix ) {
+                    resumePosition
+                        = std::min( resumePosition, LineNumber( prefix->processedLines.get() ) );
                 }
                 const bool incremental = canUsePrefix
                     && searchDataComplete_ && searchDataGeneration_ == request.generation;
@@ -672,7 +678,7 @@ void LogFilteredDataWorker::dispatchLoop()
                 if ( incremental ) {
                     operation = std::make_unique<UpdateSearchOperation>(
                         sourceLogData_, interruptRequested_, request.regExp, request.startLine,
-                        request.endLine, request.position, request.settings, request.compiled,
+                        request.endLine, resumePosition, request.settings, request.compiled,
                         &matcherCreations_, &matcherCache_, request.sourceSnapshot );
                 }
                 else {

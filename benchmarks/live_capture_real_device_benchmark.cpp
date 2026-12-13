@@ -511,6 +511,7 @@ private:
             firstByte_ = true;
         }
         observation_.bytesReceived += static_cast<std::uint64_t>( bytes.size() );
+        std::uint64_t newCompletedLines = 0;
         for ( const auto value : bytes ) {
             if ( value == '\0' ) {
                 nulObserved_ = true;
@@ -518,18 +519,20 @@ private:
             if ( static_cast<unsigned char>( value ) == 0x1bu ) {
                 ++observation_.ansiEscapeCount;
             }
+            if ( value == '\n' ) {
+                ++newCompletedLines;
+            }
         }
-        const auto before = logData_->getNbLine();
         controller_->streamBytesReceived( generation, bytes );
-        const auto after = logData_->getNbLine();
-        if ( after > before ) {
+        if ( newCompletedLines > 0 ) {
+            completedLines_ += newCompletedLines;
             const auto committedAt = elapsedNanoseconds( started_ );
             if ( observation_.lifecycle.samples.size() == 3u ) {
                 observation_.lifecycle.samples.push_back(
                     { LifecycleMilestone::FirstCommittedRecord, committedAt } );
             }
             observation_.lastCommittedRecordNanoseconds = committedAt;
-            observation_.linesCommitted = after.get<std::uint64_t>();
+            observation_.linesCommitted = completedLines_;
         }
     }
 
@@ -537,6 +540,7 @@ private:
     {
         const auto count = logData_->getNbLine().get<std::uint64_t>();
         if ( count > observation_.linesCommitted ) {
+            completedLines_ = count;
             observation_.linesCommitted = count;
             observation_.lastCommittedRecordNanoseconds = elapsedNanoseconds( started_ );
             if ( observation_.lifecycle.samples.size() == 3u ) {
@@ -560,6 +564,7 @@ private:
     bool firstByte_{ false };
     bool nulObserved_{ false };
     bool cleaned_{ false };
+    std::uint64_t completedLines_{ 0 };
 };
 
 bool pumpUntil( const std::function<bool()>& predicate,

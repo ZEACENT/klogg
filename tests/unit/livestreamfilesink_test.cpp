@@ -11,6 +11,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QLockFile>
 #include <QSaveFile>
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -438,9 +439,38 @@ class ExportBarrier {
 
 QByteArray makeProgressBurstSnapshot()
 {
-    constexpr int ProgressReportCount = 8192;
+    // Exceed kExportSnapshotChunkBytes (256 KiB) across multiple chunks so the
+    // snapshot worker records multiple progress updates before the first timer delivery.
+    constexpr int ProgressReportCount = 300000;
     return QByteArrayLiteral( "p\n" ).repeated( ProgressReportCount );
 }
+
+class ExportTeardownGuard {
+  public:
+    ExportTeardownGuard( std::initializer_list<ExportBarrier*> barriers,
+                         std::shared_ptr<klogg::livelog::LiveLogExportJob> job )
+        : barriers_( barriers )
+        , job_( std::move( job ) )
+    {
+    }
+
+    ~ExportTeardownGuard()
+    {
+        for ( auto* barrier : barriers_ ) {
+            if ( barrier != nullptr ) {
+                barrier->release();
+            }
+        }
+        if ( job_ != nullptr ) {
+            job_->cancel();
+            job_->waitForFinished();
+        }
+    }
+
+  private:
+    std::vector<ExportBarrier*> barriers_;
+    std::shared_ptr<klogg::livelog::LiveLogExportJob> job_;
+};
 
 std::pair<std::shared_ptr<LogData>, std::shared_ptr<LiveStreamFileSink>>
 makeLiveExportSink( const QString& captureId, const QString& rootPath )
@@ -462,9 +492,9 @@ TEST_CASE( "Live export progress coalesces a write burst into one coarse timer d
     const auto snapshot = makeProgressBurstSnapshot();
     data->appendUtf8( snapshot );
 
-    klogg::livelog::LiveLogExportService service( data );
     ExportBarrier snapshotBarrier;
     ExportBarrier publicationBarrier;
+    klogg::livelog::LiveLogExportService service( data );
     klogg::livelog::LiveLogExportServiceTestAccess::setBeforeSnapshotWrite(
         service, [ &snapshotBarrier ] { snapshotBarrier.block(); } );
     klogg::livelog::LiveLogExportServiceTestAccess::setBeforePublication(
@@ -472,6 +502,7 @@ TEST_CASE( "Live export progress coalesces a write burst into one coarse timer d
     const auto job = service.start( root.filePath( QStringLiteral( "saved.log" ) ),
                                     LiveLogSaveAnsiMode::Strip, 4096 );
     REQUIRE( job != nullptr );
+    ExportTeardownGuard teardownGuard( { &snapshotBarrier, &publicationBarrier }, job );
     REQUIRE( snapshotBarrier.waitUntilEntered() );
 
     std::mutex progressMutex;
@@ -547,9 +578,9 @@ TEST_CASE( "Live export completion and cancellation suppress pending late progre
     const auto snapshot = makeProgressBurstSnapshot();
     data->appendUtf8( snapshot );
 
-    klogg::livelog::LiveLogExportService service( data );
     ExportBarrier snapshotBarrier;
     ExportBarrier publicationBarrier;
+    klogg::livelog::LiveLogExportService service( data );
     klogg::livelog::LiveLogExportServiceTestAccess::setBeforeSnapshotWrite(
         service, [ &snapshotBarrier ] { snapshotBarrier.block(); } );
     klogg::livelog::LiveLogExportServiceTestAccess::setBeforePublication(
@@ -557,6 +588,7 @@ TEST_CASE( "Live export completion and cancellation suppress pending late progre
     const auto job = service.start( root.filePath( QStringLiteral( "saved.log" ) ),
                                     LiveLogSaveAnsiMode::Strip, 4096 );
     REQUIRE( job != nullptr );
+    ExportTeardownGuard teardownGuard( { &snapshotBarrier, &publicationBarrier }, job );
     REQUIRE( snapshotBarrier.waitUntilEntered() );
 
     std::mutex progressMutex;
@@ -950,4 +982,174 @@ TEST_CASE( "LiveStreamFileSink cleanupUnusedCapturesAsync removes stale dirs whi
     CHECK_FALSE( QDir( stalePath ).exists() );
     CHECK( QDir( QDir( root.path() ).filePath( retainedId ) ).exists() );
     CHECK( QDir( QDir( root.path() ).filePath( activeId ) ).exists() );
+}
+
+TEST_CASE( "LiveStreamFileSink migrates legacy segment_*.log files on startup",
+           "[live-sink][migration]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+
+    const QString captureId = QStringLiteral( "legacy-session-001" );
+    const QString captureDir = QDir( root.path() ).filePath( captureId );
+    REQUIRE( QDir().mkpath( captureDir ) );
+
+    auto writeSegment = [ & ]( const QString& name, const QByteArray& bytes ) {
+        QFile seg( QDir( captureDir ).filePath( name ) );
+        REQUIRE( seg.open( QIODevice::WriteOnly ) );
+        REQUIRE( seg.write( bytes ) == bytes.size() );
+    };
+    writeSegment( QStringLiteral( "segment_000001.log" ), QByteArrayLiteral( "second\n" ) );
+    writeSegment( QStringLiteral( "segment_000000.log" ), QByteArrayLiteral( "first\n" ) );
+    writeSegment( QStringLiteral( "segment_000010.log" ), QByteArrayLiteral( "tenth\n" ) );
+
+    auto logData = std::make_shared<LogData>();
+    LiveStreamFileSink sink( captureId, logData, root.path() );
+
+    REQUIRE( logData->getNbLine() == 3_lcount );
+    CHECK( logData->getLineString( 0_lnum ) == QStringLiteral( "first" ) );
+    CHECK( logData->getLineString( 1_lnum ) == QStringLiteral( "second" ) );
+    CHECK( logData->getLineString( 2_lnum ) == QStringLiteral( "tenth" ) );
+    CHECK( QFileInfo::exists( QDir( captureDir ).filePath( QStringLiteral( "capture.log" ) ) ) );
+    CHECK_FALSE(
+        QFileInfo::exists( QDir( captureDir ).filePath( QStringLiteral( "segment_000000.log" ) ) ) );
+}
+
+TEST_CASE( "Strip export activation preserves split UTF-8 and ANSI sequences across cutover",
+           "[live-sink][live-save-cutover][strip]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, sink ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+
+    // Append a line whose ANSI escape (\x1b[31m) is split across cutover.
+    sink->appendUtf8( QByteArrayLiteral( "ok\n\x1b[3" ) );
+
+    const auto outPath = root.filePath( QStringLiteral( "split-strip.log" ) );
+    klogg::livelog::LiveLogExportService service( sink );
+    const auto job = service.start( outPath, LiveLogSaveAnsiMode::Strip, 4096 );
+    REQUIRE( job != nullptr );
+    job->waitForFinished();
+    REQUIRE( job->result() == klogg::livelog::LiveLogExportResult::Succeeded );
+
+    // Complete the ANSI sequence and also split UTF-8 'é' (C3 A9) across appends.
+    sink->appendUtf8( QByteArrayLiteral( "1mred\x1b[0m caf\xC3" ) );
+    sink->appendUtf8( QByteArrayLiteral( "\xA9\n" ) );
+    sink->finishInput();
+
+    QFile outFile( outPath );
+    REQUIRE( outFile.open( QIODevice::ReadOnly ) );
+    CHECK( outFile.readAll() == QByteArrayLiteral( "ok\nred caf\xC3\xA9\n" ) );
+}
+
+TEST_CASE( "LiveStreamFileSink cleanup skips capture directories with an active cross-process lease",
+           "[live-sink][cleanup]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+
+    const QString leasedId = QStringLiteral( "other-instance-capture" );
+    const QString leasedDir = QDir( root.path() ).filePath( leasedId );
+    REQUIRE( QDir().mkpath( leasedDir ) );
+    {
+        QFile marker( QDir( leasedDir ).filePath( QStringLiteral( "capture.log" ) ) );
+        REQUIRE( marker.open( QIODevice::WriteOnly ) );
+        REQUIRE( marker.write( "busy\n" ) == 5 );
+    }
+
+    QLockFile externalLease(
+        QDir( root.path() ).filePath( QStringLiteral( ".%1.lock" ).arg( leasedId ) ) );
+    externalLease.setStaleLockTime( 0 );
+    REQUIRE( externalLease.tryLock( 0 ) );
+
+    LiveStreamFileSink::cleanupUnusedCapturesAsync( {}, root.path() );
+    LiveStreamFileSink::shutdownBackgroundWorkers();
+
+    CHECK( QDir( leasedDir ).exists() );
+    externalLease.unlock();
+}
+
+TEST_CASE( "LiveStreamFileSink seals unterminated partial line across generation reconnect",
+           "[live-sink][generation]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, sink ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+
+    sink->appendUtf8( QByteArrayLiteral( "old-partial" ) );
+    sink->finishInput();
+    sink->appendUtf8( QByteArrayLiteral( "new-record\n" ) );
+    sink->finishInput();
+
+    REQUIRE( logData->getNbLine() == 2_lcount );
+    CHECK( logData->getLineString( 0_lnum ) == QStringLiteral( "old-partial" ) );
+    CHECK( logData->getLineString( 1_lnum ) == QStringLiteral( "new-record" ) );
+}
+
+TEST_CASE( "Managed live indexing calculates identical tab-stop width for single and split appends",
+           "[live-sink][tabs]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ singleLog, singleSink ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    auto [ splitLog, splitSink ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+
+    singleSink->appendUtf8( QByteArrayLiteral( "abc\tX\n" ) );
+    splitSink->appendUtf8( QByteArrayLiteral( "abc" ) );
+    splitSink->appendUtf8( QByteArrayLiteral( "\tX\n" ) );
+
+    CHECK( singleLog->getMaxLength() == 9_length );
+    CHECK( splitLog->getMaxLength() == 9_length );
+}
+
+TEST_CASE( "LiveStreamFileSink writeOutputExportSnapshot returns false cleanly on external truncation",
+           "[live-sink][live-save-cutover]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, sink ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    sink->appendUtf8( QByteArrayLiteral( "0123456789abcdef\n" ) );
+
+    const auto candidate = sink->beginOutputExport( LiveLogSaveAnsiMode::Preserve, 4096 );
+    REQUIRE( candidate.has_value() );
+
+    QFile truncateFile( sink->backingFilePath() );
+    REQUIRE( truncateFile.open( QIODevice::ReadWrite ) );
+    REQUIRE( truncateFile.resize( 0 ) );
+    truncateFile.close();
+
+    LiveStreamFileSink::ExportEncodingState state;
+    const bool ok = LiveStreamFileSink::writeOutputExportSnapshot(
+        *candidate, state, []( const QByteArray& chunk ) -> qint64 { return chunk.size(); } );
+    CHECK_FALSE( ok );
+    sink->cancelOutputExport( candidate->id );
+}
+
+namespace klogg {
+struct LiveStreamFileSinkCloseTestAccess {
+    static void injectOutputError( LiveStreamFileSink& sink, CaptureOutputError error )
+    {
+        std::lock_guard<std::recursive_mutex> lock( sink.mutex_ );
+        sink.reportOutputError( error );
+    }
+};
+} // namespace klogg
+
+TEST_CASE( "LiveStreamFileSink flushOutputForClose retry clears Flush error but preserves Write error",
+           "[live-sink][close]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, sink ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    const auto outPath = root.filePath( QStringLiteral( "retry-close.log" ) );
+    REQUIRE( sink->bindOutputFile( outPath, LiveLogSaveAnsiMode::Strip ) );
+    sink->appendUtf8( QByteArrayLiteral( "line\n" ) );
+
+    klogg::LiveStreamFileSinkCloseTestAccess::injectOutputError( *sink, CaptureOutputError::Flush );
+    REQUIRE( sink->outputError() == CaptureOutputError::Flush );
+    CHECK_FALSE( sink->flushOutputForClose().has_value() );
+    CHECK_FALSE( sink->outputError().has_value() );
+
+    klogg::LiveStreamFileSinkCloseTestAccess::injectOutputError( *sink, CaptureOutputError::Write );
+    CHECK( sink->flushOutputForClose() == CaptureOutputError::Write );
 }

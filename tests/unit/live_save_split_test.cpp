@@ -157,14 +157,29 @@ TEST_CASE( "Live log save: rotation during streaming write does not lose lines",
 
     auto logData = std::make_shared<LogData>();
     klogg::LiveStreamFileSink sink( makeCaptureId(), logData, rootPath );
-    sink.setRollingLimits( 64 * 1024, 3 );
+    sink.setRollingLimits( 16 * 1024, 5 );
 
-    sink.appendUtf8( generateLines( 200, 128 ) );
+    QByteArray expectedAll;
+    int recordId = 0;
+    const auto makeBatch = [ & ]( int count ) {
+        QByteArray batch;
+        for ( int i = 0; i < count; ++i ) {
+            batch.append( QStringLiteral( "REC-%1-%2\n" )
+                              .arg( recordId++, 5, 10, QLatin1Char( '0' ) )
+                              .arg( QString( 80, QLatin1Char( 'x' ) ) )
+                              .toUtf8() );
+        }
+        expectedAll.append( batch );
+        return batch;
+    };
+
+    sink.appendUtf8( makeBatch( 40 ) );
     REQUIRE( sink.bindOutputFile( outputPath, LiveLogSaveAnsiMode::Preserve ) );
 
-    for ( int i = 0; i < 20; ++i ) {
-        sink.appendUtf8( generateLines( 100, 128 ) );
+    for ( int i = 0; i < 6; ++i ) {
+        sink.appendUtf8( makeBatch( 50 ) );
     }
+    sink.finishInput();
 
     const auto finalLineCount = logData->getNbLine();
     REQUIRE( finalLineCount > 0_lcount );
@@ -175,7 +190,23 @@ TEST_CASE( "Live log save: rotation during streaming write does not lose lines",
     const auto backups = QDir( rootPath ).entryList(
         { QFileInfo( outputPath ).fileName() + ".*" }, QDir::Files );
     INFO( "Backup files: " << backups.join( ", " ).toStdString() );
-    CHECK( backups.size() >= 1 );
+    REQUIRE( backups.size() >= 1 );
+
+    // Reconstruct chronological order from oldest backup (.N-1 -> .0) plus active file.
+    QByteArray observed;
+    for ( auto idx = backups.size() - 1; idx >= 0; --idx ) {
+        const auto backupPath = QStringLiteral( "%1.%2" ).arg( outputPath ).arg( idx );
+        if ( QFile::exists( backupPath ) ) {
+            QFile backupFile( backupPath );
+            REQUIRE( backupFile.open( QIODevice::ReadOnly ) );
+            observed.append( backupFile.readAll() );
+        }
+    }
+    QFile activeFile( outputPath );
+    REQUIRE( activeFile.open( QIODevice::ReadOnly ) );
+    observed.append( activeFile.readAll() );
+
+    CHECK( observed == expectedAll );
 }
 
 TEST_CASE( "Live log save: finishInput flushes output and preserves data integrity",

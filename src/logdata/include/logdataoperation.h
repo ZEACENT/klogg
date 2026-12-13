@@ -125,6 +125,7 @@ class OperationQueue {
     bool beginRetirement();
     void shutdown();
     void waitForWorkerDone();
+    bool isBusy() const;
 
     template <typename Op, typename... Args>
     void enqueueOperation( Args&&... args )

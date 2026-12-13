@@ -22,7 +22,7 @@
 
 #include <cstdint>
 
-enum class LiveLogSaveAnsiMode {
+enum class LiveLogSaveAnsiMode : std::uint8_t {
     Strip,
     Preserve,
 };
@@ -35,7 +35,7 @@ enum class CaptureOutputError : std::uint8_t {
 };
 
 // How bindOutputFile treats an existing destination file.
-enum class OutputBindMode {
+enum class OutputBindMode : std::uint8_t {
     // User-initiated "Save Live Log As": truncate the destination and rewrite
     // it from the current capture.
     FreshSave,

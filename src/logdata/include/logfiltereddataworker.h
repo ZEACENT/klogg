@@ -426,7 +426,7 @@ private:
     // previous search thread, and starts the new one — so the caller (UI
     // thread) never blocks on the mutex.
     struct SearchRequest {
-        enum class Type { Full, Update } type;
+        enum class Type : std::uint8_t { Full, Update } type;
         RegularExpressionPattern regExp;
         LineNumber startLine;
         LineNumber endLine;

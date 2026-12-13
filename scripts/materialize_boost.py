@@ -85,7 +85,10 @@ def _verified_cached_tree(
         or receipt.get("headers_only") is not headers_only
     ):
         return False
-    return _version_header_matches(destination)
+    try:
+        return _version_header_matches(destination)
+    except (OSError, UnicodeDecodeError):
+        return False
 
 
 def _extract_headers_only(archive: pathlib.Path, destination: pathlib.Path) -> None:

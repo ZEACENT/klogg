@@ -29,6 +29,10 @@ class FileDigest {
   public:
     FileDigest();
     ~FileDigest();
+    FileDigest( const FileDigest& ) = delete;
+    FileDigest& operator=( const FileDigest& ) = delete;
+    FileDigest( FileDigest&& ) noexcept;
+    FileDigest& operator=( FileDigest&& ) noexcept;
 
     FileDigest& addData( const char* data, size_t length );
     FileDigest& addData( const QByteArray& data );

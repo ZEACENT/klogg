@@ -195,6 +195,12 @@ void OperationQueue::enqueueOperation( OperationVariant&& operation )
     }
 }
 
+bool OperationQueue::isBusy() const
+{
+    ScopedLock guard( mutex_ );
+    return executingOperation_.index() != 0 || pendingOperation_.index() != 0;
+}
+
 void OperationQueue::finishOperationAndStartNext()
 {
     ScopedLock guard( mutex_ );

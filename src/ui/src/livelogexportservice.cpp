@@ -310,6 +310,9 @@ void LiveLogExportJob::run()
         complete( failure );
         return;
     }
+    // Release the snapshot read handle before publication so same-path replacement
+    // on Windows is never blocked by this job holding an open handle to the old file.
+    candidate_.snapshot.reset();
 
     klogg::LiveStreamFileSink::ExportTail tail;
     try {

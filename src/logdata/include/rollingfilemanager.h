@@ -30,6 +30,7 @@ class RollingFileManager {
     RollingFileManager& operator=( const RollingFileManager& ) = delete;
 
     bool isValid() const;
+    bool isOpen() const;
     bool open( bool truncate = false );
     bool openExisting(
         const std::optional<klogg::platform::FileIdentity>& expectedIdentity = std::nullopt );

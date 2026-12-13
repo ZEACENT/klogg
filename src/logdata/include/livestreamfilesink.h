@@ -29,6 +29,7 @@
 #include <vector>
 
 #include <QByteArray>
+#include <QLockFile>
 #include <QObject>
 #include <QRegularExpression>
 #include <QSet>
@@ -200,6 +201,7 @@ class LiveStreamFileSink : public QObject {
 
   private:
     friend struct LiveStreamFileSinkTestAccess;
+    friend struct LiveStreamFileSinkCloseTestAccess;
     struct PendingExport {
         std::uint64_t id = 0;
         std::uint64_t firstTailSequence = 0;
@@ -215,6 +217,9 @@ class LiveStreamFileSink : public QObject {
     bool openBackingFile( const QString& path, bool truncate,
                           const std::optional<klogg::platform::FileIdentity>& expectedIdentity
                           = std::nullopt );
+    bool prepareTempRawBacking( RollingFileManager& outTempBacking,
+                                std::optional<klogg::platform::FileIdentity>& outTempId );
+    void syncTrailingNewlineStateFromFile( const QString& path );
     bool isBoundInPreserveMode() const;
     bool isBoundInStripMode() const;
     bool isOutputActive() const;
@@ -244,6 +249,7 @@ class LiveStreamFileSink : public QObject {
     QString tempCaptureLogPath_;
     QString activeBackingPath_;
     std::unique_ptr<SecureCaptureDirectory> captureDir_;
+    std::unique_ptr<QLockFile> processLease_;
     std::shared_ptr<LogData> logData_;
 
     RollingFileManager backingFile_;
@@ -254,6 +260,9 @@ class LiveStreamFileSink : public QObject {
     int rollingBackupCount_ = 0;
 
     QByteArray stripPartialLine_;
+    bool inputFinished_ = false;
+    bool pendingGenerationSeparator_ = false;
+    bool lastWrittenByteWasNewline_ = true;
     std::optional<CaptureOutputError> lastOutputError_;
     std::optional<CaptureOutputError> closeFlushErrorForTesting_;
     std::optional<CaptureFailure> failNextAppendForTesting_;

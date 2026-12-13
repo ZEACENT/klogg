@@ -155,16 +155,30 @@ def _run_sharded_unittest_discovery(
     returncode = 0
     stdout_parts: list[str] = []
     stderr_parts: list[str] = []
+    shard_receipts: list[dict[str, Any]] = []
     for index, result in enumerate(results, 1):
+        shard_receipts.append(
+            {
+                "shard": index,
+                "command": result["command"],
+                "durationSeconds": result["durationSeconds"],
+                "returncode": int(result["returncode"]),
+            }
+        )
         if result["returncode"] != 0 and returncode == 0:
             returncode = int(result["returncode"])
         if result["stdout"]:
             stdout_parts.append(result["stdout"])
         if result["stderr"]:
-            prefix = f"[shard {index}/{len(results)}]\n" if result["returncode"] != 0 else ""
+            prefix = (
+                f"[shard {index}/{len(results)}: {' '.join(result['command'])}]\n"
+                if result["returncode"] != 0
+                else ""
+            )
             stderr_parts.append(prefix + result["stderr"])
     return {
         "command": command,
+        "shards": shard_receipts,
         "durationSeconds": round(duration, 3),
         "returncode": returncode,
         "stdout": "".join(stdout_parts),
@@ -215,6 +229,12 @@ def render_human(payload: dict[str, Any]) -> None:
     for check in payload["checks"]:
         command = " ".join(check["command"])
         print(f"\n==> {command}")
+        for shard in check.get("shards", []):
+            shard_cmd = " ".join(shard["command"])
+            print(
+                f"  [shard {shard['shard']}] exit {shard['returncode']} "
+                f"in {shard['durationSeconds']:.3f}s: {shard_cmd}"
+            )
         if check["stdout"]:
             print(check["stdout"], end="" if check["stdout"].endswith("\n") else "\n")
         if check["stderr"]:

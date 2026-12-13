@@ -383,6 +383,7 @@ TEST_CASE( "Partial incremental indexing preserves full max line length across s
     REQUIRE( finishedSpy.safeWait( 10000 ) );
     REQUIRE( logData.getNbLine() == 1_lcount );
     REQUIRE( logData.getMaxLength() == 10_length );
+    REQUIRE( FileWatcher::getFileWatcher().waitForIdleForTest( 5000 ) );
 
     finishedSpy.clear();
     REQUIRE( file.write( "abcdefghij\n" ) == 11 );

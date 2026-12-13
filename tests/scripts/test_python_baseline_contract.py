@@ -18,7 +18,15 @@ UNSUPPORTED_PATH_METHODS = {"is_relative_to", "readlink"}
 
 def python_sources():
     for directory in (ROOT / "scripts", ROOT / "tests" / "scripts"):
-        yield from directory.rglob("*.py")
+        for path in sorted(directory.rglob("*.py")):
+            rel_parts = path.relative_to(directory).parts
+            if any(
+                part == "__pycache__" or part.startswith("analysis-namespace-")
+                for part in rel_parts
+            ):
+                continue
+            if path.is_file():
+                yield path
 
 
 def annotations(tree):
