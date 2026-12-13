@@ -30,7 +30,7 @@ SearchPreparation prepareFullSearch( FullSearchPreparationRequest request, Atomi
         auto results = data.copyAllResults();
         auto completed = std::make_shared<const CompletedSearchResult>( CompletedSearchResult{
             std::move( results.newMatches ), results.maxLength, results.processedLines,
-            std::move( request.source ), 0, 0, 0, std::move( compiled ) } );
+            std::move( request.source ), 0, 0, 0, std::move( compiled ), request.startLine } );
         if ( cancelled ) return { Status::Cancelled, {} };
         return { Status::Ready, std::move( completed ) };
     };

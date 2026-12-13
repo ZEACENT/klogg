@@ -97,6 +97,7 @@ public:
 
     void setEncodingParameters( const EncodingParameters& encodingParams );
     bool isFileBacked() const noexcept { return fileBacked_ != nullptr; }
+    qint64 lastCompleteEnd() const noexcept { return lastCompleteEnd_; }
 
     void appendBlock( qint64 offset, const char* bytes, size_t size,
                       const klogg::vector<OffsetInFile>& completeLineEnds );

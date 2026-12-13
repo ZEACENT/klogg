@@ -21,6 +21,7 @@
 
 #include "configuration.h"
 #include "log.h"
+#include "platform/platform_files.h"
 #include "synchronization.h"
 
 #include <KDSignalThrottler.h>
@@ -139,6 +140,7 @@ struct WatchedFile {
     std::string name;
     int64_t mTime;
     int64_t size;
+    std::optional<klogg::platform::FileIdentity> fileIdentity;
     std::set<const void*> owners;
 
     bool operator==( const std::string& filename ) const
@@ -189,9 +191,12 @@ class EfswFileWatcher final : public efsw::FileWatchListener {
             }
         }
         else {
-            for ( const auto& dir : watchedPaths_ ) {
+            for ( auto& dir : watchedPaths_ ) {
                 LOG_INFO << "Will disable watch for " << dir.name;
-                watcher_.removeWatch( dir.watchId );
+                if ( !isOnlyForPolling( dir ) ) {
+                    watcher_.removeWatch( dir.watchId );
+                    dir.watchId = -111;
+                }
             }
         }
     }
@@ -204,10 +209,14 @@ class EfswFileWatcher final : public efsw::FileWatchListener {
         LOG_DEBUG << fullFileName.toStdString();
 
         const QFileInfo fileInfo = QFileInfo( fullFileName );
+        const auto cleanPath
+            = QDir::cleanPath( fileInfo.absolutePath() + QDir::separator() + fileInfo.fileName() );
 
-        auto watchedFile
-            = WatchedFile{ fileInfo.fileName().toStdString(),
-                           fileInfo.lastModified().toMSecsSinceEpoch(), fileInfo.size(), { owner } };
+        auto watchedFile = WatchedFile{ fileInfo.fileName().toStdString(),
+                                        fileInfo.lastModified().toMSecsSinceEpoch(),
+                                        fileInfo.size(),
+                                        klogg::platform::fileIdentity( cleanPath ),
+                                        { owner } };
 
         const auto directory = fileInfo.absolutePath().toStdString();
 
@@ -320,13 +329,16 @@ class EfswFileWatcher final : public efsw::FileWatchListener {
 
                     const auto modified = fileInfo.lastModified().toMSecsSinceEpoch();
                     const auto size = fileInfo.size();
-                    if ( file.mTime != modified || file.size != size ) {
+                    const auto identity = klogg::platform::fileIdentity( path );
+                    if ( file.mTime != modified || file.size != size
+                         || file.fileIdentity != identity ) {
                         changedFiles.push_back( path );
                         LOG_INFO << "will notify for " << path;
                     }
                     // Polling updates disk observations, never registration ownership.
                     file.mTime = modified;
                     file.size = size;
+                    file.fileIdentity = identity;
                 }
             }
 
@@ -587,10 +599,13 @@ void FileWatcher::updateConfiguration()
     const auto& config = Configuration::get();
 
     if ( config.pollingEnabled() ) {
-        LOG_INFO << "Polling files enabled";
-        checkTimer_->start( config.pollIntervalMs() );
+        const auto intervalMs = config.pollIntervalMs();
+        if ( !checkTimer_->isActive() || checkTimer_->interval() != intervalMs ) {
+            LOG_INFO << "Polling files enabled";
+            checkTimer_->start( intervalMs );
+        }
     }
-    else {
+    else if ( checkTimer_->isActive() ) {
         LOG_INFO << "Polling files disabled";
         checkTimer_->stop();
     }

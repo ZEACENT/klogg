@@ -101,6 +101,8 @@ struct SearchResults {
     LineLength maxLength;
     LinesCount processedLines;
     quint64 generation = 0;
+    bool replaceExisting = false;
+    std::optional<LineNumber> removedMatchLine;
 };
 
 struct CompletedSearchResult {
@@ -114,6 +116,7 @@ struct CompletedSearchResult {
     quint64 requestTicket = 0;
     // Retain the exact compiled query with its result, including cache hits.
     std::shared_ptr<RegularExpression> compiled;
+    LineNumber startLine = 0_lnum;
 };
 
 struct SearchPerformanceCounters {
@@ -150,6 +153,9 @@ public:
 
     // Atomically clear the data.
     void clear();
+    // Hydrate SearchData from a completed/cached/prepared prefix snapshot so
+    // the next incremental update continues from its processed boundary.
+    void restoreFromCompleted( const CompletedSearchResult& result );
 
 private:
     mutable SharedMutex dataMutex_;
@@ -161,6 +167,8 @@ private:
     LinesCount nbMatches_{ 0 };
     bool lastProcessedLineMatched_ = false;
     quint64 generation_ = 0;
+    mutable bool resetMatches_ = false;
+    mutable std::optional<LineNumber> removedMatchLine_;
 };
 
 class SearchOperation : public QObject {
@@ -170,7 +178,7 @@ public:
                      const RegularExpressionPattern& regExp, LineNumber startLine,
                      LineNumber endLine, SearchSettings settings,
                      std::shared_ptr<RegularExpression> compiledRegExp = nullptr,
-                     std::atomic<LineNumber::UnderlyingType>* liveTargetEndLine = nullptr,
+                     bool isIncrementalUpdate = false,
                      std::atomic<quint64>* matcherCreations = nullptr,
                      MatcherCache* matcherCache = nullptr,
                      SearchableLogData::ReadSnapshot::Ptr sourceSnapshot = {} );
@@ -201,7 +209,7 @@ protected:
     LineNumber startLine_;
     LineNumber endLine_;
     std::shared_ptr<RegularExpression> compiledRegExp_;
-    std::atomic<LineNumber::UnderlyingType>* liveTargetEndLine_;
+    bool isIncrementalUpdate_ = false;
     std::atomic<quint64>* matcherCreations_;
     MatcherCache* matcherCache_;
     SearchableLogData::ReadSnapshot::Ptr sourceSnapshot_;
@@ -223,7 +231,7 @@ public:
                          MatcherCache* matcherCache = nullptr,
                          SearchableLogData::ReadSnapshot::Ptr sourceSnapshot = {} )
         : SearchOperation( &sourceLogData, interruptRequested, regExp, startLine, endLine, settings,
-                           std::move( compiledRegExp ), nullptr, matcherCreations, matcherCache,
+                           std::move( compiledRegExp ), false, matcherCreations, matcherCache,
                            std::move( sourceSnapshot ) )
     {
     }
@@ -233,7 +241,7 @@ public:
                          LineNumber startLine, LineNumber endLine, SearchSettings settings,
                          std::shared_ptr<RegularExpression> compiledRegExp )
         : SearchOperation( nullptr, interruptRequested, regExp, startLine, endLine, settings,
-                           std::move( compiledRegExp ), nullptr, nullptr, nullptr,
+                           std::move( compiledRegExp ), false, nullptr, nullptr,
                            std::move( sourceSnapshot ) )
     {
     }
@@ -248,12 +256,11 @@ public:
                            const RegularExpressionPattern& regExp, LineNumber startLine,
                            LineNumber endLine, LineNumber position, SearchSettings settings,
                            std::shared_ptr<RegularExpression> compiledRegExp = nullptr,
-                           std::atomic<LineNumber::UnderlyingType>* liveTargetEndLine = nullptr,
                            std::atomic<quint64>* matcherCreations = nullptr,
                            MatcherCache* matcherCache = nullptr,
                            SearchableLogData::ReadSnapshot::Ptr sourceSnapshot = {} )
         : SearchOperation( &sourceLogData, interruptRequested, regExp, startLine, endLine, settings,
-                           std::move( compiledRegExp ), liveTargetEndLine, matcherCreations, matcherCache,
+                           std::move( compiledRegExp ), true, matcherCreations, matcherCache,
                            std::move( sourceSnapshot ) )
         , initialPosition_( position )
     {
@@ -419,7 +426,7 @@ private:
     // previous search thread, and starts the new one — so the caller (UI
     // thread) never blocks on the mutex.
     struct SearchRequest {
-        enum class Type { Full, Update, LiveUpdate } type;
+        enum class Type { Full, Update } type;
         RegularExpressionPattern regExp;
         LineNumber startLine;
         LineNumber endLine;
@@ -478,7 +485,6 @@ private:
     bool searchDataComplete_ = false;
     OperationGeneration searchDataGeneration_ = 0;
     std::atomic<bool> liveUpdateRunning_{ false };
-    std::atomic<LineNumber::UnderlyingType> liveTargetEndLine_{ 0 };
 
     std::atomic<quint64> operationStarts_{ 0 };
     std::atomic<quint64> matcherCreations_{ 0 };

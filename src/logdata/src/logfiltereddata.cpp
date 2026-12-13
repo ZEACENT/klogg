@@ -419,7 +419,7 @@ void LogFilteredData::updateSearch( LineNumber startLine, LineNumber endLine )
     cancelPendingPublications();
     completedResult_.reset();
     setAllLinesVisible( false );
-    currentSearchKey_ = {};
+    currentSearchKey_ = makeCacheKey( currentRegExp_, startLine, endLine );
 
     attachReaderIfNeeded();
     setPresentedSource( workerThread_.updateSearch(
@@ -1205,10 +1205,28 @@ void LogFilteredData::handleSearchProgressed( LinesCount nbMatches, int progress
         LOG_WARNING << "Search terminal entered filtered data generation " << generation;
     }
     const auto searchResults = workerThread_.getSearchResults();
-    const bool resultsChanged = !searchResults.newMatches.isEmpty();
+    bool resultsChanged = !searchResults.newMatches.isEmpty();
 
-    matching_lines_ |= searchResults.newMatches;
-    marks_and_matches_ |= searchResults.newMatches;
+    if ( searchResults.replaceExisting ) {
+        resultsChanged = resultsChanged || !matching_lines_.isEmpty();
+        matching_lines_ = searchResults.newMatches;
+        marks_and_matches_ = matching_lines_ | marks_;
+    }
+    else {
+        if ( searchResults.removedMatchLine
+             && !searchResults.newMatches.contains( searchResults.removedMatchLine->get() ) ) {
+            const auto removed = searchResults.removedMatchLine->get();
+            if ( matching_lines_.contains( removed ) ) {
+                matching_lines_.remove( removed );
+                if ( !marks_.contains( removed ) ) {
+                    marks_and_matches_.remove( removed );
+                }
+                resultsChanged = true;
+            }
+        }
+        matching_lines_ |= searchResults.newMatches;
+        marks_and_matches_ |= searchResults.newMatches;
+    }
 
     maxLength_ = searchResults.maxLength;
     nbLinesProcessed_ = searchResults.processedLines;

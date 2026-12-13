@@ -49,6 +49,7 @@
 #include <vector>
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QFileInfo>
 
 #include "simdutf_wrapper.h"
@@ -211,6 +212,9 @@ LogData::LogData( std::shared_ptr<IndexingData> index, const QString& preparedPa
     workerIndexingFinishedConnection_
         = connect( worker.get(), &LogDataWorker::indexingFinished, this, &LogData::indexingFinished,
                    Qt::QueuedConnection );
+    workerIndexingTruncatedConnection_
+        = connect( worker.get(), &LogDataWorker::indexingTruncated, this,
+                   &LogData::indexingTruncated, Qt::QueuedConnection );
     workerCheckFileChangesFinishedConnection_
         = connect( worker.get(), &LogDataWorker::checkFileChangesFinished, this,
                    &LogData::checkFileChangesFinished, Qt::QueuedConnection );
@@ -307,6 +311,7 @@ void LogData::attachFile( const QString& fileName )
     }
 
     indexingFileName_ = fileName;
+    watchedFilePath_ = QDir::cleanPath( QFileInfo( indexingFileName_ ).absoluteFilePath() );
     attached_file_.reset( new FileHolder( keepFileClosed_ ) );
     attached_file_->open( indexingFileName_ );
 
@@ -318,8 +323,10 @@ std::unique_ptr<LogData> LogData::fromPrepared( std::unique_ptr<PreparedFileSour
     if ( !source ) return {};
     auto model = std::unique_ptr<LogData>( new LogData( source->index_, source->path_ ) );
     model->indexingFileName_ = source->path_;
+    model->watchedFilePath_ = QDir::cleanPath( QFileInfo( source->path_ ).absoluteFilePath() );
     model->lastModifiedDate_ = source->metadata_.modified;
     model->fileChangedOnDisk_ = MonitoredFileStatus::Unchanged;
+    model->hasCompletedLoad_ = true;
     {
         IndexingData::ConstAccessor index{ source->index_.get() };
         model->codec_.setCodec( index.getForcedEncoding() ? index.getForcedEncoding()
@@ -419,6 +426,12 @@ void LogData::fileChangedOnDisk( const QString& filename )
 
     LOG_INFO << "signalFileChanged " << filename << ", indexed file " << indexingFileName_;
 
+    // Filter unrelated watcher broadcasts before touching disk on the GUI thread.
+    if ( filename != watchedFilePath_ && QDir::cleanPath( filename ) != watchedFilePath_ ) {
+        LOG_DEBUG << "ignore other file update";
+        return;
+    }
+
     QFileInfo info( indexingFileName_ );
     const auto currentFileId = FileId::getFileId( indexingFileName_ );
     const auto attachedFileId = attached_file_->getFileId();
@@ -433,20 +446,7 @@ void LogData::fileChangedOnDisk( const QString& filename )
     LOG_INFO << "attached_file_id_ index " << attachedFileId.fileIndex;
     LOG_INFO << "currentFileId index " << currentFileId.fileIndex;
 
-    // In absence of any clearer information, we use the following size comparison
-    // to determine whether we are following the same file or not (i.e. the file
-    // has been moved and the inode we are following is now under a new name, if for
-    // instance log has been rotated). We want to follow the name so we have to reopen
-    // the file to ensure we are reading the right one.
-    // This is a crude heuristic but necessary for notification services that do not
-    // give details (e.g. kqueues)
-
     const bool isFileIdChanged = attachedFileId != currentFileId;
-
-    if ( !isFileIdChanged && filename != indexingFileName_ ) {
-        LOG_INFO << "ignore other file update";
-        return;
-    }
 
     if ( isFileIdChanged || ( info.size() != attached_file_->size() )
          || ( !attached_file_->isOpen() ) ) {
@@ -491,6 +491,19 @@ void LogData::indexingFinished( LoadingStatus status )
              << IndexingData::ConstAccessor{ indexing_data_.get() }.getNbLines() << " lines.";
 
     if ( status == LoadingStatus::Successful ) {
+        if ( !displayEncodingExplicit_ ) {
+            if ( auto* detected = getDetectedEncoding() ) {
+                const bool codecChanged = codec_.mibEnum() != detected->mibEnum();
+                if ( codecChanged ) {
+                    codec_.setCodec( detected );
+                    if ( hasCompletedLoad_ ) {
+                        notifyInterpretationChanged();
+                    }
+                }
+            }
+        }
+        hasCompletedLoad_ = true;
+
         FileWatcher::getFileWatcher().addFile( indexingFileName_, this );
         // Paired with the guarded removeFile in ~LogData; the flag, not the
         // FileHolder state, is the source of truth for watcher registration.
@@ -509,6 +522,15 @@ void LogData::indexingFinished( LoadingStatus status )
     Q_EMIT loadingFinished( status );
 
     finishOperation();
+}
+
+void LogData::indexingTruncated()
+{
+    if ( shuttingDown_ || retiring_ || !attached_file_ ) {
+        return;
+    }
+    fileChangedOnDisk_ = MonitoredFileStatus::Truncated;
+    Q_EMIT fileChanged( MonitoredFileStatus::Truncated );
 }
 
 void LogData::checkFileChangesFinished( MonitoredFileStatus status )
@@ -581,6 +603,7 @@ LineLength LogData::doGetLineLength( LineNumber line ) const
 void LogData::doSetDisplayEncoding( const char* encoding )
 {
     LOG_DEBUG << "AbstractLogData::setDisplayEncoding: " << encoding;
+    displayEncodingExplicit_ = true;
     codec_.setCodec( QTextCodec::codecForName( encoding ) );
     auto needReload = false;
     auto useGuessedCodec = false;

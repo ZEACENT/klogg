@@ -268,6 +268,7 @@ struct IndexingState {
     qint64 headerHashedBytes{};
     bool preserveExistingHeaderHash{};
     klogg::vector<char> tailWindow;
+    qint64 prefixCarryBytes{};
 };
 
 using OperationResult = std::variant<bool, MonitoredFileStatus>;
@@ -298,6 +299,7 @@ public:
 Q_SIGNALS:
     void indexingProgressed( int );
     void indexingFinished( bool );
+    void indexingTruncated();
     void fileCheckFinished( MonitoredFileStatus );
 
 protected:
@@ -317,6 +319,7 @@ protected:
     std::shared_ptr<IndexingData> indexing_data_;
     AtomicFlag& interruptRequest_;
     const IndexingSettings settings_;
+    bool rebuiltFromStart_ = false;
 
 private:
     void parseDataBlock( OffsetInFile::UnderlyingType blockBeginning,
@@ -424,6 +427,9 @@ Q_SIGNALS:
     // Sent when indexing is finished, signals the client
     // to copy the new data back.
     void indexingFinished( LoadingStatus status );
+    // Sent when an incremental index had to rebuild from offset 0 due to
+    // file rotation or truncation detected after the change check.
+    void indexingTruncated();
 
     // Sent when check file is finished, signals the client
     // to copy the new data back.
@@ -434,6 +440,7 @@ Q_SIGNALS:
     void onCheckFileFinished( MonitoredFileStatus result );
     void deliverIndexingProgressed( int percent );
     void deliverIndexingFinished( LoadingStatus status );
+    void deliverIndexingTruncated();
     void deliverCheckFileFinished( MonitoredFileStatus status );
 
   private:
@@ -442,6 +449,7 @@ Q_SIGNALS:
     OperationResult connectSignalsAndRun( IndexOperation* operationRequested );
     void emitIndexingProgressedOnOwnerThread( int percent );
     void emitIndexingFinishedOnOwnerThread( LoadingStatus status );
+    void emitIndexingTruncatedOnOwnerThread();
     void emitCheckFileFinishedOnOwnerThread( MonitoredFileStatus status );
 
     // Serializes controller access to fileName_ and opThread_. The background

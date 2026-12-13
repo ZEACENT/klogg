@@ -22,9 +22,11 @@
 #include "test_utils.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QElapsedTimer>
-#include <QFile>
 #include <QEvent>
+#include <QFile>
+#include <QFileInfo>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
@@ -33,6 +35,7 @@
 #include <memory>
 #include <thread>
 
+#include "configuration.h"
 #include "filewatcher.h"
 #include "logdata.h"
 
@@ -197,4 +200,85 @@ TEST_CASE( "FileWatcher::checkWatches returns immediately" )
     REQUIRE( invoked );
     REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
     REQUIRE( watcher.efswOperationThreadForTest() != callerThread );
+}
+
+TEST_CASE( "FileWatcher polling detects same-size same-mtime inode replacement",
+           "[filewatcher-polling][phase1-filewatch]" )
+{
+    auto& config = Configuration::get();
+    const bool previousNative = config.nativeFileWatchEnabled();
+    const bool previousPolling = config.pollingEnabled();
+    struct RestoreWatchConfig {
+        bool native;
+        bool polling;
+        ~RestoreWatchConfig()
+        {
+            auto& cfg = Configuration::get();
+            cfg.setNativeFileWatchEnabled( native );
+            cfg.setPollingEnabled( polling );
+            FileWatcher::getFileWatcher().updateConfiguration();
+            FileWatcher::getFileWatcher().waitForIdleForTest( WorkerIdleTimeoutMs );
+        }
+    } restore{ previousNative, previousPolling };
+    config.setNativeFileWatchEnabled( false );
+    config.setPollingEnabled( true );
+
+    QTemporaryDir tempDir;
+    REQUIRE( tempDir.isValid() );
+
+    const QString targetPath = tempDir.filePath( QStringLiteral( "rotated.log" ) );
+    const QString stagingPath = tempDir.filePath( QStringLiteral( "rotated.log.new" ) );
+
+    {
+        QFile f{ targetPath };
+        REQUIRE( f.open( QIODevice::WriteOnly ) );
+        REQUIRE( f.write( "AAAA\n" ) == 5 );
+    }
+    const auto originalMtime = QFileInfo{ targetPath }.lastModified();
+
+    auto& watcher = FileWatcher::getFileWatcher();
+    watcher.updateConfiguration();
+    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+
+    QSignalSpy changedSpy{ &watcher, &FileWatcher::fileChanged };
+    REQUIRE( changedSpy.isValid() );
+
+    int ownerToken = 0;
+    watcher.addFile( targetPath, &ownerToken );
+    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+
+    // Atomically replace targetPath with a new file of identical size and identical mtime.
+    {
+        QFile f{ stagingPath };
+        REQUIRE( f.open( QIODevice::WriteOnly ) );
+        REQUIRE( f.write( "BBBB\n" ) == 5 );
+        f.close();
+        REQUIRE( f.open( QIODevice::ReadWrite ) );
+        REQUIRE( f.setFileTime( originalMtime, QFileDevice::FileModificationTime ) );
+    }
+    REQUIRE( QFile::remove( targetPath ) );
+    REQUIRE( QFile::rename( stagingPath, targetPath ) );
+    REQUIRE( QFileInfo{ targetPath }.size() == 5 );
+    REQUIRE( QFileInfo{ targetPath }.lastModified() == originalMtime );
+
+    changedSpy.clear();
+    REQUIRE( QMetaObject::invokeMethod( &watcher, "checkWatches", Qt::DirectConnection ) );
+    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+
+    QElapsedTimer deadline;
+    deadline.start();
+    bool notified = false;
+    while ( !notified && deadline.elapsed() < 2000 ) {
+        QCoreApplication::processEvents();
+        for ( const auto& args : changedSpy ) {
+            if ( args.at( 0 ).toString() == QDir::cleanPath( targetPath ) ) {
+                notified = true;
+                break;
+            }
+        }
+        std::this_thread::yield();
+    }
+    watcher.removeFile( targetPath, &ownerToken );
+    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+    CHECK( notified );
 }

@@ -244,6 +244,9 @@ OperationResult LogDataWorker::connectSignalsAndRun( IndexOperation* operationRe
     connect( operationRequested, &IndexOperation::indexingFinished, this,
              &LogDataWorker::onIndexingFinished, Qt::DirectConnection );
 
+    connect( operationRequested, &IndexOperation::indexingTruncated, this,
+             [ this ] { emitIndexingTruncatedOnOwnerThread(); }, Qt::DirectConnection );
+
     connect( operationRequested, &IndexOperation::fileCheckFinished, this,
              &LogDataWorker::onCheckFileFinished, Qt::DirectConnection );
 
@@ -296,6 +299,11 @@ void LogDataWorker::emitIndexingFinishedOnOwnerThread( LoadingStatus status )
                                Q_ARG( LoadingStatus, status ) );
 }
 
+void LogDataWorker::emitIndexingTruncatedOnOwnerThread()
+{
+    QMetaObject::invokeMethod( this, "deliverIndexingTruncated", Qt::QueuedConnection );
+}
+
 void LogDataWorker::emitCheckFileFinishedOnOwnerThread( MonitoredFileStatus status )
 {
     QMetaObject::invokeMethod( this, "deliverCheckFileFinished", Qt::QueuedConnection,
@@ -310,6 +318,11 @@ void LogDataWorker::deliverIndexingProgressed( int percent )
 void LogDataWorker::deliverIndexingFinished( LoadingStatus status )
 {
     Q_EMIT indexingFinished( status );
+}
+
+void LogDataWorker::deliverIndexingTruncated()
+{
+    Q_EMIT indexingTruncated();
 }
 
 void LogDataWorker::deliverCheckFileFinished( MonitoredFileStatus status )
@@ -568,29 +581,41 @@ void IndexOperation::indexNextBlock( IndexingState& state, const BlockData& bloc
     if ( !block.empty() ) {
         contentBuilder_->setEncodingParameters( state.encodingParams );
         parseDataBlock( blockBeginning, block, state, maximumLineLength );
-        contentBuilder_->advanceFileExtent( blockBeginning, block.size() );
 
-        // Compute change-detection header/tail windows inline from the parsed
-        // bytes without rewinding or re-reading the source file.
-        const auto bSize = static_cast<qint64>( block.size() );
-        if ( !state.preserveExistingHeaderHash && state.headerHashedBytes < IndexingBlockSize ) {
-            const auto take = std::min<qint64>( bSize, IndexingBlockSize - state.headerHashedBytes );
-            state.headerDigest.addData( block.data(), static_cast<size_t>( take ) );
-            state.headerHashedBytes += take;
-        }
-        if ( bSize >= IndexingBlockSize ) {
-            state.tailWindow.assign( block.data() + ( bSize - IndexingBlockSize ),
-                                     block.data() + bSize );
-        }
-        else if ( static_cast<qint64>( state.tailWindow.size() ) + bSize <= IndexingBlockSize ) {
-            state.tailWindow.insert( state.tailWindow.end(), block.data(), block.data() + bSize );
-        }
-        else {
-            const auto drop
-                = static_cast<qint64>( state.tailWindow.size() ) + bSize - IndexingBlockSize;
-            state.tailWindow.erase( state.tailWindow.begin(),
-                                    state.tailWindow.begin() + static_cast<std::ptrdiff_t>( drop ) );
-            state.tailWindow.insert( state.tailWindow.end(), block.data(), block.data() + bSize );
+        const auto carryBytes = std::min<qint64>( state.prefixCarryBytes,
+                                                  static_cast<qint64>( block.size() ) );
+        state.prefixCarryBytes -= carryBytes;
+        const auto newOffset = blockBeginning + carryBytes;
+        const auto newSize = block.size() - static_cast<size_t>( carryBytes );
+        const auto* newData = block.data() + carryBytes;
+
+        if ( newSize > 0 ) {
+            contentBuilder_->advanceFileExtent( newOffset, newSize );
+
+            // Compute change-detection header/tail windows inline from the parsed
+            // bytes without rewinding or re-reading the source file.
+            const auto bSize = static_cast<qint64>( newSize );
+            if ( !state.preserveExistingHeaderHash && state.headerHashedBytes < IndexingBlockSize ) {
+                const auto take
+                    = std::min<qint64>( bSize, IndexingBlockSize - state.headerHashedBytes );
+                state.headerDigest.addData( newData, static_cast<size_t>( take ) );
+                state.headerHashedBytes += take;
+            }
+            if ( bSize >= IndexingBlockSize ) {
+                state.tailWindow.assign( newData + ( bSize - IndexingBlockSize ),
+                                         newData + bSize );
+            }
+            else if ( static_cast<qint64>( state.tailWindow.size() ) + bSize <= IndexingBlockSize ) {
+                state.tailWindow.insert( state.tailWindow.end(), newData, newData + bSize );
+            }
+            else {
+                const auto drop
+                    = static_cast<qint64>( state.tailWindow.size() ) + bSize - IndexingBlockSize;
+                state.tailWindow.erase(
+                    state.tailWindow.begin(),
+                    state.tailWindow.begin() + static_cast<std::ptrdiff_t>( drop ) );
+                state.tailWindow.insert( state.tailWindow.end(), newData, newData + bSize );
+            }
         }
 
         const auto snapshot = contentBuilder_->snapshot( state.fileTextCodec->name() );
@@ -601,9 +626,18 @@ void IndexOperation::indexNextBlock( IndexingState& state, const BlockData& bloc
             maxLength = std::numeric_limits<LineLength::UnderlyingType>::max();
         }
 
-        scopedAccessor.addAll(
-            block, LineLength( type_safe::narrow_cast<LineLength::UnderlyingType>( maxLength ) ),
-            state.encodingGuess );
+        if ( carryBytes == 0 ) {
+            scopedAccessor.addAll(
+                block, LineLength( type_safe::narrow_cast<LineLength::UnderlyingType>( maxLength ) ),
+                state.encodingGuess );
+        }
+        else if ( newSize > 0 ) {
+            klogg::vector<char> appendedSlice( newData, newData + newSize );
+            scopedAccessor.addAll(
+                appendedSlice,
+                LineLength( type_safe::narrow_cast<LineLength::UnderlyingType>( maxLength ) ),
+                state.encodingGuess );
+        }
         scopedAccessor.setContentSnapshot( snapshot );
 
         // Update the caller for progress indication
@@ -691,32 +725,85 @@ void IndexOperation::doIndex( QFile& file, OffsetInFile initialPosition,
     const auto currentIdentity = klogg::platform::fileIdentity( file );
     const auto previousIdentity = previousContent ? previousContent->fileIdentity() : std::nullopt;
     const bool canContinuePrevious
-        = previousContent
+        = previousContent && state.file_size >= previousContent->byteSize()
           && !( previousContent->isFileBacked() && currentIdentity && previousIdentity
                 && *currentIdentity != *previousIdentity );
 
+    qint64 seekPosition = state.pos;
     if ( canContinuePrevious ) {
         contentBuilder_ = std::make_unique<IndexedContentBuilder>( previousContent );
-        if ( previousContent->byteSize() >= IndexingBlockSize ) {
-            state.preserveExistingHeaderHash = true;
-            state.headerHashedBytes = IndexingBlockSize;
+        const auto previousSize = previousContent->byteSize();
+        if ( previousSize == 0 ) {
+            // An initially empty file had no bytes for encoding detection; let
+            // the first real appended block run EncodingDetector.
+            IndexingData::ConstAccessor scopedAccessor{ indexing_data_.get() };
+            state.encodingGuess = nullptr;
+            state.fileTextCodec = scopedAccessor.getForcedEncoding();
         }
-        else if ( previousContent->byteSize() > 0 ) {
-            const auto prevBytes = previousContent->readBytes( 0, previousContent->byteSize() );
-            state.headerDigest.addData( prevBytes.constData(),
-                                        static_cast<size_t>( prevBytes.size() ) );
-            state.headerHashedBytes = prevBytes.size();
-            state.tailWindow.assign( prevBytes.constData(),
-                                     prevBytes.constData() + prevBytes.size() );
+        else {
+            if ( previousSize >= IndexingBlockSize ) {
+                state.preserveExistingHeaderHash = true;
+                state.headerHashedBytes = IndexingBlockSize;
+            }
+            else {
+                const auto prevBytes = previousContent->readBytes( 0, previousSize );
+                state.headerDigest.addData( prevBytes.constData(),
+                                            static_cast<size_t>( prevBytes.size() ) );
+                state.headerHashedBytes = prevBytes.size();
+                state.tailWindow.assign( prevBytes.constData(),
+                                         prevBytes.constData() + prevBytes.size() );
+            }
+
+            const auto lastComplete = contentBuilder_->lastCompleteEnd();
+            if ( previousSize > lastComplete ) {
+                // Re-anchor state.pos and tab expansion to the unterminated
+                // trailing line so maxLength and split multi-byte newlines stay
+                // exact when the line finishes in the appended bytes.
+                const auto trailingBytes = previousSize - lastComplete;
+                const EncodingParameters params = state.fileTextCodec
+                    ? EncodingParameters( state.fileTextCodec )
+                    : EncodingParameters{};
+                const auto carryBytes = params.lineFeedWidth > 1
+                    ? ( trailingBytes % params.lineFeedWidth )
+                    : qint64{ 0 };
+                state.pos = lastComplete;
+                state.prefixCarryBytes = carryBytes;
+                seekPosition = previousSize - carryBytes;
+
+                const auto prefixLength = trailingBytes - carryBytes;
+                if ( prefixLength > 0 ) {
+                    using namespace parse_data_block;
+                    const auto findDelimeter = params.lineFeedWidth == 1
+                        ? findNextSingleByteDelimeter
+                        : findNextMultiByteDelimeter;
+                    auto scanned = qint64{ 0 };
+                    while ( scanned < prefixLength ) {
+                        const auto chunkLen = std::min<qint64>(
+                            prefixLength - scanned, IndexingBlockSize );
+                        const auto chunk = previousContent->readBytes(
+                            lastComplete + scanned, chunkLen );
+                        klogg::vector<char> chunkVec( chunk.constData(),
+                                                      chunk.constData() + chunk.size() );
+                        state.additional_spaces = expandTabsInLine(
+                            chunkVec, std::string_view( chunkVec.data(), chunkVec.size() ), 0,
+                            params, findDelimeter, state.additional_spaces );
+                        scanned += chunk.size();
+                        if ( chunk.isEmpty() ) break;
+                    }
+                }
+            }
         }
     }
     else {
         if ( previousContent ) {
-            // The pathname now points to a different file object; restart from
-            // offset 0 on the newly opened handle instead of extending a stale
-            // handle's snapshot.
+            // The pathname now points to a different or truncated file object;
+            // restart from offset 0 on the newly opened handle instead of
+            // extending a stale handle's snapshot.
             LOG_INFO << "Source file object changed; rebuilding index from offset 0";
+            rebuiltFromStart_ = true;
+            Q_EMIT indexingTruncated();
             state.pos = 0;
+            seekPosition = 0;
             IndexingData::MutateAccessor scopedAccessor{ indexing_data_.get() };
             const auto forced = scopedAccessor.getForcedEncoding();
             scopedAccessor.clear( settings_ );
@@ -774,7 +861,7 @@ void IndexOperation::doIndex( QFile& file, OffsetInFile initialPosition,
     tbb::flow::make_edge( blockQueue, blockParser );
     tbb::flow::make_edge( blockParser, blockPrefetcher.decrementer() );
 
-    if ( !file.seek( state.pos ) ) {
+    if ( !file.seek( seekPosition ) ) {
         throw IndexedContentError( "Cannot seek source for indexing" );
     }
     try {
@@ -854,7 +941,7 @@ void IndexOperation::doIndex( QFile& file, OffsetInFile initialPosition,
              << " MiB/s";
     LOG_INFO << "Memory usage " << readableSize( usedMemory() );
 
-    if ( interruptRequest_ ) {
+    if ( interruptRequest_ && !canContinuePrevious ) {
         scopedAccessor.clear( settings_ );
     }
 
@@ -951,7 +1038,7 @@ OperationResult FullIndexOperation::run()
             IssueReporter::askUserAndReportIssue( IssueTemplate::Exception, errorString );
         } );
 
-        {
+        if ( rebuiltFromStart_ ) {
             IndexingData::MutateAccessor scopedAccessor{ indexing_data_.get() };
             scopedAccessor.clear( settings_ );
         }
@@ -987,7 +1074,7 @@ OperationResult PartialIndexOperation::run()
             IssueReporter::askUserAndReportIssue( IssueTemplate::Exception, errorString );
         } );
 
-        {
+        if ( rebuiltFromStart_ ) {
             IndexingData::MutateAccessor scopedAccessor{ indexing_data_.get() };
             scopedAccessor.clear( settings_ );
         }

@@ -1118,25 +1118,10 @@ void CrawlerWidget::loadingFinishedHandler( LoadingStatus status )
             searchUpdatePending_ = false;
             replaceCurrentSearch( searchToolbar_->currentSearchText() );
         }
-        else if ( logData_->isLiveSource() ) {
-            // For live sources, defer search updates through a throttle timer
-            // to prevent the main thread from blocking repeatedly on
-            // operationsMutex_ inside LogFilteredDataWorker::updateSearch().
-            pendingSearchEndLine_ = searchEndLine_;
-            searchUpdatePending_ = true;
-            if ( presentationActive_ && !searchUpdateThrottleTimer_.isActive() ) {
-                searchUpdateThrottleTimer_.start( kSearchThrottleActiveMs );
-            }
-            else if ( !presentationActive_ ) {
-                searchUpdatePending_ = false;
-                logFilteredData_->updateSearch( searchStartLine_, pendingSearchEndLine_ );
-                queuePresentationRefresh( false );
-            }
-        }
         else {
-            // For static files, also defer through the throttle timer to
-            // prevent the main thread from blocking on operationsMutex_ while
-            // a previous search is still running.
+            // Defer incremental search updates through a throttle timer to
+            // prevent bursty file appends or live streams from flooding the
+            // worker while the tab is actively presented.
             pendingSearchEndLine_ = searchEndLine_;
             searchUpdatePending_ = true;
             if ( presentationActive_ && !searchUpdateThrottleTimer_.isActive() ) {

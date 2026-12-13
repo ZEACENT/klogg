@@ -133,6 +133,8 @@ class LogData : public SearchableLogData {
     void fileChangedOnDisk( const QString& filename );
     // Called when the worker thread signals the current operation ended
     void indexingFinished( LoadingStatus status );
+    // Called when a partial index detected rotation/truncation and rebuilt from 0
+    void indexingTruncated();
     // Called when the worker thread signals the current operation ended
     void checkFileChangesFinished( MonitoredFileStatus status );
 
@@ -170,10 +172,13 @@ class LogData : public SearchableLogData {
     OperationQueue operationQueue_;
 
     QString indexingFileName_;
+    QString watchedFilePath_;
     // mutable std::unique_ptr<QFile> attached_file_;
     // mutable FileId attached_file_id_;
 
     bool keepFileClosed_;
+    bool displayEncodingExplicit_ = false;
+    bool hasCompletedLoad_ = false;
     enum class PreparedPhase : uint8_t { Native, Ready, Announced };
     PreparedPhase preparedPhase_ = PreparedPhase::Native;
 
@@ -189,6 +194,7 @@ class LogData : public SearchableLogData {
     QMetaObject::Connection fileWatcherConnection_;
     QMetaObject::Connection workerIndexingProgressConnection_;
     QMetaObject::Connection workerIndexingFinishedConnection_;
+    QMetaObject::Connection workerIndexingTruncatedConnection_;
     QMetaObject::Connection workerCheckFileChangesFinishedConnection_;
     bool shuttingDown_{ false };
     bool retiring_{ false };
