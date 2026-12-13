@@ -251,7 +251,6 @@ LiveStreamFileSink::LiveStreamFileSink( QString captureId, std::shared_ptr<LogDa
         throw std::runtime_error( "Failed to open live capture backing file" );
     }
 
-    logData_->setLiveSource( true );
     if ( !logData_->attachManagedFile( activeBackingPath_ ) ) {
         std::lock_guard<std::mutex> lock( activeCaptureMutex() );
         activeCapturePaths().erase( captureDirectory_ );

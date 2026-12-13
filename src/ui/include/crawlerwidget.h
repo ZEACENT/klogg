@@ -177,6 +177,7 @@ class CrawlerWidget : public QSplitter,
     QString encodingText() const;
 
     // Returns whether follow is enabled in this crawler
+    void setFollowAllowedWithoutFileWatch( bool allowed ) override;
     bool isFollowEnabled() const override;
 
     // Returns whether the initial file load has completed
@@ -490,6 +491,7 @@ class CrawlerWidget : public QSplitter,
     // should consider we are loading something.
     bool loadingInProgress_ = true;
     bool firstLoadDone_ = false;
+    bool followAllowedWithoutFileWatch_ = false;
 
     klogg::vector<LineNumber> savedMarkedLines_;
 

@@ -9,7 +9,8 @@
 
 #include <QCoreApplication>
 
-#include "capturestore.h"
+#include "configuration.h"
+#include "livestreamfilesink.h"
 #include "persistentinfo.h"
 #include "taskschedulerlifetime.h"
 
@@ -19,7 +20,8 @@ int main( int argc, char* argv[] )
 {
     klogg::TaskSchedulerLifetime taskScheduler;
     QCoreApplication application( argc, argv );
+    Configuration::getSynced();
     const auto result = Catch::Session().run( argc, argv );
-    CaptureStore::shutdownBackgroundWorkers();
+    klogg::LiveStreamFileSink::shutdownBackgroundWorkers();
     return result;
 }

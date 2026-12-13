@@ -123,9 +123,6 @@ class LogData : public SearchableLogData {
     // Returns the currently attached file path.
     QString attachedFileName() const { return indexingFileName_; }
 
-    void setLiveSource( bool live ) { isLiveSource_ = live; }
-    bool isLiveSource() const override { return isLiveSource_; }
-
     // Interrupt the loading and report a null file.
     // Does nothing if no loading in progress.
     void interruptLoading() override;
@@ -214,7 +211,6 @@ class LogData : public SearchableLogData {
     bool displayEncodingExplicit_ = false;
     bool hasCompletedLoad_ = false;
     bool managedFile_ = false;
-    bool isLiveSource_ = false;
     bool managedLoadingFinishedQueued_ = false;
     QTimer managedLoadingFinishedTimer_;
     enum class PreparedPhase : uint8_t { Native, Ready, Announced };

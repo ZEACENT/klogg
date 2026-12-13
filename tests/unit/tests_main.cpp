@@ -25,7 +25,6 @@
 
 #include <logger.h>
 
-#include "capturestore.h"
 #include "capture_child_observation.h"
 #include "configuration.h"
 #include "crash_trace.h"
@@ -81,6 +80,5 @@ int main( int argc, char* argv[] )
     recordCaptureChildPhase( CaptureChildPhase::CatchDispatch );
     const auto result = Catch::Session().run( argc, argv );
     klogg::LiveStreamFileSink::shutdownBackgroundWorkers();
-    CaptureStore::shutdownBackgroundWorkers();
     return result;
 }

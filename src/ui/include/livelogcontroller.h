@@ -73,7 +73,7 @@ struct LiveLogControllerConfig {
 };
 
 // Only visible control state belongs here. Content and metrics are refreshed
-// by StreamingLogData's existing coalescer, independently of this value.
+// by LogData's managed-file coalescer, independently of this value.
 struct LiveLogControlPresentation {
     struct OutputError {
         std::string code;

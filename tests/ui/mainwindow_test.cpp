@@ -3087,13 +3087,12 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
             if ( LogDataManagedTimerTestAccess::pending( *data ) ) {
                 LogDataManagedTimerTestAccess::deliver( *data );
             }
-            sink->setRollingLimits( 12, 2 );
+            sink->setRollingLimits( 20, 2 );
             const auto rollingOutputPath = documents.filePath( "rolling-follow.log" );
             REQUIRE( source->bindOutputFile( rollingOutputPath, LiveLogSaveAnsiMode::Preserve ) );
-            transport->publishBytes( QByteArrayLiteral( "old-000\n" ) );
-            transport->publishBytes( QByteArrayLiteral( "old-001\n" ) );
+            transport->publishBytes( QByteArrayLiteral( "old-000\nold-001\n" ) );
             LogDataManagedTimerTestAccess::deliver( *data );
-            REQUIRE( data->getNbLine() == 1_lcount );
+            REQUIRE( data->getNbLine() == 2_lcount );
             auto* search = crawler->findChild<SearchToolbar*>();
             REQUIRE( search != nullptr );
             search->setAutoRefresh( true );
@@ -3106,22 +3105,22 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
             follow->setChecked( true );
             REQUIRE( crawler->isFollowEnabled() );
             SafeQSignalSpy completed{ crawler, &CrawlerWidget::loadingFinished };
-            transport->publishBytes( QByteArrayLiteral( "new-002\n" ) );
-            REQUIRE( data->getNbLine() == 1_lcount );
+            transport->publishBytes( QByteArrayLiteral( "new-002\nnew-003\n" ) );
+            REQUIRE( data->getNbLine() == 2_lcount );
             REQUIRE( LogDataManagedTimerTestAccess::pending( *data ) );
             REQUIRE( completed.count() == 0 );
             LogDataManagedTimerTestAccess::deliver( *data );
-            REQUIRE( waitUiState( [ & ] { return Access::matches( crawler ) == 1_lcount; } ) );
+            REQUIRE( waitUiState( [ & ] { return Access::matches( crawler ) == 2_lcount; } ) );
             CHECK( completed.count() == 1 );
             CHECK( crawler->isFollowEnabled() );
             CHECK( follow->isChecked() );
             INFO( "Copied main-view text: " << Access::mainText( crawler ).toStdString() );
             CHECK( Access::mainText( crawler )
                        .replace( QStringLiteral( "\r\n" ), QStringLiteral( "\n" ) )
-                   == QStringLiteral( "new-002" ) );
+                   == QStringLiteral( "new-002\nnew-003" ) );
             QFile rotatedBackup( rollingOutputPath + QStringLiteral( ".0" ) );
             REQUIRE( rotatedBackup.open( QIODevice::ReadOnly ) );
-            CHECK( rotatedBackup.readAll() == QByteArrayLiteral( "old-001\n" ) );
+            CHECK( rotatedBackup.readAll() == QByteArrayLiteral( "old-000\nold-001\n" ) );
             QTest::qWait( 200 ); // Retire the actual search/load completion before teardown.
             menu->removeEventFilter( &changes );
             controller->stopRequested( live::StopDisposition::DiscardPending );

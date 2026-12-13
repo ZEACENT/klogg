@@ -121,7 +121,6 @@ public:
     ~SessionLiveLogEffects() override
     {
         QObject::disconnect( captureConnection_ );
-        QObject::disconnect( persistenceConnection_ );
         stopAvailabilityObservation();
         source_->setControllerCallbacks( {}, {}, {} );
         source_->setStoppedCallback( {} );
@@ -156,16 +155,6 @@ public:
                     return;
                 }
                 activeController->stopCompleted( generation, discarded );
-            } );
-        persistenceConnection_ = QObject::connect(
-            source_.get(), &AdbLogcatSource::capturePersistenceChanged, source_.get(),
-            [ this ]( bool healthy, CaptureStore::PersistenceFailure error ) {
-                if ( healthy ) { controller_->captureHealthChanged( true ); return; }
-                controller_->captureHealthChanged( false, klogg::livecapture::LiveSourceError{
-                    klogg::livecapture::ErrorCategory::Capture, "capture-persistence-degraded",
-                    klogg::livecapture::ErrorScope::Capture, klogg::livecapture::RetryPolicy::Never,
-                    "Capture spool persistence is degraded; buffered data remains at risk.",
-                    std::to_string( static_cast<unsigned>( error ) ) } );
             } );
         captureConnection_ = QObject::connect(
             source_.get(), &AdbLogcatSource::captureOutputChanged, source_.get(),
@@ -494,7 +483,6 @@ private:
     klogg::livecapture::adb::AdbInfrastructureLease adbLease_;
     QMetaObject::Connection adbConnection_;
     QMetaObject::Connection captureConnection_;
-    QMetaObject::Connection persistenceConnection_;
     std::optional<klogg::livecapture::ios::IosCatalogSnapshotProvider::SubscriptionId>
         iosSubscription_;
     std::uint64_t iosObservationEpoch_{ 0 };
@@ -1106,6 +1094,9 @@ ViewInterface* Session::openAdbAlways( const AdbLogcatSessionData& sessionData,
     view->setData( logData, logFilteredData );
     view->setQuickFindPattern( quickFindPattern_ );
     view->setSavedSearches( savedSearches_ );
+    if ( auto* crawler = dynamic_cast<AbstractCrawlerWidget*>( view ) ) {
+        crawler->setFollowAllowedWithoutFileWatch( true );
+    }
 
     if ( !viewContext.isEmpty() ) {
         view->setViewContext( viewContext );

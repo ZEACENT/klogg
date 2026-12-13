@@ -196,7 +196,7 @@ target_link_libraries(
 )
 klogg_configure_test_target(klogg_livelog_restore_arming_tests)
 add_test(NAME klogg_livelog_restore_arming_tests COMMAND klogg_livelog_restore_arming_tests)
-# Session restore exercises the process-global default CaptureStore root with
+# Session restore exercises the process-global default live capture root with
 # fixed persisted capture ids. Keep it isolated from parallel test executables
 # that may create/remove the same root while identity checks are in flight.
 set_tests_properties(klogg_livelog_restore_arming_tests PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
@@ -282,7 +282,6 @@ add_executable(klogg_tests
     iosdeviceparser_test.cpp
     ios_live_services_composition_test.cpp
     ios_native_transport_test.cpp
-    capturestore_test.cpp
     cli_test.cpp
     colorlabelsmanager_test.cpp
     colorlabelscontroller_test.cpp
@@ -345,7 +344,6 @@ add_executable(klogg_tests
     shortcut_bindings_test.cpp
     styles_test.cpp
     livestreamfilesink_test.cpp
-    streaminglogdata_test.cpp
     coalescingtimer_test.cpp
     tabgroupdropresolver_test.cpp
     tabgroupmanager_test.cpp

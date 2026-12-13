@@ -643,40 +643,6 @@ klogg::livecapture::CaptureDeliveryResult AdbLogcatSource::mapCaptureOutcome(
     return result;
 }
 
-klogg::livecapture::CaptureDeliveryResult AdbLogcatSource::mapCaptureOutcome(
-    const CaptureStore::AppendResult& outcome )
-{
-    using namespace klogg::livecapture;
-    CaptureDeliveryResult result;
-        switch ( outcome.disposition ) {
-        case CaptureStore::AppendDisposition::Complete:
-            result.disposition = DeliveryDisposition::Complete; break;
-        case CaptureStore::AppendDisposition::RejectedUnchanged:
-            result.disposition = DeliveryDisposition::Rejected; break;
-        case CaptureStore::AppendDisposition::PartialKnown:
-            result.disposition = DeliveryDisposition::PartialKnown; break;
-        case CaptureStore::AppendDisposition::PartialUnknown:
-            result.disposition = DeliveryDisposition::PartialUnknown; break;
-        }
-        result.acceptedBytes = static_cast<std::uint64_t>( outcome.acceptedBytes );
-        result.committedBytes = static_cast<std::uint64_t>( outcome.committedBytes );
-        result.committedLines = outcome.committedLines.get();
-        result.outputBytes = outcome.outputBytes
-            ? std::optional<std::uint64_t>{ static_cast<std::uint64_t>( *outcome.outputBytes ) }
-            : std::nullopt;
-        result.notificationFailed = outcome.notificationFailed;
-        if ( outcome.failure ) {
-            switch ( *outcome.failure ) {
-            case CaptureStore::CaptureFailure::Capacity: result.failureCode = "capture-capacity"; break;
-            case CaptureStore::CaptureFailure::Directory: result.failureCode = "capture-directory"; break;
-            case CaptureStore::CaptureFailure::SegmentIds: result.failureCode = "capture-segment-ids"; break;
-            case CaptureStore::CaptureFailure::Allocation: result.failureCode = "capture-allocation"; break;
-            case CaptureStore::CaptureFailure::Unexpected: result.failureCode = "capture-unexpected"; break;
-            }
-        }
-    return result;
-}
-
 void AdbLogcatSource::setFinalizedCallback( FinalizedCallback callback )
 {
     finalizedCallback_ = callback
@@ -810,15 +776,6 @@ std::optional<klogg::livecapture::CaptureDeliveryResult> AdbLogcatSource::finali
 bool AdbLogcatSource::isInputTerminated() const
 {
     return !activeGeneration_ && !retiringGeneration_;
-}
-
-std::optional<CaptureStore::PersistenceResult> AdbLogcatSource::persistForClose( int maxSegments )
-{
-    Q_UNUSED( maxSegments );
-    if ( !isInputTerminated() ) { return std::nullopt; }
-    // LiveStreamFileSink writes directly to the backing log file on every
-    // append; there are no RAM-only segments awaiting spill on close.
-    return CaptureStore::PersistenceResult{};
 }
 
 std::optional<CaptureOutputError> AdbLogcatSource::flushOutputForClose()

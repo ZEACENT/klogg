@@ -22,7 +22,8 @@
 #include "quickfindpattern.h"
 #include "recentfiles.h"
 #include "savedsearches.h"
-#include "streaminglogdata.h"
+#include "livestreamfilesink.h"
+#include "logdata.h"
 #include "test_utils.h"
 
 struct HighlighterPublicationViewAccess {};
@@ -61,8 +62,10 @@ TEST_CASE( "A highlighter menu publishes once to every live and folder view with
     GlobalState global;
     QTemporaryDir directory;
     REQUIRE( directory.isValid() );
-    auto data = std::make_shared<StreamingLogData>( QUuid::createUuid().toString( QUuid::WithoutBraces ), directory.path() );
-    data->appendUtf8( "evidence\n" );
+    auto data = std::make_shared<LogData>();
+    klogg::LiveStreamFileSink sink( QUuid::createUuid().toString( QUuid::WithoutBraces ), data,
+                                    directory.path() );
+    sink.appendUtf8( "evidence\n" );
     std::shared_ptr<LogFilteredData> filtered = data->getNewFilteredData();
     SavedSearches searches;
     CrawlerWidget live;

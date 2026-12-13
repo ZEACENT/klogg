@@ -2928,9 +2928,6 @@ void MainWindow::showLiveCloseFailureDialog(
     case klogg::livelog::LiveLogCloseTransaction::FailureKind::StopTimeout:
         failureText = tr( "The live source did not stop within the safety deadline. Closing now may discard unsettled input." );
         break;
-    case klogg::livelog::LiveLogCloseTransaction::FailureKind::Persistence:
-        failureText = tr( "Capture data is still pending or could not be persisted. Closing now may lose the only remaining copy in memory." );
-        break;
     case klogg::livelog::LiveLogCloseTransaction::FailureKind::OutputFlush:
         failureText = tr( "The active live output could not be flushed. Closing now may lose recent output." );
         break;

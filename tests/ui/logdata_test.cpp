@@ -410,6 +410,7 @@ TEST_CASE( "Empty file auto-detects UTF-16LE encoding when content is appended l
     logData.attachFile( QFileInfo{ file }.absoluteFilePath() );
     REQUIRE( finishedSpy.safeWait( 10000 ) );
     REQUIRE( logData.getNbLine() == 0_lcount );
+    REQUIRE( FileWatcher::getFileWatcher().waitForIdleForTest( 5000 ) );
 
     finishedSpy.clear();
     QByteArray utf16Payload;

@@ -39,7 +39,8 @@
 #include "iosnativetransport.h"
 #include "livelogcontroller.h"
 #include "livesourcetransport.h"
-#include "streaminglogdata.h"
+#include "livestreamfilesink.h"
+#include "logdata.h"
 
 namespace klogg::benchmarks::livecapture {
 namespace {
@@ -301,14 +302,15 @@ public:
                  std::chrono::steady_clock::time_point started, RealTransportFactory& factory )
         : observation_( observation )
         , started_( started )
-        , logData_( std::make_shared<StreamingLogData>(
+        , logData_( std::make_shared<LogData>() )
+        , liveSink_( std::make_shared<::klogg::LiveStreamFileSink>(
               QStringLiteral( "real-acceptance-%1-%2" )
                   .arg( plan.arm == RealDeviceArm::NativeIntegrated ? QStringLiteral( "native" )
                                                                     : QStringLiteral( "baseline" ) )
                   .arg( elapsedNanoseconds( started ) ),
-              toQString( plan.captureRoot ) ) )
+              logData_, toQString( plan.captureRoot ) ) )
         , source_( std::make_unique<AdbLogcatSource>(
-              realSessionData( plan, logData_->captureId() ), logData_, factory ) )
+              realSessionData( plan, liveSink_->captureId() ), liveSink_, factory ) )
     {
     }
 
@@ -548,7 +550,8 @@ private:
 private:
     RealDeviceObservation& observation_;
     std::chrono::steady_clock::time_point started_;
-    std::shared_ptr<StreamingLogData> logData_;
+    std::shared_ptr<LogData> logData_;
+    std::shared_ptr<::klogg::LiveStreamFileSink> liveSink_;
     std::unique_ptr<AdbLogcatSource> source_;
     livelog::LiveLogController* controller_{ nullptr };
     std::optional<::klogg::livecapture::LiveSourceError> failure_;

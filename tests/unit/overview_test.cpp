@@ -34,7 +34,7 @@
 #include "logfiltereddata.h"
 #include "overview.h"
 #include "searchablelogdata.h"
-#include "streaminglogdata.h"
+#include "livestreamfilesink.h"
 #include "test_utils.h"
 
 #include <algorithm>
@@ -305,15 +305,15 @@ class OverviewFilteredDataFixture {
         REQUIRE( temporaryDirectory_.isValid() );
 
         if ( liveSource ) {
-            auto source = std::make_unique<StreamingLogData>(
-                QUuid::createUuid().toString( QUuid::WithoutBraces ),
+            auto source = std::make_shared<LogData>();
+            SafeQSignalSpy readySpy{ source.get(), &LogData::loadingFinished };
+            liveSink_ = std::make_unique<klogg::LiveStreamFileSink>(
+                QUuid::createUuid().toString( QUuid::WithoutBraces ), source,
                 temporaryDirectory_.path() );
-            SafeQSignalSpy readySpy{ source.get(),
-                                     &StreamingLogData::loadingFinished };
             REQUIRE( readySpy.safeWait() );
             readySpy.clear();
             if ( !contents.isEmpty() ) {
-                source->appendUtf8( contents );
+                liveSink_->appendUtf8( contents );
                 REQUIRE( readySpy.safeWait() );
             }
             sourceData_ = std::move( source );
@@ -325,7 +325,7 @@ class OverviewFilteredDataFixture {
             file_.close();
             REQUIRE_FALSE( file_.isOpen() );
 
-            auto source = std::make_unique<LogData>();
+            auto source = std::make_shared<LogData>();
             SafeQSignalSpy readySpy{ source.get(), &LogData::loadingFinished };
             source->attachFile( file_.fileName() );
             REQUIRE( readySpy.safeWait() );
@@ -354,7 +354,8 @@ class OverviewFilteredDataFixture {
     OverviewSearchConfigGuard searchConfigGuard_;
     QTemporaryDir temporaryDirectory_;
     QTemporaryFile file_;
-    std::unique_ptr<SearchableLogData> sourceData_;
+    std::shared_ptr<SearchableLogData> sourceData_;
+    std::unique_ptr<klogg::LiveStreamFileSink> liveSink_;
     std::unique_ptr<LogFilteredData> filteredData_;
 };
 

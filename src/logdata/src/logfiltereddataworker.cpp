@@ -1075,7 +1075,7 @@ void SearchOperation::doSearch( SearchData& searchData, LineNumber initialLine )
         while ( !interruptRequested_ ) {
             // Only re-check the dynamic end line when we've caught up to the
             // current target.  This avoids a virtual call + mutex lock per chunk
-            // for StreamingLogData when the search is still far behind.
+            // for actively growing files when the search is still far behind.
             if ( chunkStart >= endLine ) {
                 endLine = qMin( LineNumber( sourceLineCount().get() ), requestedEndLine() );
                 if ( chunkStart >= endLine ) {

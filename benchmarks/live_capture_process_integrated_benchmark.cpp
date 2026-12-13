@@ -23,7 +23,8 @@
 #include <QFileInfo>
 #include <QTemporaryDir>
 
-#include "capturestore.h"
+#include "configuration.h"
+#include "livestreamfilesink.h"
 #include "persistentinfo.h"
 #include "taskschedulerlifetime.h"
 
@@ -323,11 +324,12 @@ int main( int argc, char* argv[] )
 {
     klogg::TaskSchedulerLifetime taskScheduler;
     QCoreApplication application( argc, argv );
+    Configuration::getSynced();
     const bool realDevice = argc > 1 && std::string{ argv[ 1 ] } == "--real-device";
     try {
         if ( realDevice ) {
             runRealDeviceArm( parseRealOptions( argc, argv ) );
-            CaptureStore::shutdownBackgroundWorkers();
+            klogg::LiveStreamFileSink::shutdownBackgroundWorkers();
             return 0;
         }
         const auto options = parseOptions( argc, argv );
@@ -338,10 +340,10 @@ int main( int argc, char* argv[] )
         if ( options.arms == ArmSelection::Integrated || options.arms == ArmSelection::Both ) {
             runArm( benchmark::BenchmarkArm::Integrated, framedFixture );
         }
-        CaptureStore::shutdownBackgroundWorkers();
+        klogg::LiveStreamFileSink::shutdownBackgroundWorkers();
         return 0;
     } catch ( const std::exception& error ) {
-        CaptureStore::shutdownBackgroundWorkers();
+        klogg::LiveStreamFileSink::shutdownBackgroundWorkers();
         emitFailureResult( realDevice );
         std::cerr << "live_capture_process_integrated_benchmark failed: " << error.what() << '\n';
         return 1;

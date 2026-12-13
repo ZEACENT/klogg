@@ -14,11 +14,21 @@
 #include <QSaveFile>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QTimer>
+#include <QTimerEvent>
+#include <QUuid>
 
+#include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "ansicolorprocessor.h"
+#include "livelogexportservice.h"
 #include "livestreamfilesink.h"
 #include "logdata.h"
 #include "logfiltereddata.h"
@@ -282,4 +292,662 @@ TEST_CASE( "LiveStreamFileSink Save As Strip Scheme A keeps user dir clean and p
                                           OutputBindMode::Restore ) );
     CHECK( restoredLogData->getNbLine() == 3_lcount );
     CHECK( restoredLogData->getLineString( 2_lnum ) == QStringLiteral( "green ok" ) );
+}
+
+namespace klogg::livelog {
+struct LiveLogExportServiceTestAccess {
+    static void setBeforeSnapshotWrite( LiveLogExportService& service,
+                                        std::function<void()> callback )
+    {
+        service.beforeSnapshotWriteForTesting_ = std::move( callback );
+    }
+
+    static void setBeforePublication( LiveLogExportService& service,
+                                      std::function<void()> callback )
+    {
+        service.beforePublicationForTesting_ = std::move( callback );
+    }
+
+    static void setAfterPublish( LiveLogExportService& service,
+                                 std::function<void()> callback )
+    {
+        service.afterPublishForTesting_ = std::move( callback );
+    }
+
+    static std::thread::id dataAccessThreadId( const LiveLogExportJob& job )
+    {
+        const std::lock_guard<std::mutex> lock( job.stateMutex_ );
+        return job.dataAccessThreadId_;
+    }
+
+    static void setOwnerEventPump(
+        LiveLogExportJob& job,
+        std::function<void( QEventLoop::ProcessEventsFlags, int )> callback )
+    {
+        job.ownerEventPumpForTesting_ = std::move( callback );
+    }
+
+    static bool hasPendingOwnerCall( LiveLogExportJob& job )
+    {
+        const std::lock_guard<std::mutex> lock( job.ownerCallsMutex_ );
+        return !job.ownerCalls_.empty();
+    }
+
+    static QTimer* progressTimer( LiveLogExportJob& job )
+    {
+        return job.progressTimer_;
+    }
+
+    static void recordProgress( LiveLogExportJob& job, qint64 bytesWritten )
+    {
+        job.recordProgress( bytesWritten );
+    }
+};
+} // namespace klogg::livelog
+
+namespace {
+
+QString makeExportCaptureId()
+{
+    return QUuid::createUuid().toString( QUuid::WithoutBraces );
+}
+
+template <typename Predicate>
+bool waitForSemanticStateWithoutEvents( Predicate&& predicate, int timeoutMs = 5000 )
+{
+    QElapsedTimer deadline;
+    deadline.start();
+    while ( deadline.elapsed() < timeoutMs ) {
+        if ( predicate() ) {
+            return true;
+        }
+        std::this_thread::yield();
+    }
+    return predicate();
+}
+
+template <typename Predicate>
+bool waitForSemanticStateWithMetaCalls( QObject* receiver, Predicate&& predicate,
+                                        int timeoutMs = 5000 )
+{
+    QElapsedTimer deadline;
+    deadline.start();
+    while ( deadline.elapsed() < timeoutMs ) {
+        if ( predicate() ) {
+            return true;
+        }
+        QCoreApplication::sendPostedEvents( receiver, QEvent::MetaCall );
+        std::this_thread::yield();
+    }
+    return predicate();
+}
+
+class ExportBarrier {
+  public:
+    ~ExportBarrier() { release(); }
+
+    void block()
+    {
+        std::unique_lock<std::mutex> lock( mutex_ );
+        entered_ = true;
+        condition_.notify_all();
+        condition_.wait( lock, [ this ] { return released_; } );
+    }
+
+    bool waitUntilEntered()
+    {
+        std::unique_lock<std::mutex> lock( mutex_ );
+        return condition_.wait_for( lock, std::chrono::milliseconds{ 5000 },
+                                    [ this ] { return entered_; } );
+    }
+
+    bool waitUntilEnteredWithEvents()
+    {
+        QElapsedTimer deadline;
+        deadline.start();
+        while ( deadline.elapsed() < 1000 ) {
+            QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );
+            std::unique_lock<std::mutex> lock( mutex_ );
+            if ( entered_ ) {
+                return true;
+            }
+            condition_.wait_for( lock, std::chrono::milliseconds{ 5 } );
+        }
+        return false;
+    }
+
+    bool entered()
+    {
+        const std::lock_guard<std::mutex> lock( mutex_ );
+        return entered_;
+    }
+
+    void release()
+    {
+        const std::lock_guard<std::mutex> lock( mutex_ );
+        released_ = true;
+        condition_.notify_all();
+    }
+
+  private:
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    bool entered_ = false;
+    bool released_ = false;
+};
+
+QByteArray makeProgressBurstSnapshot()
+{
+    constexpr int ProgressReportCount = 8192;
+    return QByteArrayLiteral( "p\n" ).repeated( ProgressReportCount );
+}
+
+std::pair<std::shared_ptr<LogData>, std::shared_ptr<LiveStreamFileSink>>
+makeLiveExportSink( const QString& captureId, const QString& rootPath )
+{
+    auto logData = std::make_shared<LogData>();
+    auto sink = std::make_shared<LiveStreamFileSink>( captureId, logData, rootPath );
+    return { std::move( logData ), std::move( sink ) };
+}
+
+} // namespace
+
+TEST_CASE( "Live export progress coalesces a write burst into one coarse timer delivery",
+           "[live-sink][live-save-progress]" )
+{
+    constexpr int ProgressIntervalMs = 33;
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, data ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    const auto snapshot = makeProgressBurstSnapshot();
+    data->appendUtf8( snapshot );
+
+    klogg::livelog::LiveLogExportService service( data );
+    ExportBarrier snapshotBarrier;
+    ExportBarrier publicationBarrier;
+    klogg::livelog::LiveLogExportServiceTestAccess::setBeforeSnapshotWrite(
+        service, [ &snapshotBarrier ] { snapshotBarrier.block(); } );
+    klogg::livelog::LiveLogExportServiceTestAccess::setBeforePublication(
+        service, [ &publicationBarrier ] { publicationBarrier.block(); } );
+    const auto job = service.start( root.filePath( QStringLiteral( "saved.log" ) ),
+                                    LiveLogSaveAnsiMode::Strip, 4096 );
+    REQUIRE( job != nullptr );
+    REQUIRE( snapshotBarrier.waitUntilEntered() );
+
+    std::mutex progressMutex;
+    std::vector<qint64> progress;
+    QObject::connect(
+        job.get(), &klogg::livelog::LiveLogExportJob::progressChanged, job.get(),
+        [ &progressMutex, &progress ]( qint64 bytes ) {
+            const std::lock_guard<std::mutex> lock( progressMutex );
+            progress.push_back( bytes );
+        },
+        Qt::DirectConnection );
+    const auto progressValues = [ & ] {
+        const std::lock_guard<std::mutex> lock( progressMutex );
+        return progress;
+    };
+
+    snapshotBarrier.release();
+    REQUIRE( waitForSemanticStateWithoutEvents( [ & ] {
+        return klogg::livelog::LiveLogExportServiceTestAccess::hasPendingOwnerCall( *job );
+    } ) );
+    CHECK( progressValues().size() == 0u );
+
+    REQUIRE( waitForSemanticStateWithMetaCalls(
+        job.get(), [ &publicationBarrier ] { return publicationBarrier.entered(); } ) );
+    auto* const timer = klogg::livelog::LiveLogExportServiceTestAccess::progressTimer( *job );
+    REQUIRE( timer != nullptr );
+    REQUIRE( timer->isActive() );
+    CHECK( timer->parent() == job.get() );
+    CHECK( timer->thread() == job->thread() );
+    CHECK( timer->isSingleShot() );
+    CHECK( timer->interval() == ProgressIntervalMs );
+    CHECK( timer->timerType() == Qt::CoarseTimer );
+
+    const auto timerId = timer->timerId();
+    REQUIRE( timerId >= 0 );
+    QTimerEvent delivery{ timerId };
+    QCoreApplication::sendEvent( timer, &delivery );
+    REQUIRE( progressValues().size() == 1u );
+    CHECK( progressValues().front() == snapshot.size() );
+
+    REQUIRE( QMetaObject::invokeMethod( job.get(), "deliverProgress", Qt::DirectConnection ) );
+    CHECK( progressValues().size() == 1u );
+
+    const qint64 secondProgress = static_cast<qint64>( snapshot.size() ) + 1;
+    std::thread reporter( [ & ] {
+        klogg::livelog::LiveLogExportServiceTestAccess::recordProgress( *job, secondProgress );
+    } );
+    reporter.join();
+    CHECK( progressValues().size() == 1u );
+    REQUIRE( waitForSemanticStateWithMetaCalls( job.get(),
+                                                [ timer ] { return timer->isActive(); } ) );
+    const auto secondTimerId = timer->timerId();
+    REQUIRE( secondTimerId >= 0 );
+    QTimerEvent secondDelivery{ secondTimerId };
+    QCoreApplication::sendEvent( timer, &secondDelivery );
+    REQUIRE( progressValues().size() == 2u );
+    CHECK( progressValues().back() == secondProgress );
+
+    publicationBarrier.release();
+    REQUIRE( waitForSemanticStateWithMetaCalls( job.get(),
+                                                [ &job ] { return job->isFinished(); } ) );
+    CHECK( job->result() == klogg::livelog::LiveLogExportResult::Succeeded );
+}
+
+TEST_CASE( "Live export completion and cancellation suppress pending late progress",
+           "[live-sink][live-save-progress]" )
+{
+    const bool cancel = GENERATE( false, true );
+    CAPTURE( cancel );
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, data ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    const auto snapshot = makeProgressBurstSnapshot();
+    data->appendUtf8( snapshot );
+
+    klogg::livelog::LiveLogExportService service( data );
+    ExportBarrier snapshotBarrier;
+    ExportBarrier publicationBarrier;
+    klogg::livelog::LiveLogExportServiceTestAccess::setBeforeSnapshotWrite(
+        service, [ &snapshotBarrier ] { snapshotBarrier.block(); } );
+    klogg::livelog::LiveLogExportServiceTestAccess::setBeforePublication(
+        service, [ &publicationBarrier ] { publicationBarrier.block(); } );
+    const auto job = service.start( root.filePath( QStringLiteral( "saved.log" ) ),
+                                    LiveLogSaveAnsiMode::Strip, 4096 );
+    REQUIRE( job != nullptr );
+    REQUIRE( snapshotBarrier.waitUntilEntered() );
+
+    std::mutex progressMutex;
+    int progressCount = 0;
+    QObject::connect(
+        job.get(), &klogg::livelog::LiveLogExportJob::progressChanged, job.get(),
+        [ &progressMutex, &progressCount ]( qint64 ) {
+            const std::lock_guard<std::mutex> lock( progressMutex );
+            ++progressCount;
+        },
+        Qt::DirectConnection );
+    const auto observedProgress = [ & ] {
+        const std::lock_guard<std::mutex> lock( progressMutex );
+        return progressCount;
+    };
+
+    snapshotBarrier.release();
+    REQUIRE( waitForSemanticStateWithoutEvents( [ & ] {
+        return klogg::livelog::LiveLogExportServiceTestAccess::hasPendingOwnerCall( *job );
+    } ) );
+    REQUIRE( waitForSemanticStateWithMetaCalls(
+        job.get(), [ &publicationBarrier ] { return publicationBarrier.entered(); } ) );
+    auto* const timer = klogg::livelog::LiveLogExportServiceTestAccess::progressTimer( *job );
+    REQUIRE( timer != nullptr );
+    REQUIRE( timer->isActive() );
+    const auto pendingTimerId = timer->timerId();
+
+    QObject completionContext;
+    std::optional<klogg::livelog::LiveLogExportResult> completion;
+    job->onFinished( &completionContext,
+                     [ &completion ]( auto result ) { completion = result; } );
+    if ( cancel ) {
+        job->cancel();
+    }
+    publicationBarrier.release();
+    REQUIRE( waitForSemanticStateWithMetaCalls( job.get(),
+                                                [ &job ] { return job->isFinished(); } ) );
+    REQUIRE( waitForSemanticStateWithMetaCalls(
+        &completionContext, [ &completion ] { return completion.has_value(); } ) );
+    CHECK( *completion == ( cancel ? klogg::livelog::LiveLogExportResult::Cancelled
+                                   : klogg::livelog::LiveLogExportResult::Succeeded ) );
+
+    REQUIRE( timer->isActive() );
+    REQUIRE( timer->timerId() == pendingTimerId );
+    const auto progressBeforeLateCycle = observedProgress();
+    QTimerEvent lateDelivery{ pendingTimerId };
+    QCoreApplication::sendEvent( timer, &lateDelivery );
+    CHECK( observedProgress() == progressBeforeLateCycle );
+    CHECK( observedProgress() == 0 );
+}
+
+TEST_CASE( "Async live save publishes snapshot concurrent tail and future writes in order",
+           "[live-sink][live-save-cutover][live-save-async]" )
+{
+    const auto mode = GENERATE( LiveLogSaveAnsiMode::Strip, LiveLogSaveAnsiMode::Preserve );
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, data ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+
+    const auto oldPath = root.filePath( QStringLiteral( "old.log" ) );
+    const auto newPath = root.filePath( QStringLiteral( "new.log" ) );
+    REQUIRE( data->bindOutputFile( oldPath, mode ) );
+    data->appendUtf8( QByteArrayLiteral( "\033[31mprefix-0\033[0m\nprefix-1\n" ) );
+    QFile sentinel( newPath );
+    REQUIRE( sentinel.open( QIODevice::WriteOnly ) );
+    REQUIRE( sentinel.write( "sentinel" ) == 8 );
+    sentinel.close();
+
+    klogg::livelog::LiveLogExportService service( data );
+    ExportBarrier snapshotBarrier;
+    ExportBarrier publicationBarrier;
+    klogg::livelog::LiveLogExportServiceTestAccess::setBeforeSnapshotWrite(
+        service, [ &snapshotBarrier ] { snapshotBarrier.block(); } );
+    klogg::livelog::LiveLogExportServiceTestAccess::setBeforePublication(
+        service, [ &publicationBarrier ] { publicationBarrier.block(); } );
+    const auto job = service.start( newPath, mode, 4096 );
+    REQUIRE( job != nullptr );
+    REQUIRE_FALSE( service.start( root.filePath( QStringLiteral( "second.log" ) ), mode, 4096 ) );
+    REQUIRE( snapshotBarrier.waitUntilEntered() );
+    data->appendUtf8( QByteArrayLiteral( "tail-2\ntail-3\n" ) );
+    snapshotBarrier.release();
+    REQUIRE( publicationBarrier.waitUntilEnteredWithEvents() );
+    data->appendUtf8( QByteArrayLiteral( "cutover-4\n" ) );
+    publicationBarrier.release();
+    job->waitForFinished();
+    REQUIRE( job->result() == klogg::livelog::LiveLogExportResult::Succeeded );
+    CHECK( job->workerThreadId() != std::this_thread::get_id() );
+    CHECK( klogg::livelog::LiveLogExportServiceTestAccess::dataAccessThreadId( *job )
+           == std::this_thread::get_id() );
+
+    data->appendUtf8( QByteArrayLiteral( "future-5\n" ) );
+    data->finishInput();
+    QFile saved( newPath );
+    REQUIRE( saved.open( QIODevice::ReadOnly ) );
+    const auto prefix = mode == LiveLogSaveAnsiMode::Strip
+                            ? QByteArrayLiteral( "prefix-0\nprefix-1\n" )
+                            : QByteArrayLiteral( "\033[31mprefix-0\033[0m\nprefix-1\n" );
+    CHECK( saved.readAll()
+           == prefix + QByteArrayLiteral( "tail-2\ntail-3\ncutover-4\nfuture-5\n" ) );
+
+    QFile old( oldPath );
+    REQUIRE( old.open( QIODevice::ReadOnly ) );
+    CHECK( old.readAll() == prefix + QByteArrayLiteral( "tail-2\ntail-3\ncutover-4\n" ) );
+}
+
+TEST_CASE( "Live save completion remains observable after a fast export finishes",
+           "[live-sink][live-save-cutover][live-save-async]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, data ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    data->appendUtf8( QByteArrayLiteral( "snapshot\n" ) );
+
+    klogg::livelog::LiveLogExportService service( data );
+    const auto job = service.start( root.filePath( QStringLiteral( "saved.log" ) ),
+                                    LiveLogSaveAnsiMode::Strip, 4096 );
+    REQUIRE( job != nullptr );
+    job->waitForFinished();
+    REQUIRE( job->result() == klogg::livelog::LiveLogExportResult::Succeeded );
+
+    QObject context;
+    int completions = 0;
+    job->onFinished( &context, [ &completions ]( auto result ) {
+        CHECK( result == klogg::livelog::LiveLogExportResult::Succeeded );
+        ++completions;
+    } );
+    QCoreApplication::processEvents();
+    CHECK( completions == 1 );
+}
+
+TEST_CASE( "Completed live save releases snapshot handles cleanly before clear",
+           "[live-sink][live-save-cutover][live-save-async]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, data ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    data->appendUtf8( QByteArrayLiteral( "a\nb\nc\n" ) );
+
+    klogg::livelog::LiveLogExportService service( data );
+    const auto job = service.start( root.filePath( QStringLiteral( "saved.log" ) ),
+                                    LiveLogSaveAnsiMode::Strip, 4096 );
+    REQUIRE( job != nullptr );
+    job->waitForFinished();
+    REQUIRE( job->result() == klogg::livelog::LiveLogExportResult::Succeeded );
+
+    data->clear();
+    CHECK( logData->getNbLine() == 0_lcount );
+}
+
+TEST_CASE( "Async live save cancel and tail overflow preserve destination and old binding",
+           "[live-sink][live-save-cutover][live-save-async]" )
+{
+    const bool cancel = GENERATE( false, true );
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, data ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    const auto oldPath = root.filePath( QStringLiteral( "old.log" ) );
+    const auto newPath = root.filePath( QStringLiteral( "new.log" ) );
+    REQUIRE( data->bindOutputFile( oldPath, LiveLogSaveAnsiMode::Strip ) );
+    data->appendUtf8( QByteArrayLiteral( "prefix\n" ) );
+    QFile sentinel( newPath );
+    REQUIRE( sentinel.open( QIODevice::WriteOnly ) );
+    REQUIRE( sentinel.write( "sentinel" ) == 8 );
+    sentinel.close();
+
+    klogg::livelog::LiveLogExportService service( data );
+    ExportBarrier barrier;
+    klogg::livelog::LiveLogExportServiceTestAccess::setBeforeSnapshotWrite(
+        service, [ &barrier ] { barrier.block(); } );
+    const auto job = service.start( newPath, LiveLogSaveAnsiMode::Strip, cancel ? 4096 : 8 );
+    REQUIRE( job != nullptr );
+    REQUIRE( barrier.waitUntilEntered() );
+    data->appendUtf8( QByteArrayLiteral( "concurrent-tail-is-larger-than-eight\n" ) );
+    if ( cancel ) {
+        job->cancel();
+    }
+    barrier.release();
+    job->waitForFinished();
+    CHECK( job->result() == ( cancel ? klogg::livelog::LiveLogExportResult::Cancelled
+                                     : klogg::livelog::LiveLogExportResult::TailOverflow ) );
+    CHECK( data->boundOutputFile() == oldPath );
+    data->appendUtf8( QByteArrayLiteral( "old-still-active\n" ) );
+    data->finishInput();
+
+    REQUIRE( sentinel.open( QIODevice::ReadOnly ) );
+    CHECK( sentinel.readAll() == QByteArrayLiteral( "sentinel" ) );
+    QFile old( oldPath );
+    REQUIRE( old.open( QIODevice::ReadOnly ) );
+    CHECK( old.readAll() == QByteArrayLiteral(
+               "prefix\nconcurrent-tail-is-larger-than-eight\nold-still-active\n" ) );
+}
+
+TEST_CASE( "Live save validates the final tail before replacing the destination",
+           "[live-sink][live-save-cutover][live-save-async]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, data ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    const auto oldPath = root.filePath( QStringLiteral( "old.log" ) );
+    const auto newPath = root.filePath( QStringLiteral( "new.log" ) );
+    REQUIRE( data->bindOutputFile( oldPath, LiveLogSaveAnsiMode::Strip ) );
+    data->appendUtf8( QByteArrayLiteral( "prefix\n" ) );
+
+    QFile sentinel( newPath );
+    REQUIRE( sentinel.open( QIODevice::WriteOnly ) );
+    REQUIRE( sentinel.write( "sentinel" ) == 8 );
+    sentinel.close();
+
+    klogg::livelog::LiveLogExportService service( data );
+    ExportBarrier publicationBarrier;
+    klogg::livelog::LiveLogExportServiceTestAccess::setBeforePublication(
+        service, [ &publicationBarrier ] { publicationBarrier.block(); } );
+    const auto job = service.start( newPath, LiveLogSaveAnsiMode::Strip, 8 );
+    REQUIRE( job != nullptr );
+    REQUIRE( publicationBarrier.waitUntilEnteredWithEvents() );
+
+    data->appendUtf8( QByteArrayLiteral( "tail-larger-than-eight\n" ) );
+    publicationBarrier.release();
+    job->waitForFinished();
+
+    CHECK( job->result() == klogg::livelog::LiveLogExportResult::TailOverflow );
+    CHECK( data->boundOutputFile() == oldPath );
+    REQUIRE( sentinel.open( QIODevice::ReadOnly ) );
+    CHECK( sentinel.readAll() == QByteArrayLiteral( "sentinel" ) );
+}
+
+TEST_CASE( "Live save teardown excludes user input while pumping owner events",
+           "[live-sink][live-save-cutover][live-save-async]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, data ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    data->appendUtf8( QByteArrayLiteral( "snapshot\n" ) );
+    klogg::livelog::LiveLogExportService service( data );
+    ExportBarrier workerBarrier;
+    klogg::livelog::LiveLogExportServiceTestAccess::setBeforeSnapshotWrite(
+        service, [ &workerBarrier ] { workerBarrier.block(); } );
+    const auto job = service.start( root.filePath( QStringLiteral( "saved.log" ) ),
+                                    LiveLogSaveAnsiMode::Strip, 4096 );
+    REQUIRE( job != nullptr );
+    REQUIRE( workerBarrier.waitUntilEntered() );
+
+    std::optional<QEventLoop::ProcessEventsFlags> observedFlags;
+    bool released = false;
+    klogg::livelog::LiveLogExportServiceTestAccess::setOwnerEventPump(
+        *job, [ & ]( QEventLoop::ProcessEventsFlags flags, int maximumTime ) {
+            observedFlags = flags;
+            if ( !std::exchange( released, true ) ) {
+                workerBarrier.release();
+            }
+            QCoreApplication::processEvents( flags, maximumTime );
+        } );
+    job->waitForFinished();
+
+    REQUIRE( observedFlags.has_value() );
+    CHECK( observedFlags->testFlag( QEventLoop::ExcludeUserInputEvents ) );
+}
+
+TEST_CASE( "Async live save cancellation wins the final publication decision",
+           "[live-sink][live-save-cutover][live-save-async]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, data ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    const auto oldPath = root.filePath( QStringLiteral( "old.log" ) );
+    const auto newPath = root.filePath( QStringLiteral( "new.log" ) );
+    REQUIRE( data->bindOutputFile( oldPath, LiveLogSaveAnsiMode::Strip ) );
+    data->appendUtf8( QByteArrayLiteral( "prefix\n" ) );
+
+    QFile sentinel( newPath );
+    REQUIRE( sentinel.open( QIODevice::WriteOnly ) );
+    REQUIRE( sentinel.write( "sentinel" ) == 8 );
+    sentinel.close();
+
+    klogg::livelog::LiveLogExportService service( data );
+    ExportBarrier publicationDecision;
+    klogg::livelog::LiveLogExportServiceTestAccess::setBeforePublication(
+        service, [ &publicationDecision ] { publicationDecision.block(); } );
+    const auto job = service.start( newPath, LiveLogSaveAnsiMode::Strip, 4096 );
+    REQUIRE( job != nullptr );
+    REQUIRE( publicationDecision.waitUntilEnteredWithEvents() );
+
+    job->cancel();
+    publicationDecision.release();
+    job->waitForFinished();
+
+    CHECK( job->result() == klogg::livelog::LiveLogExportResult::Cancelled );
+    CHECK( data->boundOutputFile() == oldPath );
+    REQUIRE( sentinel.open( QIODevice::ReadOnly ) );
+    CHECK( sentinel.readAll() == QByteArrayLiteral( "sentinel" ) );
+}
+
+TEST_CASE( "Published live save never adopts a same-path replacement",
+           "[live-sink][live-save-cutover][live-save-async]" )
+{
+    const auto mode = GENERATE( LiveLogSaveAnsiMode::Strip, LiveLogSaveAnsiMode::Preserve );
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, data ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    const auto oldPath = root.filePath( QStringLiteral( "old.log" ) );
+    const auto newPath = root.filePath( QStringLiteral( "published.log" ) );
+    REQUIRE( data->bindOutputFile( oldPath, mode ) );
+    data->appendUtf8( QByteArrayLiteral( "prefix\n" ) );
+
+    klogg::livelog::LiveLogExportService service( data );
+    ExportBarrier publicationBarrier;
+    bool replacementCreated = false;
+    klogg::livelog::LiveLogExportServiceTestAccess::setBeforePublication(
+        service, [ &publicationBarrier ] { publicationBarrier.block(); } );
+    klogg::livelog::LiveLogExportServiceTestAccess::setAfterPublish( service, [ & ] {
+        if ( !QFile::remove( newPath ) ) {
+            return;
+        }
+        QFile replacement( newPath );
+        replacementCreated = replacement.open( QIODevice::WriteOnly )
+                             && replacement.write( "replacement-sentinel" ) == 20;
+    } );
+    const auto job = service.start( newPath, mode, 4096 );
+    REQUIRE( job != nullptr );
+    REQUIRE( publicationBarrier.waitUntilEnteredWithEvents() );
+    data->appendUtf8( QByteArrayLiteral( "after-publication\n" ) );
+    publicationBarrier.release();
+    job->waitForFinished();
+
+    if ( replacementCreated ) {
+        CHECK( job->result() == klogg::livelog::LiveLogExportResult::PublishedReopenFailed );
+        CHECK( data->boundOutputFile() == oldPath );
+        data->appendUtf8( QByteArrayLiteral( "old-remains-active\n" ) );
+        data->finishInput();
+
+        QFile replacement( newPath );
+        REQUIRE( replacement.open( QIODevice::ReadOnly ) );
+        CHECK( replacement.readAll() == QByteArrayLiteral( "replacement-sentinel" ) );
+        QFile old( oldPath );
+        REQUIRE( old.open( QIODevice::ReadOnly ) );
+        CHECK( old.readAll()
+               == QByteArrayLiteral( "prefix\nafter-publication\nold-remains-active\n" ) );
+    }
+    else {
+        CHECK( job->result() == klogg::livelog::LiveLogExportResult::Succeeded );
+        CHECK( data->boundOutputFile() == newPath );
+        data->appendUtf8( QByteArrayLiteral( "new-remains-active\n" ) );
+        data->finishInput();
+
+        QFile published( newPath );
+        REQUIRE( published.open( QIODevice::ReadOnly ) );
+        CHECK( published.readAll()
+               == QByteArrayLiteral( "prefix\nafter-publication\nnew-remains-active\n" ) );
+        QFile old( oldPath );
+        REQUIRE( old.open( QIODevice::ReadOnly ) );
+        CHECK( old.readAll() == QByteArrayLiteral( "prefix\nafter-publication\n" ) );
+    }
+}
+
+TEST_CASE( "LiveStreamFileSink cleanupUnusedCapturesAsync removes stale dirs while preserving active and retained ones",
+           "[live-sink][cleanup]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+
+    const QString staleId = QStringLiteral( "stale-capture" );
+    const QString retainedId = QStringLiteral( "retained-capture" );
+    const QString activeId = QStringLiteral( "active-capture" );
+
+    {
+        auto staleLog = std::make_shared<LogData>();
+        LiveStreamFileSink staleSink( staleId, staleLog, root.path() );
+        staleSink.appendUtf8( "stale\n" );
+        staleSink.finishInput();
+    }
+    {
+        auto retainedLog = std::make_shared<LogData>();
+        LiveStreamFileSink retainedSink( retainedId, retainedLog, root.path() );
+        retainedSink.appendUtf8( "retained\n" );
+        retainedSink.finishInput();
+    }
+
+    auto activeLog = std::make_shared<LogData>();
+    LiveStreamFileSink activeSink( activeId, activeLog, root.path() );
+    activeSink.appendUtf8( "active\n" );
+
+    LiveStreamFileSink::cleanupUnusedCapturesAsync( QSet<QString>{ retainedId }, root.path() );
+    const QString stalePath = QDir( root.path() ).filePath( staleId );
+    QElapsedTimer deadline;
+    deadline.start();
+    while ( QDir( stalePath ).exists() && deadline.elapsed() < 5000 ) {
+        std::this_thread::yield();
+    }
+    LiveStreamFileSink::shutdownBackgroundWorkers();
+
+    CHECK_FALSE( QDir( stalePath ).exists() );
+    CHECK( QDir( QDir( root.path() ).filePath( retainedId ) ).exists() );
+    CHECK( QDir( QDir( root.path() ).filePath( activeId ) ).exists() );
 }

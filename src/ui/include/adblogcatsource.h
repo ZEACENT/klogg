@@ -11,7 +11,6 @@
 #include <QObject>
 #include <QTimer>
 
-#include "capturestore.h"
 #include "livestreamfilesink.h"
 
 #include "adblogcatsessiondata.h"
@@ -80,13 +79,9 @@ public:
         const klogg::livecapture::CaptureDeliveryResult&, std::uint64_t )>;
     void setDeliveryFailedCallback( DeliveryFailedCallback callback );
     bool isInputTerminated() const;
-    // nullopt until real stopped; a value is one bounded persistence turn, not fsync.
-    std::optional<CaptureStore::PersistenceResult> persistForClose( int maxSegments = 32 );
     std::optional<CaptureOutputError> flushOutputForClose();
     static klogg::livecapture::CaptureDeliveryResult mapCaptureOutcome(
         const klogg::LiveStreamFileSink::AppendResult& outcome );
-    static klogg::livecapture::CaptureDeliveryResult mapCaptureOutcome(
-        const CaptureStore::AppendResult& outcome );
     void openTransport( LiveSourceTransport::Generation generation,
                         const LiveSourceTransportConfig& config );
     klogg::livecapture::CaptureDeliveryResult appendTransportBytes(
@@ -100,7 +95,6 @@ Q_SIGNALS:
     void errorOccurred( const QString& error );
     void clearFailed( const QString& error );
     void captureOutputChanged( bool healthy, CaptureOutputError error );
-    void capturePersistenceChanged( bool healthy, CaptureStore::PersistenceFailure error );
 
 private:
     using Generation = LiveSourceTransport::Generation;

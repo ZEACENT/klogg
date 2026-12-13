@@ -28,9 +28,9 @@ LiveLogCloseTransaction::LiveLogCloseTransaction(
     , controller_( controller )
     , source_( source )
     , exportService_( exportService )
-    , mode_( mode )
     , config_( config )
 {
+    Q_UNUSED( mode );
     config_.stopTimeoutMs = std::max( 0, config_.stopTimeoutMs );
     timer_.setParent( this );
     timer_.setSingleShot( true );
@@ -69,16 +69,8 @@ void LiveLogCloseTransaction::retry()
         scheduleAdvance();
         return;
     }
-    stage_ = Stage::Persisting;
-    if ( failureKind == FailureKind::OutputFlush ) {
-        scheduleAdvance();
-        return;
-    }
-    const auto delay = lastPersistence_.has_value()
-                           ? lastPersistence_->retryAfterMs.value_or( 1 )
-                           : qint64{ 1 };
-    scheduleAdvance( static_cast<int>( std::clamp<qint64>(
-        delay, 1, std::numeric_limits<int>::max() ) ) );
+    stage_ = Stage::Flushing;
+    scheduleAdvance();
 }
 
 void LiveLogCloseTransaction::cancel()
@@ -121,8 +113,7 @@ void LiveLogCloseTransaction::advance()
                 stage_ = Stage::AwaitingDecision;
                 lastFailureKind_ = FailureKind::StopTimeout;
                 if ( failureCallback_ ) {
-                    failureCallback_( Failure{ FailureKind::StopTimeout,
-                                               CaptureStore::PersistenceResult{}, std::nullopt } );
+                    failureCallback_( Failure{ FailureKind::StopTimeout, std::nullopt } );
                 }
                 return;
             }
@@ -138,7 +129,7 @@ void LiveLogCloseTransaction::advance()
             }
             job->waitForFinished();
         }
-        stage_ = Stage::Persisting;
+        stage_ = Stage::Flushing;
         advance();
         return;
     case Stage::AwaitingExport:
@@ -149,69 +140,29 @@ void LiveLogCloseTransaction::advance()
             }
             job->waitForFinished();
         }
-        stage_ = Stage::Persisting;
+        stage_ = Stage::Flushing;
         advance();
         return;
-    case Stage::Persisting:
-        if ( mode_ == Mode::Discard ) {
-            const auto outputError = source_.flushOutputForClose();
-            if ( outputError.has_value() ) {
-                stage_ = Stage::AwaitingDecision;
-                lastFailureKind_ = FailureKind::OutputFlush;
-                if ( failureCallback_ ) {
-                    failureCallback_( Failure{ FailureKind::OutputFlush,
-                                               CaptureStore::PersistenceResult{}, outputError } );
-                }
-                return;
-            }
-            finish( Result::ReadyToRemove );
-            return;
-        }
-        persistTurn();
+    case Stage::Flushing:
+        flushAndFinish();
         return;
     }
 }
 
-void LiveLogCloseTransaction::persistTurn()
+void LiveLogCloseTransaction::flushAndFinish()
 {
-    const auto persistence = source_.persistForClose( 32 );
-    if ( !persistence.has_value() ) {
+    if ( !source_.isInputTerminated() ) {
         stage_ = Stage::AwaitingStop;
         stopWait_.restart();
         scheduleAdvance();
         return;
     }
-    lastPersistence_ = persistence;
-    if ( persistence->complete() ) {
-        flushAndFinish();
-        return;
-    }
-    if ( persistence->failure.has_value()
-         || ( persistence->pendingSegments == 0
-              && persistence->pendingPartialBytes > 0 ) ) {
-        stage_ = Stage::AwaitingDecision;
-        lastFailureKind_ = FailureKind::Persistence;
-        if ( failureCallback_ ) {
-            failureCallback_( Failure{ FailureKind::Persistence, *persistence, std::nullopt } );
-        }
-        return;
-    }
-    scheduleAdvance( static_cast<int>( std::clamp<qint64>(
-        persistence->retryAfterMs.value_or( 1 ), 1,
-        std::numeric_limits<int>::max() ) ) );
-}
-
-void LiveLogCloseTransaction::flushAndFinish()
-{
     const auto outputError = source_.flushOutputForClose();
     if ( outputError.has_value() ) {
         stage_ = Stage::AwaitingDecision;
         lastFailureKind_ = FailureKind::OutputFlush;
         if ( failureCallback_ ) {
-            failureCallback_( Failure{ FailureKind::OutputFlush,
-                                       lastPersistence_.value_or(
-                                           CaptureStore::PersistenceResult{} ),
-                                       outputError } );
+            failureCallback_( Failure{ FailureKind::OutputFlush, outputError } );
         }
         return;
     }

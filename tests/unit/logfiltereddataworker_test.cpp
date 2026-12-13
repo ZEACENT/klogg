@@ -92,10 +92,6 @@ public:
     {
         return {};
     }
-    bool isLiveSource() const override
-    {
-        return true;
-    }
 
 protected:
     QString doGetLineString( LineNumber ) const override
@@ -406,7 +402,6 @@ public:
     {
         return version->getLinesRaw( first, count );
     }
-    bool isLiveSource() const override { return live; }
     OptionalLineNumber rowForIdentity( const klogg::LogRowId& identity ) const override
     {
         if ( identity.row < version->lineCount().get()

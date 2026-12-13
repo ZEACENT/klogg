@@ -28,15 +28,14 @@ class LiveLogCloseTransaction final : public QObject {
 public:
     enum class Mode : std::uint8_t { Preserve, Discard };
     enum class Result : std::uint8_t { ReadyToRemove, Cancelled, CloseAnywayPossibleLoss };
-    enum class FailureKind : std::uint8_t { StopTimeout, Persistence, OutputFlush };
+    enum class FailureKind : std::uint8_t { StopTimeout, OutputFlush };
 
     struct Config {
         int stopTimeoutMs = 30'000;
     };
 
     struct Failure {
-        FailureKind kind = FailureKind::Persistence;
-        CaptureStore::PersistenceResult persistence;
+        FailureKind kind = FailureKind::OutputFlush;
         std::optional<CaptureOutputError> outputError;
     };
 
@@ -62,21 +61,19 @@ private:
         Idle,
         AwaitingStop,
         AwaitingExport,
-        Persisting,
+        Flushing,
         AwaitingDecision,
         Finished,
     };
 
     void scheduleAdvance( int delayMs = 1 );
     void advance();
-    void persistTurn();
     void flushAndFinish();
     void finish( Result result );
 
     LiveLogController& controller_;
     AdbLogcatSource& source_;
     LiveLogExportService& exportService_;
-    Mode mode_;
     Config config_;
     QTimer timer_;
     QElapsedTimer stopWait_;
@@ -84,7 +81,6 @@ private:
     FinishedCallback finishedCallback_;
     Stage stage_{ Stage::Idle };
     std::optional<FailureKind> lastFailureKind_;
-    std::optional<CaptureStore::PersistenceResult> lastPersistence_;
 };
 
 } // namespace klogg::livelog

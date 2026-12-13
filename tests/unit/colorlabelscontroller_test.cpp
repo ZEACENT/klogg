@@ -14,10 +14,11 @@
 #include "savedsearches.h"
 #include "searchtoolbar.h"
 #include "reviewtransaction.h"
+#include "livestreamfilesink.h"
+#include "logdata.h"
 #include "logmainview.h"
 #include "overviewwidget.h"
 #include "quickfindpattern.h"
-#include "streaminglogdata.h"
 
 struct ColorLabelCommandViewAccess;
 template <>
@@ -31,7 +32,9 @@ struct AbstractLogView::access_by<ColorLabelCommandViewAccess> {
 namespace {
 struct LabelViews {
     QTemporaryDir directory;
-    StreamingLogData data{ QUuid::createUuid().toString( QUuid::WithoutBraces ), directory.path() };
+    std::shared_ptr<LogData> data = std::make_shared<LogData>();
+    klogg::LiveStreamFileSink sink{ QUuid::createUuid().toString( QUuid::WithoutBraces ), data,
+                                    directory.path() };
     QuickFindPattern pattern;
     QWidget parent;
     OverviewWidget overview{ &parent };
@@ -42,9 +45,9 @@ struct LabelViews {
     LabelViews()
     {
         REQUIRE( directory.isValid() );
-        data.appendUtf8( "Error alpha\nWarning beta\n" );
-        main = std::make_unique<LogMainView>( &data, &pattern, nullptr, &overview, &parent );
-        results = std::make_unique<LogMainView>( &data, &pattern, nullptr, &overview, &parent );
+        sink.appendUtf8( "Error alpha\nWarning beta\n" );
+        main = std::make_unique<LogMainView>( data.get(), &pattern, nullptr, &overview, &parent );
+        results = std::make_unique<LogMainView>( data.get(), &pattern, nullptr, &overview, &parent );
         controller.watchView( main.get() );
         controller.watchView( results.get() );
         main->selectAndDisplayLine( 0_lnum );
@@ -78,7 +81,7 @@ TEST_CASE( "Color-label GUI intents share one tab state without changing selecti
     CHECK( LabelViews::hasLabel( *views.results, 2, QStringLiteral( "Warning beta" ) ) );
     CHECK_FALSE( LabelViews::hasLabel( *views.main, 2, QStringLiteral( "Error alpha" ) ) );
 
-    LogMainView late{ &views.data, &views.pattern, nullptr, &views.overview, &views.parent };
+    LogMainView late{ views.data.get(), &views.pattern, nullptr, &views.overview, &views.parent };
     views.controller.watchView( &late );
     CHECK( LabelViews::hasLabel( late, 2, QStringLiteral( "Warning beta" ) ) );
 
@@ -232,7 +235,7 @@ TEST_CASE( "Label commands skip retired views and seed later projections",
     REQUIRE( views.controller.apply( {
         { Edit::Kind::Set, 3, { QStringLiteral( "prepared" ) }, {} }
     } ) == Result::Applied );
-    LogMainView late{ &views.data, &views.pattern, nullptr, &views.overview, &views.parent };
+    LogMainView late{ views.data.get(), &views.pattern, nullptr, &views.overview, &views.parent };
     views.controller.watchView( &late );
     CHECK( LabelViews::hasLabel( late, 3, QStringLiteral( "prepared" ) ) );
     CHECK( views.controller.apply( {
@@ -250,9 +253,10 @@ TEST_CASE( "File-live and folder tabs expose their existing review control owner
     QTemporaryDir directory;
     REQUIRE( directory.isValid() );
     SavedSearches history;
-    auto data = std::make_shared<StreamingLogData>(
-        QUuid::createUuid().toString( QUuid::WithoutBraces ), directory.path() );
-    data->appendUtf8( "record\n" );
+    auto data = std::make_shared<LogData>();
+    klogg::LiveStreamFileSink sink( QUuid::createUuid().toString( QUuid::WithoutBraces ), data,
+                                    directory.path() );
+    sink.appendUtf8( "record\n" );
     std::unique_ptr<QWidget> host;
     if ( folder ) {
         auto widget = std::make_unique<FolderCrawlerWidget>();
@@ -302,7 +306,7 @@ TEST_CASE( "Review commits publish all view projections including panes opened w
     REQUIRE( transaction.stageLabels( second.controller, {
         { Edit::Kind::Set, 2, { QStringLiteral( "second" ) }, {} }
     } ) == Status::Open );
-    LogMainView late{ &second.data, &second.pattern, nullptr, &second.overview, &second.parent };
+    LogMainView late{ second.data.get(), &second.pattern, nullptr, &second.overview, &second.parent };
     second.controller.watchView( &late );
     CHECK_FALSE( LabelViews::hasLabel( late, 2, QStringLiteral( "second" ) ) );
     int notifications = 0;

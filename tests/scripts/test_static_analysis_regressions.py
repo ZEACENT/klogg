@@ -5,8 +5,8 @@ import unittest
 
 
 ROOT = pathlib.Path(__file__).parents[2]
-CAPTURESTORE_HEADER = ROOT / "src" / "logdata" / "include" / "capturestore.h"
-CAPTURESTORE_SOURCE = ROOT / "src" / "logdata" / "src" / "capturestore.cpp"
+LIVESTREAM_SINK_HEADER = ROOT / "src" / "logdata" / "include" / "livestreamfilesink.h"
+LIVESTREAM_SINK_SOURCE = ROOT / "src" / "logdata" / "src" / "livestreamfilesink.cpp"
 SECURE_CAPTURE_DIRECTORY_SOURCE = (
     ROOT / "src" / "logdata" / "src" / "securecapturedirectory.cpp"
 )
@@ -225,270 +225,6 @@ class StaticAnalysisRegressionTest(unittest.TestCase):
             source.count("WatcherResetGuard stopWatcher{ watcher };"), 2
         )
 
-    def test_capturestore_retries_terminal_gate_timeouts_and_foreign_readers(self):
-        source = CAPTURESTORE_SOURCE.read_text()
-        activation = function_body(source, "std::optional<ActivationResult> activate()")
-        deactivation = function_body(
-            source, "    void deactivate( const QByteArray& activationToken )"
-        )
-        release = function_body(
-            source, "void CaptureStore::CapturePathState::releaseRetiredFile"
-        )
-        retry = function_body(
-            source,
-            "void CaptureStore::CapturePathState::retryRetiredFilesAndReleaseRegistryGateHeld",
-        )
-        cleanup = function_body(
-            source, "void CaptureStore::cleanupCaptureCandidates("
-        )
-        scheduler = function_body(
-            source,
-            "void CaptureStore::CapturePathState::scheduleRetry( bool force )",
-        )
-        retryable = function_body(
-            source,
-            "bool CaptureStore::CapturePathState::hasRetryableMaintenance() const",
-        )
-        directory_removal = function_body(
-            source, "    void removeDirectoryIfRequestedAndEmptyGateHeld()"
-        )
-
-        self.assertIn("QFile::remove( activeMarkerPath() )", activation)
-        self.assertIn("activeStoreTokens_.remove( activationToken )", deactivation)
-        self.assertIn("processMarker_.reset()", deactivation)
-        self.assertIn("scheduleRetry()", deactivation)
-        self.assertIn("scheduleRetry()", release)
-        self.assertIn("hasActiveProcessMarker()", release)
-        self.assertIn("hasActiveProcessMarker()", retry)
-        self.assertIn("directory_.isRemoved()", cleanup)
-        self.assertIn("fileLeases_.value( retired.key() ).expired()", retryable)
-        self.assertIn("activeStoreTokens_.isEmpty()", retryable)
-        self.assertLess(
-            scheduler.index("!state->hasPendingGateRetry()"),
-            scheduler.index("std::this_thread::sleep_for"),
-        )
-        self.assertIn("gateRetryRequestEpoch_.fetch_add", scheduler)
-        self.assertIn("gateRetryCompletedEpoch_.store", scheduler)
-        self.assertIn("CaptureRetryAttemptLimit", scheduler)
-        self.assertIn("CaptureRetryInitialDelay", scheduler)
-        self.assertIn("CaptureRetryMaximumDelay", scheduler)
-        self.assertIn("retryDelay * 2", scheduler)
-        self.assertIn("newRetryRequestArrived", scheduler)
-        self.assertIn("registerCaptureBackgroundThread()", scheduler)
-        self.assertNotIn("QCoreApplication::closingDown()", scheduler)
-        self.assertIn("qAddPostRoutine( stopCaptureBackgroundThreads )", source)
-        self.assertIn("directory_.hasEntries()", directory_removal)
-        self.assertIn("cancelDirectoryDeletionLocked()", directory_removal)
-        self.assertNotIn("hasPendingMaintenance", source)
-        self.assertNotIn("pendingDeactivationTokens_", source)
-
-    def test_capturestore_widens_before_next_index_arithmetic(self):
-        source = CAPTURESTORE_SOURCE.read_text()
-        self.assertNotIn(
-            "static_cast<size_t>( lastLocalLine + 1 )",
-            source,
-        )
-        self.assertIn(
-            "static_cast<size_t>( lastLocalLine ) + 1U",
-            source,
-        )
-
-    def test_capturestore_reinitializes_one_shot_callback_after_move(self):
-        source = CAPTURESTORE_SOURCE.read_text()
-        self.assertRegex(
-            source,
-            re.compile(
-                r"auto callback = std::move\( beforeRawSnapshotCopyCallback \);\s*"
-                r"beforeRawSnapshotCopyCallback = \{\};\s*callback\(\);"
-            ),
-        )
-
-    def test_capturestore_reads_spilled_snapshots_after_unlock(self):
-        source = CAPTURESTORE_SOURCE.read_text()
-        method = source[
-            source.index("SearchableLogData::RawLines CaptureStore::buildRawLines") :
-            source.index("QString CaptureStore::lineAt")
-        ]
-        unlock_position = method.index("// mutex released")
-        file_read_position = method.index(
-            "auto file = read.spilledFile->openForRead()"
-        )
-        self.assertNotIn("openForRead()", method[:unlock_position])
-        self.assertNotIn(
-            "QFile file( read.spilledFile->path() )", method
-        )
-        self.assertIn(
-            "read.spilledFile = segIt->spilledFile;",
-            method[:unlock_position],
-        )
-        self.assertGreater(file_read_position, unlock_position)
-
-    def test_capturestore_reload_reuses_leases_and_maintenance_scans_disk(self):
-        header = CAPTURESTORE_HEADER.read_text()
-        source = CAPTURESTORE_SOURCE.read_text()
-        destructor = function_body(source, "CaptureStore::~CaptureStore")
-        appender = function_body(source, "CaptureStore::AppendResult CaptureStore::appendUtf8")
-        loader = function_body(source, "bool CaptureStore::loadFromDisk")
-        retirement = function_body(source, "CaptureStore::retireCaptureFiles()")
-        trim = function_body(source, "CaptureStore::TrimResult CaptureStore::trimToLimits")
-        id_capacity = function_body(
-            source, "void CaptureStore::ensureSegmentIdsAvailable"
-        )
-        clear = function_body(source, "void CaptureStore::clear")
-        delete_files = function_body(
-            source, "void CaptureStore::deleteCaptureFiles"
-        )
-
-        self.assertIn(
-            "std::shared_ptr<CapturePathState> capturePathState_;", header
-        )
-        self.assertIn("std::deque<qint64> reservedSegmentIds_;", header)
-        self.assertIn("struct CaptureStore::CapturePathState", source)
-        self.assertIn(
-            "QHash<QString, std::weak_ptr<SpilledSegmentFile>> fileLeases_;",
-            source,
-        )
-        self.assertIn("std::atomic<qint64> nextSegmentId", source)
-        self.assertIn("compare_exchange_weak", source)
-        self.assertNotIn("nextSegmentId_ = 0", loader)
-        self.assertIn("capturePathState_->mutex_", loader)
-        self.assertRegex(
-            loader,
-            re.compile(
-                r"std::sort\(\s*segmentFiles\.begin\(\),\s*"
-                r"segmentFiles\.end\(\),"
-            ),
-        )
-        self.assertIn("scanSegment( segment )", loader)
-        self.assertIn(
-            "spilledFile->retire( capturePathActivationToken_ );",
-            retirement,
-        )
-        self.assertIn("retiredLeases.push_back", retirement)
-        self.assertIn("inheritedCaptureFiles_", retirement)
-        self.assertIn("struct ActivationResult", source)
-        self.assertIn("std::optional<ActivationResult> activate()", source)
-        self.assertIn("localProcessGeneration_", source)
-        self.assertIn("CaptureProcessFileOwnership", source)
-        self.assertIn("processFileOwnership_", source)
-        self.assertIn("ownedFiles", source)
-        self.assertNotIn("ownedFilePaths", source)
-        self.assertIn("trackedFileKey", source)
-        self.assertIn("struct TrackedFile", source)
-        self.assertIn("pendingRetirementFiles_", source)
-        self.assertIn("retiredFiles_", source)
-        self.assertNotIn("pendingRetirementIdentities_", source)
-        self.assertNotIn("retiredFileIdentities_", source)
-        self.assertIn("registerCreatedFile", source)
-        self.assertIn("transferCreatedFile", source)
-        self.assertIn("tryRetireOwnedFile", source)
-        self.assertNotIn("ownedFiles", loader)
-        self.assertNotIn("snapshotInheritedCaptureFiles", source)
-        self.assertNotIn("relocateRetiredFilesForReplacement", source)
-        self.assertIn("QLockFile", source)
-        self.assertIn("hasActiveProcessMarker", source)
-        self.assertIn("retryRetiredFilesAndReleaseRegistry", source)
-        self.assertIn("capturePathForId", source)
-        self.assertIn("entry.isSymLink()", source)
-        self.assertIn("SecureCaptureDirectory directory_", source)
-        self.assertIn("directory_.createTemporaryFile", source)
-        self.assertIn("directory_.publishTemporaryFile", source)
-        self.assertIn("directory_.removeRecursively()", source)
-        self.assertIn("directory.identityKey()", source)
-        self.assertIn("registryKey_", source)
-        self.assertIn("registrySlotEpoch_", source)
-        self.assertIn("captureCoordinationRoot", source)
-        self.assertIn("captureCoordinationStem( registryKey_ )", source)
-        self.assertIn("terminallyRemoved_", source)
-        self.assertIn("retainedRegistryKeys", source)
-        self.assertIn("finalizeRemovedGenerationGateHeldLocked", source)
-        self.assertIn("directoryDeletionGeneration_", source)
-        self.assertIn("directoryDeletionRequesterToken_", source)
-        self.assertIn("activeStoreTokens_", source)
-        self.assertIn("pendingRetirementRequesters_", source)
-        self.assertIn("RetireResult::Deferred", source)
-        self.assertIn("notifyOnRelease_", source)
-        self.assertIn("retiredFiles_", source)
-        self.assertIn("pendingRetirementFiles_", source)
-        self.assertIn("fileIdentity", source)
-        self.assertIn("identity_", source)
-        self.assertIn("promotePendingRetirementsLocked", source)
-        self.assertNotIn("pendingDeactivationTokens_", source)
-        self.assertNotIn("applyPendingDeactivationsLocked", source)
-        self.assertNotIn(
-            "activeStoreTokens_.remove( activationToken ) > 0", source
-        )
-        self.assertIn("processMarker_.reset();", source)
-        self.assertIn("removeProcessGeneration();", source)
-        self.assertNotIn("lockUntilAcquired", source)
-        self.assertIn("removeDirectoryIfRequestedAndEmptyGateHeld", source)
-        self.assertIn("retryRetiredFilesAndReleaseRegistryGateHeld", source)
-        self.assertIn(
-            "processGeneration() != directoryDeletionGeneration_", source
-        )
-        self.assertIn("ownedFiles.insert( fileName, fileIdentity )", source)
-        self.assertNotIn("rebindOrCreate", source)
-        self.assertNotIn("pathRegistry.entries[ path ]", source)
-        self.assertNotIn("QTemporaryFile temporaryFile", source)
-        self.assertNotIn("QFile::rename( temporaryPath, segment.filePath )", source)
-        self.assertIn("catch ( const std::exception& error )", destructor)
-        self.assertNotIn(
-            "retryRetiredFilesAndReleaseRegistry();", destructor
-        )
-        self.assertNotIn(
-            "retryRetiredFilesAndReleaseRegistry();", delete_files
-        )
-        self.assertLess(
-            appender.index("ensureSegmentIdsAvailable"),
-            appender.index("persistBufferedSegmentsOnDestroy_ = true"),
-        )
-        self.assertIn("requiredIds > alreadyReserved", id_capacity)
-        self.assertIn("capturePathState_->reserveSegmentIds", id_capacity)
-        self.assertIn("while ( !segments_.empty() )", trim)
-        self.assertIn("preserveTailDuringTrim_ || !needsNewSegment()", trim)
-        self.assertIn("retireCaptureFiles()", clear)
-        self.assertIn("retireCaptureFiles()", delete_files)
-        for method in ( clear, trim, delete_files ):
-            self.assertNotIn("capturePathState_->mutex_", method)
-            self.assertIn("retiredLeases", method)
-
-    def test_marker_scan_rechecks_incoherent_record_before_removal(self):
-        source = CAPTURESTORE_SOURCE.read_text()
-        marker_scan = function_body(source, "bool hasActiveProcessMarker")
-
-        # QLockFile creates the marker O_EXCL and writes the pid record in a
-        # separate step, so a live sibling can briefly own a marker whose
-        # record is unreadable or names another pid. The scan must re-read
-        # the record through a bounded grace window before removing; only a
-        # marker that stays incoherent is treated as abandoned. Removing on
-        # first sight orphans a mid-creation sibling, while keeping it
-        # unconditionally lets pid-reuse leftovers block cleanup forever
-        # (pinned by the unlocked-foreign-pid unit tests).
-        self.assertIn("lockInfoAvailable", marker_scan)
-        grace = marker_scan.index("MarkerRecordGraceMs")
-        self.assertIn("getLockInfo", marker_scan[grace:])
-        self.assertLess(grace, marker_scan.index("QFile::remove", grace))
-
-    def test_async_capture_cleanup_collects_and_handles_failures_off_thread(self):
-        source = CAPTURESTORE_SOURCE.read_text()
-        scheduler = function_body(
-            source, "void CaptureStore::scheduleCleanupUnusedCaptures("
-        )
-
-        self.assertLess(
-            scheduler.index("std::thread"),
-            scheduler.index("collectUnusedCaptureCandidates"),
-        )
-        self.assertGreaterEqual(
-            scheduler.count("catch ( const std::exception& error )"), 2
-        )
-        self.assertGreaterEqual(scheduler.count("catch ( ... )"), 2)
-        self.assertIn("registerCaptureBackgroundThread()", scheduler)
-        self.assertIn("CaptureBackgroundThreadRegistration registration", scheduler)
-        self.assertIn("captureBackgroundThreadsStopping()", scheduler)
-        self.assertIn("rootPath, 0, shouldStop", scheduler)
-        self.assertIn("preserveModifiedAfter, {}, 0,", scheduler)
-
     def test_capture_child_observations_cover_pre_application_startup(self):
         main = function_body(UNIT_TEST_MAIN.read_text(), "int main(")
         ordered = (
@@ -503,85 +239,6 @@ class StaticAnalysisRegressionTest(unittest.TestCase):
             self.assertIn(statement, main)
         self.assertEqual([main.index(statement) for statement in ordered],
                          sorted(main.index(statement) for statement in ordered))
-
-    def test_capture_child_observations_do_not_gate_the_handshake(self):
-        source = (ROOT / "tests/unit/capturestore_test.cpp").read_text()
-        child = function_body(source, 'TEST_CASE( "CaptureStore child holds active process marker" )')
-        ordered = (
-            "recordCaptureChildPhase( CaptureChildPhase::BeforeStore );",
-            "CaptureStore store( captureId, rootPath );",
-            "recordCaptureChildPhase( CaptureChildPhase::StoreReady );",
-            "recordCaptureChildPhase( CaptureChildPhase::ReadyPublishBegin );",
-            "QSaveFile readyFile( readyPath );",
-            "recordCaptureChildPhase( CaptureChildPhase::ReadyCommitBegin );",
-            "REQUIRE( readyFile.commit() );",
-            "recordCaptureChildPhase( CaptureChildPhase::ReadyCommitted );",
-            "REQUIRE( waitForFile( releasePath ) );",
-        )
-        for statement in ordered:
-            self.assertIn(statement, child)
-        self.assertEqual([child.index(statement) for statement in ordered],
-                         sorted(child.index(statement) for statement in ordered))
-        startup = function_body(source, "bool startAndWaitUntilReady(")
-        self.assertIn("waitForStarted( -1 )", startup)
-        self.assertIn("readyContents_ = waitForChildPublishedContent( readyPath_, process_ );", startup)
-        self.assertIn('waitUntilMarkerRecordCoherent() || failStartup( "marker-coherence" )', startup)
-        release = function_body(source, "bool releaseAndWait(")
-        for body in (startup, release):
-            self.assertNotIn("captureChildPhaseSnapshot", body)
-            self.assertNotIn("KLOGG_CAPTURESTORE_CHILD_PHASES", body)
-        failure = function_body(source, "bool failStartup(")
-        self.assertIn("captureChildPhaseSnapshot", failure)
-        self.assertIn("bounded( startupDiagnostic_, 16384 )", failure)
-        self.assertIn("catch ( ... )", failure)
-        self.assertTrue(failure.rstrip().endswith("return false;\n    }"))
-
-    def test_capture_child_process_observers_precede_start_and_preserve_primary(self):
-        source = (ROOT / "tests/unit/capturestore_test.cpp").read_text()
-        constructor = function_body(source, "ActiveCaptureChild(")
-        for signal in ("stateChanged", "errorOccurred", "started", "finished"):
-            self.assertIn("&QProcess::" + signal, constructor)
-        self.assertIn("qOverload<int, QProcess::ExitStatus>", constructor)
-        self.assertIn("&observationContext_", constructor)
-        self.assertIn("noexcept", constructor)
-        self.assertIn("catch ( ... )", constructor)
-        failure = function_body(source, "bool failStartup(")
-        self.assertLess(
-            failure.index("klogg::testing::ProcessSnapshot::take( process_ )"),
-            failure.index("waitForReadyRead( 0 )"),
-        )
-        self.assertIn("processObservation_.finishedObserved()", failure)
-        self.assertNotIn("started_ &&", failure)
-        fields = source[source.index("QProcess process_;", source.index("class ActiveCaptureChild")):]
-        self.assertLess(fields.index("CaptureChildProcessObservation processObservation_;"),
-                        fields.index("QObject observationContext_;"))
-
-    def test_capture_child_cleanup_reports_original_operation_results(self):
-        source = (ROOT / "tests/unit/capturestore_test.cpp").read_text()
-        cleanup = function_body(source, "~ActiveCaptureChild(")
-        ordered = (
-            "cleanup.releasePublished = createSignalFile( releasePath_ );",
-            "cleanup.initialState = process_.state();",
-            "cleanup.releaseWait = process_.waitForFinished( 5000 );",
-            "cleanup.killAttempted = true;",
-            "process_.kill();",
-            "cleanup.killWait = process_.waitForFinished( 5000 );",
-            "cleanup.finalState = process_.state();",
-            "cleanup.finalReportedPid = process_.processId();",
-            "cleanup.diagnostic()",
-        )
-        for statement in ordered:
-            self.assertIn(statement, cleanup)
-        self.assertEqual([cleanup.index(statement) for statement in ordered],
-                         sorted(cleanup.index(statement) for statement in ordered))
-        self.assertEqual(cleanup.count("waitForFinished( 5000 )"), 2)
-        self.assertEqual(cleanup.count("process_.kill();"), 1)
-        self.assertIn("if ( cleanup.initialState != QProcess::NotRunning )", cleanup)
-        self.assertIn("if ( !*cleanup.releaseWait )", cleanup)
-        self.assertIn("catch ( ... )", cleanup)
-        release = function_body(source, "bool releaseAndWait(")
-        self.assertIn("createSignalFile( releasePath_ ) && process_.waitForFinished( -1 )",
-                      release)
 
     def test_failed_clear_wait_reports_facts_without_changing_its_budget(self):
         source = (ROOT / "tests/unit/live_source_transport_contract_test.cpp").read_text()
@@ -606,13 +263,12 @@ class StaticAnalysisRegressionTest(unittest.TestCase):
             self.assertNotIn(probe, snapshot)
 
     def test_capture_background_workers_stop_before_qt_teardown(self):
-        header = CAPTURESTORE_HEADER.read_text()
-        source = CAPTURESTORE_SOURCE.read_text()
+        header = LIVESTREAM_SINK_HEADER.read_text()
+        source = LIVESTREAM_SINK_SOURCE.read_text()
 
         self.assertIn("static void shutdownBackgroundWorkers();", header)
-        self.assertIn("std::condition_variable stopped;", source)
-        self.assertIn("tracker.stopped.wait", source)
-        self.assertIn("stopCaptureBackgroundThreads();", source)
+        self.assertIn("cleanupShuttingDown().store( true )", source)
+        self.assertIn("worker.join();", source)
         for entry_point in (APP_MAIN, UNIT_TEST_MAIN, UI_TEST_MAIN):
             self.assertIn(
                 "LiveStreamFileSink::shutdownBackgroundWorkers();",
@@ -620,8 +276,8 @@ class StaticAnalysisRegressionTest(unittest.TestCase):
             )
 
     def test_live_capture_ids_are_validated_and_fail_closed(self):
-        header = CAPTURESTORE_HEADER.read_text()
-        capture_source = CAPTURESTORE_SOURCE.read_text()
+        header = LIVESTREAM_SINK_HEADER.read_text()
+        sink_source = LIVESTREAM_SINK_SOURCE.read_text()
         adb_session_data = ADB_LOGCAT_SESSION_DATA_SOURCE.read_text()
         session_source = SESSION_SOURCE.read_text()
 
@@ -630,12 +286,11 @@ class StaticAnalysisRegressionTest(unittest.TestCase):
             header,
         )
         validator = function_body(
-            capture_source, "bool CaptureStore::isValidCaptureId"
+            sink_source, "bool LiveStreamFileSink::isValidCaptureId"
         )
-        self.assertIn("isSafeCaptureId", validator)
-        path_builder = function_body(capture_source, "QString capturePathForId")
-        self.assertIn("std::invalid_argument", path_builder)
-        self.assertIn("QFileInfo( capturePath ).isSymLink()", path_builder)
+        self.assertIn("reservedDeviceNames", validator)
+        ctor = function_body(sink_source, "LiveStreamFileSink::LiveStreamFileSink")
+        self.assertIn("std::invalid_argument", ctor)
 
         validity = function_body(
             adb_session_data, "bool AdbLogcatSessionData::isValid"
@@ -687,24 +342,6 @@ class StaticAnalysisRegressionTest(unittest.TestCase):
             open_object.index("nt::StatusFileIsADirectory"),
             open_object.index("nt::FileDirectoryFile"),
         )
-
-    def test_capture_cleanup_ignores_marker_application_name(self):
-        source = CAPTURESTORE_SOURCE.read_text()
-        marker_check = function_body(source, "bool hasActiveProcessMarker() const")
-
-        # A live foreign process marker must be honored regardless of the
-        # application name recorded in it: renamed executables and compatible
-        # builds write different names into the same locked marker, and the
-        # marker's name line is the OS process name (Qt 6 QLockFile uses
-        # processNameByPid, not QCoreApplication::applicationName()), so it
-        # cannot be customized in-process. The ownership decision may only
-        # use lock coherence and pid liveness; comparing the recorded
-        # application name would delete captures a live process still owns.
-        self.assertIn("getLockInfo(", marker_check)
-        self.assertNotIn("applicationName ==", marker_check)
-        self.assertNotIn("applicationName !=", marker_check)
-        self.assertNotIn("applicationName.contains", marker_check)
-        self.assertNotIn("applicationName.startsWith", marker_check)
 
     def test_windows_creation_and_enumeration_do_not_reopen_handles(self):
         source = SECURE_CAPTURE_DIRECTORY_SOURCE.read_text()

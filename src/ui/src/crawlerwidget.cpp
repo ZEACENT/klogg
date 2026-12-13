@@ -645,7 +645,7 @@ void CrawlerWidget::doSetViewContext( const QString& view_context )
     searchRefreshChangedHandler( context.autoRefresh() );
 
     const auto& config = Configuration::get();
-    const auto allowFollow = logData_ && ( logData_->isLiveSource() || config.anyFileWatchEnabled() );
+    const auto allowFollow = followAllowedWithoutFileWatch_ || config.anyFileWatchEnabled();
     Q_EMIT followSet( context.followFile() && allowFollow );
 
     const auto savedMarks = context.marks();
@@ -849,7 +849,7 @@ void CrawlerWidget::updateSearchStatus( LogFilteredData* source, LinesCount nbMa
     }
 
     const auto progressText
-        = logData_->isLiveSource() && remaining > 0
+        = followAllowedWithoutFileWatch_ && remaining > 0
               ? tr( "Search in progress — %1 lines pending..." ).arg( QString::number( remaining ) )
               : tr( "Search in progress (%1 %)..." ).arg( QString::number( progress ) );
     searchInfoLine_->setText(
@@ -993,11 +993,31 @@ QFont CrawlerWidget::configuredViewFont() const
     return font;
 }
 
+void CrawlerWidget::setFollowAllowedWithoutFileWatch( bool allowed )
+{
+    if ( followAllowedWithoutFileWatch_ == allowed ) {
+        return;
+    }
+    followAllowedWithoutFileWatch_ = allowed;
+    const bool isFollowModeAllowed = followAllowedWithoutFileWatch_
+                                     || Configuration::get().anyFileWatchEnabled();
+    if ( logMainView_ ) {
+        logMainView_->allowFollowMode( isFollowModeAllowed );
+    }
+    if ( tabbedFilteredView_ ) {
+        for ( auto i = 0; i < tabbedFilteredView_->count(); ++i ) {
+            if ( auto* fv = qobject_cast<FilteredView*>( tabbedFilteredView_->widget( i ) ) ) {
+                fv->allowFollowMode( isFollowModeAllowed );
+            }
+        }
+    }
+}
+
 void CrawlerWidget::configureFilteredView( FilteredView* view ) const
 {
     const auto& config = Configuration::get();
     view->setLineNumbersVisible( config.filteredLineNumbersVisible() );
-    view->allowFollowMode( logData_ && ( logData_->isLiveSource() || config.anyFileWatchEnabled() ) );
+    view->allowFollowMode( followAllowedWithoutFileWatch_ || config.anyFileWatchEnabled() );
     view->updateFont( configuredViewFont() );
     if ( logMainView_ && view->isFollowEnabled() != logMainView_->isFollowEnabled() ) {
         view->followSet( logMainView_->isFollowEnabled() );
@@ -1025,7 +1045,8 @@ void CrawlerWidget::applyConfiguration()
 
     logMainView_->setLineNumbersVisible( config.mainLineNumbersVisible() );
 
-    const auto isFollowModeAllowed = logData_ && ( logData_->isLiveSource() || config.anyFileWatchEnabled() );
+    const auto isFollowModeAllowed
+        = followAllowedWithoutFileWatch_ || config.anyFileWatchEnabled();
     logMainView_->allowFollowMode( isFollowModeAllowed );
     overview_.setVisible( config.isOverviewVisible() );
     logMainView_->refreshOverview();

@@ -40,7 +40,6 @@
 #include <sys/resource.h>
 #endif
 
-#include <capturestore.h>
 #include <configuration.h>
 #include <filewatcher.h>
 #include <livestreamfilesink.h>
@@ -153,7 +152,7 @@ namespace {
 // completion can post Qt events, and deferred deletion can enqueue FileWatcher
 // removals. Two quiet passes prevent that chain from spilling into the next test.
 //
-// CaptureStore is deliberately NOT drained here: its cleanup runs on its own
+// LiveStreamFileSink is deliberately NOT drained here: its cleanup runs on its own
 // std::thread set whose shutdown flag has no re-arm path, so it can only be
 // stopped once, at process exit (see shutdownBackgroundWorkers below).
 class ThreadDrainListener : public Catch::TestEventListenerBase {
@@ -311,6 +310,5 @@ int main( int argc, char* argv[] )
 
     runner.process();
     klogg::LiveStreamFileSink::shutdownBackgroundWorkers();
-    CaptureStore::shutdownBackgroundWorkers();
     return runner.result();
 }
