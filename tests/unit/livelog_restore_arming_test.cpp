@@ -63,10 +63,21 @@
 #include "livelogsession.h"
 #include "livesourcetransport.h"
 #include "livestate.h"
+#include "livestreamfilesink.h"
+#include "logdata.h"
 #include "session.h"
 #include "sessioninfo.h"
-#include "streaminglogdata.h"
 #include "viewinterface.h"
+
+namespace klogg {
+struct LiveStreamFileSinkTestAccess {
+    static void failNextAppend( LiveStreamFileSink& sink,
+                                LiveStreamFileSink::CaptureFailure failure )
+    {
+        sink.failNextAppendForTesting_ = failure;
+    }
+};
+} // namespace klogg
 
 namespace {
 
@@ -618,32 +629,20 @@ TEST_CASE( "Real source effects settle capture rejection through the session con
     auto* controller = appSession->getLiveLogController( opened.front().second );
     auto* view = dynamic_cast<NullView*>( opened.front().second );
     REQUIRE( view != nullptr );
-    auto data = std::dynamic_pointer_cast<StreamingLogData>( view->data() );
+    auto data = std::dynamic_pointer_cast<LogData>( view->data() );
     REQUIRE( data != nullptr );
-    CaptureStore::Limits limits;
-    limits.segmentTargetBytes = 1;
-    data->setCaptureLimits( limits );
+    auto sink = source->liveSink();
+    REQUIRE( sink != nullptr );
     REQUIRE( source->reconnectSource() );
     const auto generation = controller->snapshot().generation;
     auto* transport = factory.createdTransports.back();
     transport->publishState( generation, LiveSourceTransport::State::Connected );
     transport->publishBytes( generation, QByteArrayLiteral( "accepted\n" ) );
     REQUIRE( controller->spec().integrity.acceptedBytes == 9u );
-    QByteArray rejected = QByteArrayLiteral( "rejected\n" );
-    QString replacedCapturePath;
-    QString heldCapturePath;
-    if ( capacity ) {
-        limits.memoryBudgetBytes = 1;
-        limits.ingressBudgetBytes = 1;
-        data->setCaptureLimits( limits );
-        rejected = QByteArray( 1024, 'x' );
-    }
-    else {
-        replacedCapturePath = data->capturePath();
-        heldCapturePath = replacedCapturePath + QStringLiteral( "-held" );
-        REQUIRE( QDir{}.rename( replacedCapturePath, heldCapturePath ) );
-        REQUIRE( QDir{}.mkpath( replacedCapturePath ) );
-    }
+    QByteArray rejected = capacity ? QByteArray( 1024, 'x' ) : QByteArrayLiteral( "rejected\n" );
+    klogg::LiveStreamFileSinkTestAccess::failNextAppend(
+        *sink, capacity ? klogg::LiveStreamFileSink::CaptureFailure::Write
+                        : klogg::LiveStreamFileSink::CaptureFailure::Directory );
     CHECK_NOTHROW( transport->publishBytes( generation, rejected ) );
     CHECK( controller->snapshot().source.status == live::SourceStatus::Failed );
     REQUIRE( controller->snapshot().source.failure.has_value() );
@@ -656,11 +655,6 @@ TEST_CASE( "Real source effects settle capture rejection through the session con
     controller->deviceAvailable( controller->snapshot().generation );
     CHECK( factory.totalStarts() == 1u );
     closeAndDeleteViews( *appSession, opened );
-    if ( !capacity ) {
-        data.reset();
-        REQUIRE( QDir{ replacedCapturePath }.removeRecursively() );
-        REQUIRE( QDir{}.rename( heldCapturePath, replacedCapturePath ) );
-    }
 }
 
 TEST_CASE( "Session stop waits for authoritative stopped after transport Disconnected",
@@ -1278,13 +1272,17 @@ TEST_CASE( "restored output binding applies rolling limits before opening the fi
     REQUIRE( opened.size() == 1 );
     auto* const view = dynamic_cast<NullView*>( opened.front().second );
     REQUIRE( view != nullptr );
-    auto logData = std::dynamic_pointer_cast<StreamingLogData>( view->data() );
+    auto* const source = appSession->getAdbLogcatSource( opened.front().second );
+    REQUIRE( source != nullptr );
+    auto sink = source->liveSink();
+    REQUIRE( sink != nullptr );
+    auto logData = std::dynamic_pointer_cast<LogData>( view->data() );
     REQUIRE( logData != nullptr );
 
     for ( int line = 0; line < 10; ++line ) {
-        logData->appendUtf8( QByteArrayLiteral( "0123456789\n" ) );
+        sink->appendUtf8( QByteArrayLiteral( "0123456789\n" ) );
     }
-    logData->finishInput();
+    sink->finishInput();
 
     CHECK( QFile::exists( spec.boundOutputFile + QStringLiteral( ".0" ) ) );
     closeAndDeleteViews( *appSession, opened );

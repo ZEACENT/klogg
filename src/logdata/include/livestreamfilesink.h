@@ -31,15 +31,16 @@
 #include <QByteArray>
 #include <QObject>
 #include <QRegularExpression>
+#include <QSet>
 #include <QString>
 #include <QTimer>
 
 #include "indexedcontent.h"
 #include "linetypes.h"
+#include "livestreamtypes.h"
 #include "logdata.h"
 #include "platform/platform_files.h"
 #include "rollingfilemanager.h"
-#include "streaminglogdata.h"
 
 class QSaveFile;
 class SecureCaptureDirectory;
@@ -67,17 +68,24 @@ class LiveStreamFileSink : public QObject {
     Q_OBJECT
 
   public:
-    enum class OutputError : std::uint8_t {
-        Open,
+    enum class AppendDisposition : std::uint8_t {
+        Complete,
+        RejectedUnchanged,
+        PartialKnown,
+        PartialUnknown,
+    };
+
+    enum class CaptureFailure : std::uint8_t {
         Write,
-        Flush,
-        Reopen,
+        Directory,
+        Unexpected,
     };
 
     enum class ExportFailure : std::uint8_t {
         Busy,
         Cancelled,
         TailOverflow,
+        PartialUnknown,
         SnapshotRead,
         Write,
         Publish,
@@ -86,11 +94,13 @@ class LiveStreamFileSink : public QObject {
     };
 
     struct AppendResult {
+        AppendDisposition disposition = AppendDisposition::Complete;
         qint64 acceptedBytes = 0;
         qint64 committedBytes = 0;
         LinesCount committedLines = 0_lcount;
-        qint64 outputBytes = 0;
-        std::optional<OutputError> outputFailure;
+        std::optional<qint64> outputBytes = qint64{ 0 };
+        std::optional<CaptureFailure> failure;
+        std::optional<CaptureOutputError> outputFailure;
         bool rotated = false;
         bool notificationFailed = false;
     };
@@ -129,6 +139,9 @@ class LiveStreamFileSink : public QObject {
 
     static bool isValidCaptureId( const QString& captureId );
     static QString defaultRootPath();
+    static void cleanupUnusedCapturesAsync( const QSet<QString>& retainedCaptureIds,
+                                            const QString& captureRoot = {} );
+    static void shutdownBackgroundWorkers();
 
     LiveStreamFileSink( QString captureId, std::shared_ptr<LogData> logData,
                         QString captureRoot = {}, QObject* parent = nullptr );
@@ -152,8 +165,8 @@ class LiveStreamFileSink : public QObject {
     QString boundOutputFile() const;
     LiveLogSaveAnsiMode outputAnsiMode() const;
     bool hasActiveOutputBinding( const QString& outputPath, LiveLogSaveAnsiMode ansiMode ) const;
-    std::optional<OutputError> outputError() const;
-    std::optional<OutputError> flushOutputForClose();
+    std::optional<CaptureOutputError> outputError() const;
+    std::optional<CaptureOutputError> flushOutputForClose();
 
     // Async atomic Save Live Log As cutover API.
     std::optional<ExportCandidate> beginOutputExport( LiveLogSaveAnsiMode ansiMode,
@@ -183,9 +196,10 @@ class LiveStreamFileSink : public QObject {
     void deleteCaptureFiles();
 
   Q_SIGNALS:
-    void outputHealthChanged( bool healthy, klogg::LiveStreamFileSink::OutputError error );
+    void outputHealthChanged( bool healthy, CaptureOutputError error );
 
   private:
+    friend struct LiveStreamFileSinkTestAccess;
     struct PendingExport {
         std::uint64_t id = 0;
         std::uint64_t firstTailSequence = 0;
@@ -205,12 +219,12 @@ class LiveStreamFileSink : public QObject {
     bool isBoundInStripMode() const;
     bool isOutputActive() const;
     void journalExportBytes( const QByteArray& bytes );
-    std::optional<OutputError> writeStrippedMirrorBytes( const QByteArray& bytes,
-                                                         bool flushTrailingPartial,
-                                                         qint64& outputBytesWritten );
+    std::optional<CaptureOutputError> writeStrippedMirrorBytes( const QByteArray& bytes,
+                                                                bool flushTrailingPartial,
+                                                                qint64& outputBytesWritten );
     bool recreateDeletedPreserveOutput();
     bool recreateDeletedStripOutput();
-    void reportOutputError( OutputError error );
+    void reportOutputError( CaptureOutputError error );
     void clearOutputError();
     void startFlushTimer();
     void stopFlushTimer();
@@ -240,7 +254,9 @@ class LiveStreamFileSink : public QObject {
     int rollingBackupCount_ = 0;
 
     QByteArray stripPartialLine_;
-    std::optional<OutputError> lastOutputError_;
+    std::optional<CaptureOutputError> lastOutputError_;
+    std::optional<CaptureOutputError> closeFlushErrorForTesting_;
+    std::optional<CaptureFailure> failNextAppendForTesting_;
 
     std::uint64_t nextExportId_ = 1;
     std::uint64_t nextExportSequence_ = 1;

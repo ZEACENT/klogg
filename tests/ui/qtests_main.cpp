@@ -43,6 +43,7 @@
 #include <capturestore.h>
 #include <configuration.h>
 #include <filewatcher.h>
+#include <livestreamfilesink.h>
 #include <highlighterset.h>
 #include <linetypes.h>
 #include <persistentinfo.h>
@@ -309,6 +310,7 @@ int main( int argc, char* argv[] )
     TestRunner runner( argc, argv );
 
     runner.process();
+    klogg::LiveStreamFileSink::shutdownBackgroundWorkers();
     CaptureStore::shutdownBackgroundWorkers();
     return runner.result();
 }

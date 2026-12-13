@@ -56,9 +56,9 @@
 
 #include "adblogcatsource.h"
 #include "configuration.h"
+#include "livestreamfilesink.h"
 #include "logdata.h"
 #include "logfiltereddata.h"
-#include "streaminglogdata.h"
 
 #include "crawlerwidget.h"
 #include "infoline.h"
@@ -2367,16 +2367,20 @@ SCENARIO( "Live source search auto-refresh is throttled", "[ui][live]" )
     AdbLogcatSessionData adbSession;
     adbSession.captureId = QUuid::createUuid().toString( QUuid::WithoutBraces );
 
-    // Create CrawlerWidget backed by StreamingLogData (startConnected=false, no real ADB)
+    // Create CrawlerWidget backed by LogData + LiveStreamFileSink (startConnected=false, no real ADB)
     CrawlerWidgetVisitor visitor;
     visitor.crawler.reset( static_cast<CrawlerWidget*>(
         session.openAdbLogcat( adbSession, []() { return new CrawlerWidget(); }, false ) ) );
 
     waitUiState( [ & ]() { return visitor.isLoadingFinished(); } );
 
-    auto* logData = dynamic_cast<StreamingLogData*>( visitor.rawLogData() );
+    auto* logData = dynamic_cast<LogData*>( visitor.rawLogData() );
     REQUIRE( logData != nullptr );
     REQUIRE( logData->isLiveSource() );
+    auto* adbSource = session.getAdbLogcatSource( visitor.crawler.get() );
+    REQUIRE( adbSource != nullptr );
+    auto liveSink = adbSource->liveSink();
+    REQUIRE( liveSink != nullptr );
 
     // Seed initial data so the search has a meaningful index
     QByteArray seedData;
@@ -2384,7 +2388,7 @@ SCENARIO( "Live source search auto-refresh is throttled", "[ui][live]" )
         seedData.append(
             QStringLiteral( "seed log line %1\n" ).arg( i, 6, 10, QChar( '0' ) ).toUtf8() );
     }
-    logData->appendUtf8( seedData );
+    liveSink->appendUtf8( seedData );
     QTest::qWait( 200 );
 
     // Start a search with auto-refresh
@@ -2412,7 +2416,7 @@ SCENARIO( "Live source search auto-refresh is throttled", "[ui][live]" )
                                   .arg( j )
                                   .toUtf8() );
             }
-            logData->appendUtf8( batch );
+            liveSink->appendUtf8( batch );
             batchCount++;
             QTest::qWait( 5 );
         }
@@ -4641,10 +4645,14 @@ TEST_CASE( "Live crawler match selection is a snapshot and clear retires it",
     REQUIRE( visitor.crawler != nullptr );
     REQUIRE( waitUiState( [ & ] { return visitor.isLoadingFinished(); } ) );
     visitor.crawler->show();
-    auto* const source = dynamic_cast<StreamingLogData*>( visitor.rawLogData() );
+    auto* const source = dynamic_cast<LogData*>( visitor.rawLogData() );
     REQUIRE( source != nullptr );
+    auto* const adbSource = session.getAdbLogcatSource( visitor.crawler.get() );
+    REQUIRE( adbSource != nullptr );
+    auto liveSink = adbSource->liveSink();
+    REQUIRE( liveSink != nullptr );
     SafeQSignalSpy loaded( source, &SearchableLogData::loadingFinished );
-    source->appendUtf8( "ERROR first\ncontext\nERROR second\n" );
+    liveSink->appendUtf8( "ERROR first\ncontext\nERROR second\n" );
     REQUIRE( loaded.safeWait( 5000 ) );
     visitor.replaceSearch( QStringLiteral( "ERROR" ) );
     REQUIRE( waitUiState( [ & ] { return visitor.crawler->canSelectAllMatches(); } ) );
@@ -4667,10 +4675,10 @@ TEST_CASE( "Live crawler match selection is a snapshot and clear retires it",
     REQUIRE( QString{ snapshot }.replace( "\r\n", "\n" ) == QStringLiteral( "ERROR\nERROR" ) );
 
     SafeQSignalSpy appended( source, &SearchableLogData::loadingFinished );
-    source->appendUtf8( "ERROR later\n" );
+    liveSink->appendUtf8( "ERROR later\n" );
     REQUIRE( appended.safeWait( 5000 ) );
     REQUIRE( visitor.filteredViewSelectedText() == snapshot );
-    source->clearCapture();
+    liveSink->clear();
     REQUIRE( visitor.filteredViewSelectedText().isEmpty() );
     REQUIRE_FALSE( visitor.crawler->canSelectAllMatches() );
 }
@@ -5324,4 +5332,52 @@ TEST_CASE( "Truncation clears all kept filtered views, not only the active pane"
     CHECK( firstData->getNbMatches() == 0_lcount );
     CHECK( firstData->getNbMarks() == 0_lcount );
     CHECK( secondData->getNbMatches() == 0_lcount );
+}
+
+TEST_CASE( "Live log tab reuses LogData with single-file reload and encoding parity",
+           "[ui][phase4-live-parity]" )
+{
+    Session session;
+    AdbLogcatSessionData liveSession;
+    liveSession.captureId = QUuid::createUuid().toString( QUuid::WithoutBraces );
+
+    CrawlerWidgetVisitor visitor;
+    visitor.crawler.reset( static_cast<CrawlerWidget*>(
+        session.openAdbLogcat( liveSession, [] { return new CrawlerWidget(); }, false ) ) );
+    REQUIRE( visitor.crawler != nullptr );
+    REQUIRE( waitUiState( [ & ] { return visitor.isLoadingFinished(); } ) );
+
+    auto* logData = dynamic_cast<LogData*>( visitor.rawLogData() );
+    REQUIRE( logData != nullptr );
+    auto* adbSource = session.getAdbLogcatSource( visitor.crawler.get() );
+    REQUIRE( adbSource != nullptr );
+    auto sink = adbSource->liveSink();
+    REQUIRE( sink != nullptr );
+
+    // Append raw UTF-8 + non-ASCII bytes and verify immediate indexing.
+    SafeQSignalSpy appendedSpy( logData, &SearchableLogData::loadingFinished );
+    sink->appendUtf8( QByteArrayLiteral( "alpha line\ncaf\xC3\xA9 line\n" ) );
+    REQUIRE( appendedSpy.safeWait( 5000 ) );
+    REQUIRE( logData->getNbLine() == 2_lcount );
+    CHECK( logData->getLineString( 0_lnum ) == QStringLiteral( "alpha line" ) );
+    CHECK( logData->getLineString( 1_lnum ) == QString::fromUtf8( "caf\xC3\xA9 line" ) );
+
+    // Single-file parity: explicit encoding switch (ISO-8859-1) + revert to Auto-detect.
+    visitor.crawler->setEncoding( 4 ); // ISO-8859-1
+    CHECK( logData->getLineString( 1_lnum ) != QString::fromUtf8( "caf\xC3\xA9 line" ) );
+    visitor.crawler->setEncoding( std::nullopt ); // Auto-detect
+    CHECK( logData->getLineString( 1_lnum ) == QString::fromUtf8( "caf\xC3\xA9 line" ) );
+
+    // Single-file parity: F5 reload() reindexes the live backing file without losing content.
+    SafeQSignalSpy reloadSpy( logData, &SearchableLogData::loadingFinished );
+    logData->reload();
+    REQUIRE( reloadSpy.safeWait( 5000 ) );
+    REQUIRE( logData->getNbLine() == 2_lcount );
+    CHECK( logData->getLineString( 0_lnum ) == QStringLiteral( "alpha line" ) );
+    CHECK( logData->getLineString( 1_lnum ) == QString::fromUtf8( "caf\xC3\xA9 line" ) );
+
+    // Single-file parity: retire() completes cleanly.
+    auto retired = logData->retire();
+    retired.waitForFinished();
+    CHECK( retired.isFinished() );
 }

@@ -47,13 +47,13 @@
 #include "containers.h"
 #include "foldercrawlerwidget.h"
 #include "folderenumeration.h"
+#include "livestreamfilesink.h"
 #include "logdata.h"
 #include "preparedfilesource.h"
 #include "logfiltereddata.h"
 #include "pathutils.h"
 #include "savedsearches.h"
 #include "sessioninfo.h"
-#include "streaminglogdata.h"
 #include "viewinterface.h"
 
 namespace {
@@ -1062,32 +1062,33 @@ ViewInterface* Session::openAdbAlways( const AdbLogcatSessionData& sessionData,
         return nullptr;
     }
 
-    std::shared_ptr<StreamingLogData> logData;
+    std::shared_ptr<LogData> logData;
+    std::shared_ptr<klogg::LiveStreamFileSink> liveSink;
     try {
-        logData = std::make_shared<StreamingLogData>( runtimeSessionData.captureId );
+        logData = std::make_shared<LogData>();
+        liveSink = std::make_shared<klogg::LiveStreamFileSink>( runtimeSessionData.captureId,
+                                                                logData );
     } catch ( const std::exception& error ) {
         LOG_WARNING << "Failed to initialize live capture " << runtimeSessionData.captureId << ": "
                     << error.what();
         return nullptr;
     }
 
-    CaptureStore::Limits captureLimits;
-    captureLimits.rollingMaxFileSize = runtimeSessionData.captureMaxFileSize;
-    captureLimits.rollingBackupCount = runtimeSessionData.captureBackupCount;
-    logData->setCaptureLimits( captureLimits );
+    liveSink->setRollingLimits( runtimeSessionData.captureMaxFileSize,
+                                runtimeSessionData.captureBackupCount );
 
     if ( !runtimeSessionData.boundOutputFile.isEmpty()
-         && !logData->bindOutputFile( runtimeSessionData.boundOutputFile,
-                                      runtimeSessionData.outputAnsiMode,
-                                      OutputBindMode::Restore ) ) {
+         && !liveSink->bindOutputFile( runtimeSessionData.boundOutputFile,
+                                       runtimeSessionData.outputAnsiMode,
+                                       OutputBindMode::Restore ) ) {
         LOG_WARNING << "Failed to restore ADB output file binding "
                     << runtimeSessionData.boundOutputFile;
     }
     auto logFilteredData = std::shared_ptr<LogFilteredData>( logData->getNewFilteredData() );
     auto adbSource = transportFactory_ != nullptr
-                         ? std::make_shared<AdbLogcatSource>( runtimeSessionData, logData,
+                         ? std::make_shared<AdbLogcatSource>( runtimeSessionData, liveSink,
                                                               *transportFactory_ )
-                         : std::make_shared<AdbLogcatSource>( runtimeSessionData, logData );
+                         : std::make_shared<AdbLogcatSource>( runtimeSessionData, liveSink );
 
     auto liveSpec = klogg::livelog::sessionSpecFromSessionData( runtimeSessionData );
     auto liveEffects = std::make_shared<SessionLiveLogEffects>(
@@ -1095,7 +1096,7 @@ ViewInterface* Session::openAdbAlways( const AdbLogcatSessionData& sessionData,
     auto liveController = std::make_shared<klogg::livelog::LiveLogController>(
         liveSpec, controllerConfigFor( liveSpec ), *liveEffects );
     liveEffects->attach( liveController );
-    const auto restoredOutputError = logData->captureOutputError();
+    const auto restoredOutputError = liveSink->outputError();
     if ( restoredOutputError.has_value() ) {
         liveController->outputBindingChanged( klogg::livecapture::OutputBindingState::Degraded,
                                               outputBindingError( *restoredOutputError ) );
@@ -1131,7 +1132,7 @@ ViewInterface* Session::openAdbAlways( const AdbLogcatSessionData& sessionData,
         }
     }
 
-    auto liveExportService = std::make_shared<klogg::livelog::LiveLogExportService>( logData );
+    auto liveExportService = std::make_shared<klogg::livelog::LiveLogExportService>( liveSink );
     openFiles_.insert( { view,
                          { runtimeSessionData.documentId(), runtimeSessionData.documentId(),
                            runtimeSessionData.displayName(), runtimeSessionData.associatedPath(),

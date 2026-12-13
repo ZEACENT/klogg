@@ -41,8 +41,8 @@ struct LiveLogExportJob::OwnerCall {
 };
 
 LiveLogExportJob::LiveLogExportJob(
-    std::shared_ptr<StreamingLogData> data,
-    StreamingLogData::OutputExportCandidate candidate, QString outputPath,
+    std::shared_ptr<klogg::LiveStreamFileSink> data,
+    klogg::LiveStreamFileSink::ExportCandidate candidate, QString outputPath,
     std::function<void()> beforeSnapshotWrite, std::function<void()> beforePublication,
     std::function<void()> afterPublish )
     : data_( std::move( data ) )
@@ -163,26 +163,26 @@ std::thread::id LiveLogExportJob::workerThreadId() const
 }
 
 LiveLogExportResult
-LiveLogExportJob::mapFailure( StreamingLogData::OutputExportFailure failure )
+LiveLogExportJob::mapFailure( klogg::LiveStreamFileSink::ExportFailure failure )
 {
     switch ( failure ) {
-    case StreamingLogData::OutputExportFailure::Busy:
+    case klogg::LiveStreamFileSink::ExportFailure::Busy:
         return LiveLogExportResult::Busy;
-    case StreamingLogData::OutputExportFailure::Cancelled:
+    case klogg::LiveStreamFileSink::ExportFailure::Cancelled:
         return LiveLogExportResult::Cancelled;
-    case StreamingLogData::OutputExportFailure::TailOverflow:
+    case klogg::LiveStreamFileSink::ExportFailure::TailOverflow:
         return LiveLogExportResult::TailOverflow;
-    case StreamingLogData::OutputExportFailure::PartialUnknown:
+    case klogg::LiveStreamFileSink::ExportFailure::PartialUnknown:
         return LiveLogExportResult::PartialUnknown;
-    case StreamingLogData::OutputExportFailure::SnapshotRead:
+    case klogg::LiveStreamFileSink::ExportFailure::SnapshotRead:
         return LiveLogExportResult::SnapshotReadFailed;
-    case StreamingLogData::OutputExportFailure::Write:
+    case klogg::LiveStreamFileSink::ExportFailure::Write:
         return LiveLogExportResult::WriteFailed;
-    case StreamingLogData::OutputExportFailure::Publish:
+    case klogg::LiveStreamFileSink::ExportFailure::Publish:
         return LiveLogExportResult::PublishFailed;
-    case StreamingLogData::OutputExportFailure::PublishedReopen:
+    case klogg::LiveStreamFileSink::ExportFailure::PublishedReopen:
         return LiveLogExportResult::PublishedReopenFailed;
-    case StreamingLogData::OutputExportFailure::PublishedCutover:
+    case klogg::LiveStreamFileSink::ExportFailure::PublishedCutover:
         return LiveLogExportResult::PublishedCutoverFailed;
     }
     return LiveLogExportResult::WriteFailed;
@@ -295,9 +295,9 @@ void LiveLogExportJob::run()
                == PublicationDecision::Cancelled;
     };
 
-    StreamingLogData::OutputExportEncodingState encodingState;
-    if ( !StreamingLogData::writeOutputExportSnapshot( candidate_, encodingState, write,
-                                                       cancelled ) ) {
+    klogg::LiveStreamFileSink::ExportEncodingState encodingState;
+    if ( !klogg::LiveStreamFileSink::writeOutputExportSnapshot( candidate_, encodingState, write,
+                                                                cancelled ) ) {
         stagedOutput->cancelWriting();
         cancelCandidate();
         auto failure = LiveLogExportResult::SnapshotReadFailed;
@@ -311,7 +311,7 @@ void LiveLogExportJob::run()
         return;
     }
 
-    StreamingLogData::OutputExportTail tail;
+    klogg::LiveStreamFileSink::ExportTail tail;
     try {
         tail = takeCandidateTail();
     }
@@ -329,8 +329,8 @@ void LiveLogExportJob::run()
         complete( mapFailure( *tail.failure ) );
         return;
     }
-    if ( !StreamingLogData::writeOutputExportBatches( candidate_, tail.batches, encodingState,
-                                                      write ) ) {
+    if ( !klogg::LiveStreamFileSink::writeOutputExportBatches( candidate_, tail.batches,
+                                                               encodingState, write ) ) {
         stagedOutput->cancelWriting();
         cancelCandidate();
         complete( LiveLogExportResult::WriteFailed );
@@ -358,7 +358,7 @@ void LiveLogExportJob::run()
         stagedOutput->moveToThread( data_->thread() );
     }
     auto* ownerStagedOutput = stagedOutput.release();
-    StreamingLogData::OutputExportActivation activation;
+    klogg::LiveStreamFileSink::ExportActivation activation;
     auto publish = [ this, ownerStagedOutput, &activation,
                      encodingState = std::move( encodingState ) ]() mutable {
         const std::unique_ptr<QSaveFile> stagedOutputOwner( ownerStagedOutput );
@@ -391,7 +391,7 @@ void LiveLogExportJob::run()
     complete( activation.success
                   ? LiveLogExportResult::Succeeded
                   : mapFailure( activation.failure.value_or(
-                        StreamingLogData::OutputExportFailure::PublishedCutover ) ) );
+                        klogg::LiveStreamFileSink::ExportFailure::PublishedCutover ) ) );
 }
 
 void LiveLogExportJob::cancelCandidate()
@@ -479,9 +479,9 @@ void LiveLogExportJob::executeOwnerCalls()
     }
 }
 
-StreamingLogData::OutputExportTail LiveLogExportJob::takeCandidateTail()
+klogg::LiveStreamFileSink::ExportTail LiveLogExportJob::takeCandidateTail()
 {
-    StreamingLogData::OutputExportTail tail;
+    klogg::LiveStreamFileSink::ExportTail tail;
     const auto take = [ this, &tail ] {
         {
             const std::lock_guard<std::mutex> lock( stateMutex_ );
@@ -490,7 +490,7 @@ StreamingLogData::OutputExportTail LiveLogExportJob::takeCandidateTail()
         tail = data_->takeOutputExportTail( candidate_.id );
     };
     if ( !invokeOnDataThread( take ) ) {
-        tail.failure = StreamingLogData::OutputExportFailure::Cancelled;
+        tail.failure = klogg::LiveStreamFileSink::ExportFailure::Cancelled;
     }
     return tail;
 }
@@ -499,10 +499,9 @@ void LiveLogExportJob::complete( LiveLogExportResult result )
 {
     progressTerminal_.store( true, std::memory_order_release );
 
-    // A completed job retains only its observable result. Releasing the
-    // immutable snapshot here lets CaptureStore retire trimmed spill files
-    // even while the service keeps the latest job available to the UI.
-    candidate_.snapshot = CaptureStore::Snapshot{};
+    // Release the immutable file-backed snapshot once finished so handles can
+    // close cleanly while the service retains the result for UI observers.
+    candidate_.snapshot.reset();
 
     {
         const std::lock_guard<std::mutex> lock( stateMutex_ );
@@ -515,7 +514,7 @@ void LiveLogExportJob::complete( LiveLogExportResult result )
     Q_EMIT finished( result );
 }
 
-LiveLogExportService::LiveLogExportService( std::shared_ptr<StreamingLogData> data )
+LiveLogExportService::LiveLogExportService( std::shared_ptr<klogg::LiveStreamFileSink> data )
     : data_( std::move( data ) )
 {
 }

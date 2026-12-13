@@ -48,22 +48,25 @@
 #include "livelogexportservice.h"
 #include "livesourcetransport.h"
 #include "livestate.h"
+#include "livestreamfilesink.h"
+#include "logdata.h"
 #include "process_observation.h"
-#include "streaminglogdata.h"
 #include "test_utils.h"
 
-struct LiveSourceStreamingLogDataTestAccess {
-    static void failBeforeSegmentMutation( StreamingLogData& data )
+namespace klogg {
+struct LiveStreamFileSinkTestAccess {
+    static void failNextAppend( LiveStreamFileSink& sink,
+                                LiveStreamFileSink::CaptureFailure failure )
     {
-        data.captureStore_.beforeSegmentMutationForTesting_
-            = [] { throw std::bad_alloc{}; };
+        sink.failNextAppendForTesting_ = failure;
     }
 
-    static void useSpillClock( StreamingLogData& data, qint64& now )
+    static void failOutputForClose( LiveStreamFileSink& sink, CaptureOutputError error )
     {
-        data.captureStore_.spillClockForTesting_ = [ &now ] { return now; };
+        sink.closeFlushErrorForTesting_ = error;
     }
 };
+} // namespace klogg
 
 namespace {
 using Generation = klogg::livecapture::Generation;
@@ -403,6 +406,13 @@ QString makeCaptureId()
 {
     return QUuid::createUuid().toString( QUuid::WithoutBraces );
 }
+std::pair<std::shared_ptr<LogData>, std::shared_ptr<klogg::LiveStreamFileSink>>
+makeLiveSink( const QString& captureId, const QString& rootPath )
+{
+    auto data = std::make_shared<LogData>();
+    auto sink = std::make_shared<klogg::LiveStreamFileSink>( captureId, data, rootPath );
+    return { std::move( data ), std::move( sink ) };
+}
 } // namespace
 
 TEST_CASE( "Clear does not destroy accepted input or start remote work before true stopped",
@@ -410,9 +420,9 @@ TEST_CASE( "Clear does not destroy accepted input or start remote work before tr
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ data, sink ] = makeLiveSink( makeCaptureId(), root.path() );
     RecordingLiveSourceTransportFactory factory;
-    AdbLogcatSource source( AdbLogcatSessionData{}, data, factory );
+    AdbLogcatSource source( AdbLogcatSessionData{}, sink, factory );
     REQUIRE( source.connectSource() );
     auto* transport = factory.lastTransport;
     const auto generation = transport->startGenerations.back();
@@ -432,9 +442,11 @@ TEST_CASE( "Controller retirement settles a synchronous ADB tail before finaliza
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto live = makeLiveSink( makeCaptureId(), root.path() );
+    auto data = live.first;
+    auto sink = live.second;
     RecordingLiveSourceTransportFactory factory;
-    AdbLogcatSource source( AdbLogcatSessionData{}, data, factory );
+    AdbLogcatSource source( AdbLogcatSessionData{}, sink, factory );
     SourceControllerEffects effects( source );
     auto spec = controllerSessionSpec();
     klogg::livelog::LiveLogController controller(
@@ -478,7 +490,8 @@ TEST_CASE( "Controller retirement settles a synchronous ADB tail before finaliza
              == klogg::livecapture::SourceStatus::Streaming );
 
     retiringTransport->publishBytes( retiringGeneration, QByteArrayLiteral( "partial" ) );
-    REQUIRE( data->getNbLine().get() == 0u );
+    REQUIRE( data->getNbLine().get() == 1u );
+    CHECK( data->getLineString( 0_lnum ) == QStringLiteral( "partial" ) );
     retiringTransport->stopTail = QByteArrayLiteral( " tail\n" );
     retiringTransport->emitRetiredCallbacksDuringStop = true;
     retiringTransport->duringStop = [&] {
@@ -504,9 +517,9 @@ TEST_CASE( "Source retirement consumes out-of-order delivery settlements",
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ data, sink ] = makeLiveSink( makeCaptureId(), root.path() );
     RecordingLiveSourceTransportFactory factory;
-    AdbLogcatSource source( AdbLogcatSessionData{}, data, factory );
+    AdbLogcatSource source( AdbLogcatSessionData{}, sink, factory );
     std::vector<AdbLogcatSource::DeliverySettledCallback> settlements;
     int stopped = 0;
     source.setControllerCallbacks(
@@ -537,9 +550,9 @@ TEST_CASE( "Source retirement contains finalization callback exceptions and rema
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ data, sink ] = makeLiveSink( makeCaptureId(), root.path() );
     RecordingLiveSourceTransportFactory factory;
-    AdbLogcatSource source( AdbLogcatSessionData{}, data, factory );
+    AdbLogcatSource source( AdbLogcatSessionData{}, sink, factory );
     unsigned settledDeliveries = 0u;
     unsigned finalized = 0u;
     unsigned stopped = 0u;
@@ -589,9 +602,9 @@ TEST_CASE( "Source retirement preserves its stopped observer across finalization
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ data, sink ] = makeLiveSink( makeCaptureId(), root.path() );
     RecordingLiveSourceTransportFactory factory;
-    AdbLogcatSource source( AdbLogcatSessionData{}, data, factory );
+    AdbLogcatSource source( AdbLogcatSessionData{}, sink, factory );
     unsigned originalStopped = 0u;
     unsigned replacementStopped = 0u;
     std::vector<std::pair<Generation, std::uint64_t>> acknowledgements;
@@ -647,9 +660,9 @@ TEST_CASE( "Retained retirement callback is harmless after observer destruction"
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ data, sink ] = makeLiveSink( makeCaptureId(), root.path() );
     RecordingLiveSourceTransportFactory factory;
-    AdbLogcatSource source( AdbLogcatSessionData{}, data, factory );
+    AdbLogcatSource source( AdbLogcatSessionData{}, sink, factory );
     auto observer = std::make_shared<unsigned>( 0u );
     const std::weak_ptr<unsigned> weakObserver = observer;
     unsigned callbackAttempts = 0u;
@@ -687,9 +700,9 @@ TEST_CASE( "Controller callback exceptions report unknown delivery before settle
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ data, sink ] = makeLiveSink( makeCaptureId(), root.path() );
     RecordingLiveSourceTransportFactory factory;
-    AdbLogcatSource source( AdbLogcatSessionData{}, data, factory );
+    AdbLogcatSource source( AdbLogcatSessionData{}, sink, factory );
     SourceControllerEffects effects( source );
     klogg::livelog::LiveLogController controller(
         controllerSessionSpec(), klogg::livelog::LiveLogControllerConfig{}, effects );
@@ -736,9 +749,9 @@ TEST_CASE( "Source forwards a discard upgrade to an existing retirement",
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ data, sink ] = makeLiveSink( makeCaptureId(), root.path() );
     RecordingLiveSourceTransportFactory factory;
-    AdbLogcatSource source( AdbLogcatSessionData{}, data, factory );
+    AdbLogcatSource source( AdbLogcatSessionData{}, sink, factory );
     REQUIRE( source.connectSource() );
     auto* transport = factory.lastTransport;
     REQUIRE( transport != nullptr );
@@ -760,9 +773,9 @@ TEST_CASE( "Live close reports a bounded stop timeout instead of polling forever
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ data, sink ] = makeLiveSink( makeCaptureId(), root.path() );
     RecordingLiveSourceTransportFactory factory;
-    AdbLogcatSource source( AdbLogcatSessionData{}, data, factory );
+    AdbLogcatSource source( AdbLogcatSessionData{}, sink, factory );
     SourceControllerEffects effects( source );
     klogg::livelog::LiveLogController controller(
         controllerSessionSpec(), klogg::livelog::LiveLogControllerConfig{}, effects );
@@ -792,7 +805,7 @@ TEST_CASE( "Live close reports a bounded stop timeout instead of polling forever
                                          LiveSourceTransport::State::Connected );
     factory.lastTransport->deferStop = true;
 
-    klogg::livelog::LiveLogExportService exportService( data );
+    klogg::livelog::LiveLogExportService exportService( sink );
     klogg::livelog::LiveLogCloseTransaction transaction(
         controller, source, exportService,
         klogg::livelog::LiveLogCloseTransaction::Mode::Preserve,
@@ -810,14 +823,14 @@ TEST_CASE( "Live close reports a bounded stop timeout instead of polling forever
     CHECK( transaction.isRunning() );
 }
 
-TEST_CASE( "Live close reports an unfinalized partial record instead of retrying forever",
+TEST_CASE( "Live close reports an output flush failure instead of retrying forever",
            "[livecapture][transport][live-close][partial-finalization-red]" )
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ data, sink ] = makeLiveSink( makeCaptureId(), root.path() );
     RecordingLiveSourceTransportFactory factory;
-    AdbLogcatSource source( AdbLogcatSessionData{}, data, factory );
+    AdbLogcatSource source( AdbLogcatSessionData{}, sink, factory );
     SourceControllerEffects effects( source );
     klogg::livelog::LiveLogController controller(
         controllerSessionSpec(), klogg::livelog::LiveLogControllerConfig{}, effects );
@@ -850,10 +863,10 @@ TEST_CASE( "Live close reports an unfinalized partial record instead of retrying
     const auto generation = controller.snapshot().generation;
     transport->publishState( generation, LiveSourceTransport::State::Connected );
     transport->publishBytes( generation, QByteArrayLiteral( "unterminated" ) );
-    REQUIRE( data->persistenceState().pendingPartialBytes == 12 );
-    LiveSourceStreamingLogDataTestAccess::failBeforeSegmentMutation( *data );
+    REQUIRE( data->getNbLine() == 1_lcount );
+    klogg::LiveStreamFileSinkTestAccess::failOutputForClose( *sink, CaptureOutputError::Flush );
 
-    klogg::livelog::LiveLogExportService exportService( data );
+    klogg::livelog::LiveLogExportService exportService( sink );
     klogg::livelog::LiveLogCloseTransaction transaction(
         controller, source, exportService,
         klogg::livelog::LiveLogCloseTransaction::Mode::Preserve );
@@ -866,40 +879,29 @@ TEST_CASE( "Live close reports an unfinalized partial record instead of retrying
 
     REQUIRE( failure.has_value() );
     CHECK( failure->kind
-           == klogg::livelog::LiveLogCloseTransaction::FailureKind::Persistence );
-    CHECK( failure->persistence.pendingPartialBytes == 12 );
+           == klogg::livelog::LiveLogCloseTransaction::FailureKind::OutputFlush );
+    CHECK( failure->outputError == CaptureOutputError::Flush );
 }
 
-TEST_CASE( "Source persistence retry is bounded precise and never finalizes normal partial input",
+TEST_CASE( "Source appends partial input directly without inventing premature newlines",
            "[livecapture][transport][w2-health-red]" )
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    qint64 now = 0;
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
-    LiveSourceStreamingLogDataTestAccess::useSpillClock( *data, now );
+    auto [ data, sink ] = makeLiveSink( makeCaptureId(), root.path() );
     RecordingLiveSourceTransportFactory factory;
-    AdbLogcatSource source( AdbLogcatSessionData{}, data, factory );
+    AdbLogcatSource source( AdbLogcatSessionData{}, sink, factory );
     source.openTransport( 501u, LiveSourceTransportConfig{} );
     source.appendTransportBytes( 501u, QByteArrayLiteral( "normal-partial" ) );
-    auto* retry = source.findChild<QTimer*>( QStringLiteral( "liveCapturePersistenceRetry" ) );
-    REQUIRE( retry != nullptr );
-    CHECK_FALSE( retry->isActive() );
-    CHECK( data->getNbLine() == 0_lcount );
-    source.appendTransportBytes( 501u, QByteArrayLiteral( "\nnext-partial" ) );
-    const auto path = data->capturePath();
-    REQUIRE( QDir{}.rename( path, path + QStringLiteral( "-held" ) ) );
-    REQUIRE( QDir{}.mkpath( path ) );
-    const auto state = data->persistCapture( 1 );
-    REQUIRE( state.failure.has_value() );
-    REQUIRE( state.retryAfterMs.has_value() );
-    CHECK( retry->isActive() );
-    CHECK( retry->timerType() == Qt::PreciseTimer );
-    CHECK( retry->interval() == *state.retryAfterMs );
-    CHECK( retry->interval() > 0 );
-    REQUIRE( QMetaObject::invokeMethod( retry, "timeout", Qt::DirectConnection ) );
     CHECK( data->getNbLine() == 1_lcount );
-    CHECK( data->persistenceState().pendingPartialBytes == 12 );
+    CHECK( data->getLineString( 0_lnum ) == QStringLiteral( "normal-partial" ) );
+    source.appendTransportBytes( 501u, QByteArrayLiteral( "\nnext-partial" ) );
+    CHECK( data->getNbLine() == 2_lcount );
+    CHECK( data->getLineString( 0_lnum ) == QStringLiteral( "normal-partial" ) );
+    CHECK( data->getLineString( 1_lnum ) == QStringLiteral( "next-partial" ) );
+    (void) sink->finishInput();
+    CHECK( data->getNbLine() == 2_lcount );
+    CHECK( data->getLineString( 1_lnum ) == QStringLiteral( "next-partial" ) );
 }
 
 TEST_CASE( "Common source reports actual capture rejection as a terminal typed failure",
@@ -908,30 +910,19 @@ TEST_CASE( "Common source reports actual capture rejection as a terminal typed f
     const auto capacity = GENERATE( false, true );
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
-    CaptureStore::Limits segmentLimits;
-    segmentLimits.segmentTargetBytes = 1;
-    data->setCaptureLimits( segmentLimits );
-    REQUIRE( data->appendUtf8( QByteArrayLiteral( "committed\n" ) ).acceptedBytes == 10 );
+    auto [ data, sink ] = makeLiveSink( makeCaptureId(), root.path() );
+    REQUIRE( sink->appendUtf8( QByteArrayLiteral( "committed\n" ) ).acceptedBytes == 10 );
     RecordingLiveSourceTransportFactory factory;
     AdbLogcatSessionData spec;
-    AdbLogcatSource source( spec, data, factory );
+    AdbLogcatSource source( spec, sink, factory );
     std::vector<klogg::livecapture::LiveSourceError> failures;
     source.setControllerCallbacks( {}, {}, [&]( auto, auto error ) { failures.push_back( error ); } );
     source.openTransport( 401u, LiveSourceTransportConfig{} );
-    QByteArray ingress = QByteArrayLiteral( "must-not-disappear\n" );
-    if ( capacity ) {
-        CaptureStore::Limits limits;
-        limits.memoryBudgetBytes = 1;
-        limits.ingressBudgetBytes = 1;
-        data->setCaptureLimits( limits );
-        ingress = QByteArray( 1024, 'x' );
-    }
-    else {
-        const auto path = data->capturePath();
-        REQUIRE( QDir{}.rename( path, path + QStringLiteral( "-original" ) ) );
-        REQUIRE( QDir{}.mkpath( path ) );
-    }
+    QByteArray ingress = capacity ? QByteArray( 1024, 'x' )
+                                  : QByteArrayLiteral( "must-not-disappear\n" );
+    klogg::LiveStreamFileSinkTestAccess::failNextAppend(
+        *sink, capacity ? klogg::LiveStreamFileSink::CaptureFailure::Write
+                        : klogg::LiveStreamFileSink::CaptureFailure::Directory );
     CHECK_NOTHROW( source.appendTransportBytes( 401u, ingress ) );
     REQUIRE( failures.size() == 1u );
     CHECK( failures.front().category == klogg::livecapture::ErrorCategory::Capture );
@@ -1287,11 +1278,13 @@ TEST_CASE( "AdbLogcatSource finalizes accepted partial only after a reentrant te
 {
     QTemporaryDir captureRoot;
     REQUIRE( captureRoot.isValid() );
-    auto logData = std::make_shared<StreamingLogData>( makeCaptureId(), captureRoot.path() );
+    auto live = makeLiveSink( makeCaptureId(), captureRoot.path() );
+    auto logData = live.first;
+    auto sink = live.second;
     RecordingLiveSourceTransportFactory factory;
     AdbLogcatSessionData sessionData;
     sessionData.sourceType = LiveLogSourceType::IosLogStream;
-    AdbLogcatSource source( sessionData, logData, factory );
+    AdbLogcatSource source( sessionData, sink, factory );
     int sourceDiagnostics = 0;
     int controllerErrorStates = 0;
     int controllerFailures = 0;
@@ -1309,7 +1302,9 @@ TEST_CASE( "AdbLogcatSource finalizes accepted partial only after a reentrant te
     QObject::connect( &source, &AdbLogcatSource::errorOccurred, &source,
                       [ & ]( const QString& ) {
                           ++sourceDiagnostics;
-                          CHECK( logData->getNbLine().get() == 0u );
+                          CHECK( logData->getNbLine().get() == 1u );
+                          CHECK( logData->getLineString( 0_lnum )
+                                 == QStringLiteral( "partial terminal line" ) );
                           source.disconnectSource();
                           CHECK( logData->getNbLine().get() == 1u );
                       } );
@@ -1318,7 +1313,7 @@ TEST_CASE( "AdbLogcatSource finalizes accepted partial only after a reentrant te
     REQUIRE( factory.lastTransport != nullptr );
     const auto generation = factory.lastTransport->startGenerations.back();
     factory.lastTransport->publishBytes( generation, QByteArrayLiteral( "partial terminal line" ) );
-    REQUIRE( logData->getNbLine().get() == 0u );
+    REQUIRE( logData->getNbLine().get() == 1u );
     const klogg::livecapture::LiveSourceError terminalError{
         klogg::livecapture::ErrorCategory::Backend,
         "ios-terminal-reentrant-stop-test",
@@ -1392,12 +1387,12 @@ TEST_CASE( "AdbLogcatSource ignores callbacks from retired transport generations
 {
     QTemporaryDir captureRoot;
     REQUIRE( captureRoot.isValid() );
-    auto logData = std::make_shared<StreamingLogData>( makeCaptureId(), captureRoot.path() );
+    auto [ logData, sink ] = makeLiveSink( makeCaptureId(), captureRoot.path() );
     RecordingLiveSourceTransportFactory factory;
     AdbLogcatSessionData sessionData;
     sessionData.sourceType = LiveLogSourceType::AdbLogcat;
 
-    AdbLogcatSource source( sessionData, logData, factory );
+    AdbLogcatSource source( sessionData, sink, factory );
     std::vector<QString> sourceErrors;
     QObject::connect(
         &source, &AdbLogcatSource::errorOccurred,
@@ -1571,9 +1566,11 @@ TEST_CASE( "AdbLogcatSource legacy format fallback keeps the controller generati
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto live = makeLiveSink( makeCaptureId(), root.path() );
+    auto data = live.first;
+    auto sink = live.second;
     RecordingLiveSourceTransportFactory factory;
-    AdbLogcatSource source( AdbLogcatSessionData{}, data, factory );
+    AdbLogcatSource source( AdbLogcatSessionData{}, sink, factory );
     SourceControllerEffects effects( source );
     auto spec = controllerSessionSpec();
     klogg::livelog::LiveLogController controller( spec, klogg::livelog::LiveLogControllerConfig{},

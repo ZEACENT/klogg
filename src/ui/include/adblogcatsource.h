@@ -12,11 +12,10 @@
 #include <QTimer>
 
 #include "capturestore.h"
+#include "livestreamfilesink.h"
 
 #include "adblogcatsessiondata.h"
 #include "livesourcetransport.h"
-
-class StreamingLogData;
 
 class AdbLogcatSource : public QObject {
     Q_OBJECT
@@ -35,12 +34,17 @@ public:
                                                 klogg::livecapture::LiveSourceError )>;
     using ControlCallback = std::function<void()>;
 
-    AdbLogcatSource( AdbLogcatSessionData sessionData, std::shared_ptr<StreamingLogData> logData,
+    AdbLogcatSource( AdbLogcatSessionData sessionData,
+                     std::shared_ptr<klogg::LiveStreamFileSink> liveSink,
                      QObject* parent = nullptr );
-    AdbLogcatSource( AdbLogcatSessionData sessionData, std::shared_ptr<StreamingLogData> logData,
+    AdbLogcatSource( AdbLogcatSessionData sessionData,
+                     std::shared_ptr<klogg::LiveStreamFileSink> liveSink,
                      const LiveSourceTransportFactory& transportFactory,
                      QObject* parent = nullptr );
     ~AdbLogcatSource() override;
+
+    std::shared_ptr<klogg::LiveStreamFileSink> liveSink() const { return sink_; }
+    std::shared_ptr<LogData> logData() const { return sink_ ? sink_->logData() : nullptr; }
 
     bool connectSource();
     void disconnectSource();
@@ -80,6 +84,8 @@ public:
     std::optional<CaptureStore::PersistenceResult> persistForClose( int maxSegments = 32 );
     std::optional<CaptureOutputError> flushOutputForClose();
     static klogg::livecapture::CaptureDeliveryResult mapCaptureOutcome(
+        const klogg::LiveStreamFileSink::AppendResult& outcome );
+    static klogg::livecapture::CaptureDeliveryResult mapCaptureOutcome(
         const CaptureStore::AppendResult& outcome );
     void openTransport( LiveSourceTransport::Generation generation,
                         const LiveSourceTransportConfig& config );
@@ -105,9 +111,6 @@ private:
     void startTransport();
     void wireTransport();
     void retireTransport();
-    void schedulePersistenceRetry();
-    QTimer persistenceRetryTimer_;
-    bool persistenceSchedulingArmed_{ false };
     void setState( State state );
     void setStateFromTransport( Generation generation, LiveSourceTransport::State state );
     // One-shot recovery for pre-Android-7 devices: when the stream dies from the
@@ -119,7 +122,7 @@ private:
                       const QString& error );
 
     AdbLogcatSessionData sessionData_;
-    std::shared_ptr<StreamingLogData> logData_;
+    std::shared_ptr<klogg::LiveStreamFileSink> sink_;
     const LiveSourceTransportFactory* transportFactory_{ nullptr };
     std::unique_ptr<LiveSourceTransport> transport_;
     // Config the active transport was created from; the legacy logcat fallback

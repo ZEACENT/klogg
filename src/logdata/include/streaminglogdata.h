@@ -16,37 +16,12 @@
 #include <QTimer>
 
 #include "capturestore.h"
+#include "livestreamtypes.h"
 #include "platform/platform_files.h"
 #include "rollingfilemanager.h"
 #include "searchablelogdata.h"
 
 class QSaveFile;
-
-enum class LiveLogSaveAnsiMode {
-    Strip,
-    Preserve,
-};
-
-enum class CaptureOutputError : std::uint8_t {
-    Open,
-    Write,
-    Flush,
-    Reopen,
-};
-
-// How bindOutputFile treats an existing destination file.
-enum class OutputBindMode {
-    // User-initiated "Save Live Log As": truncate the destination and rewrite
-    // it from the current capture. The Save dialog has already confirmed any
-    // overwrite, so destroying prior content is the user's explicit intent.
-    FreshSave,
-    // Session restore: the destination already holds previously streamed
-    // content. Preserve it and only append data that arrives after the
-    // restore. The capture store is volatile (it lives in the OS temp dir),
-    // so rewriting from it on restart can silently empty the file when the
-    // temp dir has been cleared (computer restart, logout, crash, cleanup).
-    Restore,
-};
 
 class StreamingLogData : public SearchableLogData {
     Q_OBJECT

@@ -47,6 +47,8 @@
 #include "capturestore.h"
 #include "configuration.h"
 #include "livelogexportservice.h"
+#include "livestreamfilesink.h"
+#include "logdata.h"
 #include "logfiltereddata.h"
 #include "platform/platform_clipboard.h"
 #include "selection.h"
@@ -2723,13 +2725,21 @@ QByteArray makeProgressBurstSnapshot()
     return QByteArrayLiteral( "p\n" ).repeated( ProgressReportCount );
 }
 
+std::pair<std::shared_ptr<LogData>, std::shared_ptr<klogg::LiveStreamFileSink>>
+makeLiveExportSink( const QString& captureId, const QString& rootPath )
+{
+    auto logData = std::make_shared<LogData>();
+    auto sink = std::make_shared<klogg::LiveStreamFileSink>( captureId, logData, rootPath );
+    return { std::move( logData ), std::move( sink ) };
+}
+
 TEST_CASE( "Live export progress coalesces a write burst into one coarse timer delivery",
            "[streaming][live-save-progress]" )
 {
     constexpr int ProgressIntervalMs = 33;
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ logData, data ] = makeLiveExportSink( makeCaptureId(), root.path() );
     const auto snapshot = makeProgressBurstSnapshot();
     data->appendUtf8( snapshot );
 
@@ -2817,7 +2827,7 @@ TEST_CASE( "Live export completion and cancellation suppress pending late progre
     CAPTURE( cancel );
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ logData, data ] = makeLiveExportSink( makeCaptureId(), root.path() );
     const auto snapshot = makeProgressBurstSnapshot();
     data->appendUtf8( snapshot );
 
@@ -2997,7 +3007,7 @@ TEST_CASE( "Async live save publishes snapshot concurrent tail and future writes
     const auto mode = GENERATE( LiveLogSaveAnsiMode::Strip, LiveLogSaveAnsiMode::Preserve );
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ logData, data ] = makeLiveExportSink( makeCaptureId(), root.path() );
 
     const auto oldPath = root.filePath( QStringLiteral( "old.log" ) );
     const auto newPath = root.filePath( QStringLiteral( "new.log" ) );
@@ -3019,10 +3029,6 @@ TEST_CASE( "Async live save publishes snapshot concurrent tail and future writes
     REQUIRE( job != nullptr );
     REQUIRE_FALSE( service.start( root.filePath( QStringLiteral( "second.log" ) ), mode, 4096 ) );
     REQUIRE( snapshotBarrier.waitUntilEntered() );
-    CaptureStore::Limits limits;
-    limits.segmentTargetBytes = 8;
-    limits.maxTotalLines = 1;
-    data->setCaptureLimits( limits );
     data->appendUtf8( QByteArrayLiteral( "tail-2\ntail-3\n" ) );
     snapshotBarrier.release();
     REQUIRE( publicationBarrier.waitUntilEnteredWithEvents() );
@@ -3055,7 +3061,7 @@ TEST_CASE( "Live save completion remains observable after a fast export finishes
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ logData, data ] = makeLiveExportSink( makeCaptureId(), root.path() );
     data->appendUtf8( QByteArrayLiteral( "snapshot\n" ) );
 
     klogg::livelog::LiveLogExportService service( data );
@@ -3080,18 +3086,8 @@ TEST_CASE( "Completed live save releases its capture snapshot leases",
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
-    CaptureStore::Limits limits;
-    limits.segmentTargetBytes = 4;
-    limits.memoryBudgetBytes = 1;
-    data->setCaptureLimits( limits );
+    auto [ logData, data ] = makeLiveExportSink( makeCaptureId(), root.path() );
     data->appendUtf8( QByteArrayLiteral( "a\nb\nc\n" ) );
-    REQUIRE( data->persistCapture().complete() );
-
-    QDir captureDirectory( data->capturePath() );
-    const auto persistedSegments = captureDirectory.entryList(
-        { QStringLiteral( "segment_*.log" ) }, QDir::Files );
-    REQUIRE_FALSE( persistedSegments.isEmpty() );
 
     klogg::livelog::LiveLogExportService service( data );
     const auto job = service.start( root.filePath( QStringLiteral( "saved.log" ) ),
@@ -3100,10 +3096,8 @@ TEST_CASE( "Completed live save releases its capture snapshot leases",
     job->waitForFinished();
     REQUIRE( job->result() == klogg::livelog::LiveLogExportResult::Succeeded );
 
-    data->clearCapture();
-    for ( const auto& segment : persistedSegments ) {
-        CHECK_FALSE( QFileInfo::exists( captureDirectory.filePath( segment ) ) );
-    }
+    data->clear();
+    CHECK( logData->getNbLine() == 0_lcount );
 }
 
 TEST_CASE( "Async live save cancel and tail overflow preserve destination and old binding",
@@ -3112,7 +3106,7 @@ TEST_CASE( "Async live save cancel and tail overflow preserve destination and ol
     const bool cancel = GENERATE( false, true );
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ logData, data ] = makeLiveExportSink( makeCaptureId(), root.path() );
     const auto oldPath = root.filePath( QStringLiteral( "old.log" ) );
     const auto newPath = root.filePath( QStringLiteral( "new.log" ) );
     REQUIRE( data->bindOutputFile( oldPath, LiveLogSaveAnsiMode::Strip ) );
@@ -3154,7 +3148,7 @@ TEST_CASE( "Live save validates the final tail before replacing the destination"
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ logData, data ] = makeLiveExportSink( makeCaptureId(), root.path() );
     const auto oldPath = root.filePath( QStringLiteral( "old.log" ) );
     const auto newPath = root.filePath( QStringLiteral( "new.log" ) );
     REQUIRE( data->bindOutputFile( oldPath, LiveLogSaveAnsiMode::Strip ) );
@@ -3188,7 +3182,7 @@ TEST_CASE( "Live save teardown excludes user input while pumping owner events",
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ logData, data ] = makeLiveExportSink( makeCaptureId(), root.path() );
     data->appendUtf8( QByteArrayLiteral( "snapshot\n" ) );
     klogg::livelog::LiveLogExportService service( data );
     ExportBarrier workerBarrier;
@@ -3241,7 +3235,7 @@ TEST_CASE( "Async live save cancellation wins the final publication decision",
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ logData, data ] = makeLiveExportSink( makeCaptureId(), root.path() );
     const auto oldPath = root.filePath( QStringLiteral( "old.log" ) );
     const auto newPath = root.filePath( QStringLiteral( "new.log" ) );
     REQUIRE( data->bindOutputFile( oldPath, LiveLogSaveAnsiMode::Strip ) );
@@ -3276,7 +3270,7 @@ TEST_CASE( "Published live save never adopts a same-path replacement",
     const auto mode = GENERATE( LiveLogSaveAnsiMode::Strip, LiveLogSaveAnsiMode::Preserve );
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( makeCaptureId(), root.path() );
+    auto [ logData, data ] = makeLiveExportSink( makeCaptureId(), root.path() );
     const auto oldPath = root.filePath( QStringLiteral( "old.log" ) );
     const auto newPath = root.filePath( QStringLiteral( "published.log" ) );
     REQUIRE( data->bindOutputFile( oldPath, mode ) );

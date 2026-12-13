@@ -28,6 +28,7 @@ add_library(
   ${CMAKE_CURRENT_SOURCE_DIR}/include/linekind.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/linepositionarray.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/livestreamfilesink.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/include/livestreamtypes.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/loadingstatus.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/logdata.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/logdataoperation.h

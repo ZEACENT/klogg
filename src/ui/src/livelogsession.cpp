@@ -34,7 +34,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 
-#include "capturestore.h"
+#include "livestreamfilesink.h"
 #include "log.h"
 
 namespace klogg::livelog {
@@ -655,7 +655,7 @@ ParseResult parsePersistedSpec( const QString& json )
     }
 
     spec.captureId = object.value( QStringLiteral( "captureId" ) ).toString();
-    if ( !CaptureStore::isValidCaptureId( spec.captureId ) ) {
+    if ( !klogg::LiveStreamFileSink::isValidCaptureId( spec.captureId ) ) {
         result.diagnostics.push_back( fatalDiagnostic(
             QStringLiteral( "malformed-capture-id" ),
             liveLogMessage( "The saved live-log session has no usable capture identifier; it "
@@ -700,7 +700,7 @@ std::vector<Diagnostic> validateSpec( const LiveLogSessionSpec& spec,
                 "A detected device is required before the live session can connect." ) ) );
     }
 
-    if ( !CaptureStore::isValidCaptureId( spec.captureId ) ) {
+    if ( !klogg::LiveStreamFileSink::isValidCaptureId( spec.captureId ) ) {
         diagnostics.push_back(
             fatalDiagnostic( QStringLiteral( "invalid-capture-id" ),
                              liveLogMessage( "The session has no usable capture identifier." ) ) );

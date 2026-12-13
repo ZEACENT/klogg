@@ -9,12 +9,11 @@
 
 #include "adbprocesstransport.h"
 #include "adbsmartsockettransport.h"
-#include "capturestore.h"
 #include "ioslogprocesstransport.h"
 #include "livelogcontroller.h"
 #include "livesourcetransport.h"
+#include "livestreamfilesink.h"
 #include "log.h"
-#include "streaminglogdata.h"
 
 std::unique_ptr<LiveSourceTransport>
 DefaultLiveSourceTransportFactory::create( const LiveSourceTransportConfig& config ) const
@@ -96,56 +95,26 @@ bool diagnosticRejectsOwnedLogcatTimeFormat(
 } // namespace
 
 AdbLogcatSource::AdbLogcatSource( AdbLogcatSessionData sessionData,
-                                  std::shared_ptr<StreamingLogData> logData, QObject* parent )
-    : AdbLogcatSource( std::move( sessionData ), std::move( logData ), defaultTransportFactory(),
+                                  std::shared_ptr<klogg::LiveStreamFileSink> liveSink,
+                                  QObject* parent )
+    : AdbLogcatSource( std::move( sessionData ), std::move( liveSink ), defaultTransportFactory(),
                        parent )
 {
 }
 
 AdbLogcatSource::AdbLogcatSource( AdbLogcatSessionData sessionData,
-                                  std::shared_ptr<StreamingLogData> logData,
+                                  std::shared_ptr<klogg::LiveStreamFileSink> liveSink,
                                   const LiveSourceTransportFactory& transportFactory,
                                   QObject* parent )
     : QObject( parent )
     , sessionData_( std::move( sessionData ) )
-    , logData_( std::move( logData ) )
+    , sink_( std::move( liveSink ) )
     , transportFactory_( &transportFactory )
 {
-    persistenceRetryTimer_.setParent( this );
-    persistenceRetryTimer_.setObjectName( QStringLiteral( "liveCapturePersistenceRetry" ) );
-    persistenceRetryTimer_.setTimerType( Qt::PreciseTimer );
-    persistenceRetryTimer_.setSingleShot( true );
-    connect( &persistenceRetryTimer_, &QTimer::timeout, this, [ this ] {
-        if ( logData_ && persistenceSchedulingArmed_ ) {
-            logData_->retryPersistence( 8 );
-            schedulePersistenceRetry();
-        }
-    } );
-    if ( logData_ ) {
-        connect( logData_.get(), &StreamingLogData::captureOutputChanged, this,
+    if ( sink_ ) {
+        connect( sink_.get(), &klogg::LiveStreamFileSink::outputHealthChanged, this,
                  &AdbLogcatSource::captureOutputChanged );
-        connect( logData_.get(), &StreamingLogData::capturePersistenceChanged, this,
-            [ this ]( bool healthy, CaptureStore::PersistenceFailure error ) {
-                schedulePersistenceRetry();
-                Q_EMIT capturePersistenceChanged( healthy, error );
-            } );
     }
-}
-
-void AdbLogcatSource::schedulePersistenceRetry()
-{
-    if ( !logData_ || !persistenceSchedulingArmed_ ) { return; }
-    const auto state = logData_->persistenceState();
-    if ( state.retryableSegments == 0 ) {
-        // A normal partial record and the appendable segment tail are not ready
-        // to persist. EOF, segment sealing, memory pressure, or an actual failed
-        // spill makes work retryable without creating one file per quiet append.
-        persistenceRetryTimer_.stop();
-        return;
-    }
-    const auto delay = std::clamp<qint64>( state.retryAfterMs.value_or( 25 ), 1,
-                                         std::numeric_limits<int>::max() );
-    persistenceRetryTimer_.start( static_cast<int>( delay ) );
 }
 
 AdbLogcatSource::~AdbLogcatSource()
@@ -216,7 +185,7 @@ void AdbLogcatSource::wireTransport()
                          settled();
                      }
                  }
-                 else if ( logData_ ) {
+                 else if ( sink_ ) {
                      appendTransportBytes( generation, data );
                  }
              } );
@@ -279,10 +248,9 @@ void AdbLogcatSource::retireTransport()
 
 void AdbLogcatSource::startTransport()
 {
-    if ( logData_ ) {
-        (void) logData_->ensureBoundOutputFile();
+    if ( sink_ ) {
+        (void) sink_->ensureBoundOutputFile();
     }
-    persistenceSchedulingArmed_ = true;
     const auto generation = nextGeneration();
     reportedErrorGeneration_.reset();
     beginDeliveryGeneration( generation );
@@ -348,8 +316,8 @@ bool AdbLogcatSource::reconnectSource()
         lastError_ = tr( "This compatibility session is read-only." );
         return false;
     }
-    if ( logData_ ) {
-        (void) logData_->ensureBoundOutputFile();
+    if ( sink_ ) {
+        (void) sink_->ensureBoundOutputFile();
     }
     if ( controllerRestart_ ) {
         lastError_.clear();
@@ -373,8 +341,8 @@ bool AdbLogcatSource::clearAndRestart()
     if ( pendingClearGeneration_.has_value() && pendingClearRequestId_.has_value() ) {
         restartAfterClear_ = true;
         lastError_.clear();
-        if ( logData_ ) {
-            logData_->clearCapture();
+        if ( sink_ ) {
+            sink_->clear();
         }
         return true;
     }
@@ -395,8 +363,8 @@ bool AdbLogcatSource::clearAndRestart()
 bool AdbLogcatSource::performClear( bool shouldRestart )
 {
     const auto isIosLogStream = sessionData_.sourceType == LiveLogSourceType::IosLogStream;
-    if ( logData_ ) {
-        logData_->clearCapture();
+    if ( sink_ ) {
+        sink_->clear();
     }
     if ( !shouldRestart ) {
         lastError_.clear();
@@ -458,10 +426,10 @@ bool AdbLogcatSource::bindOutputFile( const QString& outputPath )
 
 bool AdbLogcatSource::bindOutputFile( const QString& outputPath, LiveLogSaveAnsiMode ansiMode )
 {
-    if ( !logData_ || !logData_->bindOutputFile( outputPath, ansiMode ) ) {
+    if ( !sink_ || !sink_->bindOutputFile( outputPath, ansiMode ) ) {
         return false;
     }
-    sessionData_.boundOutputFile = logData_->boundOutputFile();
+    sessionData_.boundOutputFile = sink_->boundOutputFile();
     sessionData_.outputAnsiMode = ansiMode;
     return true;
 }
@@ -469,23 +437,23 @@ bool AdbLogcatSource::bindOutputFile( const QString& outputPath, LiveLogSaveAnsi
 bool AdbLogcatSource::hasActiveOutputBinding( const QString& outputPath,
                                               LiveLogSaveAnsiMode ansiMode ) const
 {
-    return logData_ && logData_->hasActiveOutputBinding( outputPath, ansiMode );
+    return sink_ && sink_->hasActiveOutputBinding( outputPath, ansiMode );
 }
 
 bool AdbLogcatSource::synchronizeOutputBinding( LiveLogSaveAnsiMode ansiMode )
 {
-    if ( !logData_ || logData_->boundOutputFile().isEmpty() ) {
+    if ( !sink_ || sink_->boundOutputFile().isEmpty() ) {
         return false;
     }
-    sessionData_.boundOutputFile = logData_->boundOutputFile();
+    sessionData_.boundOutputFile = sink_->boundOutputFile();
     sessionData_.outputAnsiMode = ansiMode;
     return true;
 }
 
 void AdbLogcatSource::deleteCaptureFiles()
 {
-    if ( logData_ ) {
-        logData_->deleteCaptureFiles();
+    if ( sink_ ) {
+        sink_->deleteCaptureFiles();
     }
 }
 
@@ -594,10 +562,9 @@ void AdbLogcatSource::openTransport( Generation generation,
         }
         return;
     }
-    if ( logData_ ) {
-        (void) logData_->ensureBoundOutputFile();
+    if ( sink_ ) {
+        (void) sink_->ensureBoundOutputFile();
     }
-    persistenceSchedulingArmed_ = true;
     beginDeliveryGeneration( generation );
     activeGeneration_ = generation;
     connecting_ = true;
@@ -610,19 +577,18 @@ klogg::livecapture::CaptureDeliveryResult AdbLogcatSource::appendTransportBytes(
 {
     using namespace klogg::livecapture;
     CaptureDeliveryResult result;
-    if ( !logData_ || ( activeGeneration_ != generation && retiringGeneration_ != generation ) ) {
+    if ( !sink_ || ( activeGeneration_ != generation && retiringGeneration_ != generation ) ) {
         result.disposition = DeliveryDisposition::Rejected;
         return result;
     }
     try {
-        result = mapCaptureOutcome( logData_->appendUtf8( bytes ) );
+        result = mapCaptureOutcome( sink_->appendUtf8( bytes ) );
     }
     catch ( ... ) {
         result.disposition = DeliveryDisposition::PartialUnknown;
         result.outputBytes.reset();
         result.failureCode = "capture-outcome-unknown";
     }
-    schedulePersistenceRetry();
     if ( !controllerBytes_ && ( result.failureCode || result.notificationFailed
                                || result.disposition != DeliveryDisposition::Complete ) ) {
         const LiveSourceError error{ ErrorCategory::Capture,
@@ -631,6 +597,48 @@ klogg::livecapture::CaptureDeliveryResult AdbLogcatSource::appendTransportBytes(
         lastError_ = QString::fromStdString( error.message );
         setState( State::Error );
         if ( controllerFailure_ ) { controllerFailure_( generation, error ); }
+    }
+    return result;
+}
+
+klogg::livecapture::CaptureDeliveryResult AdbLogcatSource::mapCaptureOutcome(
+    const klogg::LiveStreamFileSink::AppendResult& outcome )
+{
+    using namespace klogg::livecapture;
+    CaptureDeliveryResult result;
+    switch ( outcome.disposition ) {
+    case klogg::LiveStreamFileSink::AppendDisposition::Complete:
+        result.disposition = DeliveryDisposition::Complete;
+        break;
+    case klogg::LiveStreamFileSink::AppendDisposition::RejectedUnchanged:
+        result.disposition = DeliveryDisposition::Rejected;
+        break;
+    case klogg::LiveStreamFileSink::AppendDisposition::PartialKnown:
+        result.disposition = DeliveryDisposition::PartialKnown;
+        break;
+    case klogg::LiveStreamFileSink::AppendDisposition::PartialUnknown:
+        result.disposition = DeliveryDisposition::PartialUnknown;
+        break;
+    }
+    result.acceptedBytes = static_cast<std::uint64_t>( outcome.acceptedBytes );
+    result.committedBytes = static_cast<std::uint64_t>( outcome.committedBytes );
+    result.committedLines = outcome.committedLines.get();
+    result.outputBytes = outcome.outputBytes
+        ? std::optional<std::uint64_t>{ static_cast<std::uint64_t>( *outcome.outputBytes ) }
+        : std::nullopt;
+    result.notificationFailed = outcome.notificationFailed;
+    if ( outcome.failure ) {
+        switch ( *outcome.failure ) {
+        case klogg::LiveStreamFileSink::CaptureFailure::Write:
+            result.failureCode = "capture-write";
+            break;
+        case klogg::LiveStreamFileSink::CaptureFailure::Directory:
+            result.failureCode = "capture-directory";
+            break;
+        case klogg::LiveStreamFileSink::CaptureFailure::Unexpected:
+            result.failureCode = "capture-unexpected";
+            break;
+        }
     }
     return result;
 }
@@ -788,15 +796,14 @@ void AdbLogcatSource::completeRetirementIfSettled( Generation generation )
 
 std::optional<klogg::livecapture::CaptureDeliveryResult> AdbLogcatSource::finalizeInput()
 {
-    if ( !logData_ ) { return std::nullopt; }
+    if ( !sink_ ) { return std::nullopt; }
     klogg::livecapture::CaptureDeliveryResult result;
-    try { result = mapCaptureOutcome( logData_->finishInput() ); }
+    try { result = mapCaptureOutcome( sink_->finishInput() ); }
     catch ( ... ) {
         result.disposition = klogg::livecapture::DeliveryDisposition::PartialUnknown;
         result.outputBytes.reset();
         result.failureCode = "capture-finalization-unknown";
     }
-    schedulePersistenceRetry();
     return result;
 }
 
@@ -807,18 +814,19 @@ bool AdbLogcatSource::isInputTerminated() const
 
 std::optional<CaptureStore::PersistenceResult> AdbLogcatSource::persistForClose( int maxSegments )
 {
+    Q_UNUSED( maxSegments );
     if ( !isInputTerminated() ) { return std::nullopt; }
-    if ( !logData_ ) { return CaptureStore::PersistenceResult{}; }
-    // This is one bounded preparation turn, not an async export or a durability promise.
-    return logData_->persistCapture( maxSegments );
+    // LiveStreamFileSink writes directly to the backing log file on every
+    // append; there are no RAM-only segments awaiting spill on close.
+    return CaptureStore::PersistenceResult{};
 }
 
 std::optional<CaptureOutputError> AdbLogcatSource::flushOutputForClose()
 {
-    if ( !isInputTerminated() || !logData_ ) {
+    if ( !isInputTerminated() || !sink_ ) {
         return CaptureOutputError::Flush;
     }
-    return logData_->flushOutputForClose();
+    return sink_->flushOutputForClose();
 }
 
 void AdbLogcatSource::setState( State state )
@@ -860,7 +868,6 @@ bool AdbLogcatSource::restartTransportWithLegacyLogcatFormat( Generation generat
         return false;
     }
     activeTransportConfig_ = std::move( legacyConfig );
-    persistenceSchedulingArmed_ = true;
     activeGeneration_ = generation;
     connecting_ = true;
     lastError_.clear();
@@ -929,7 +936,7 @@ void AdbLogcatSource::setStateFromTransport( Generation generation,
         break;
     case LiveSourceTransport::State::Disconnected:
         connecting_ = false;
-        if ( logData_ ) { logData_->finishInput(); }
+        if ( sink_ ) { sink_->finishInput(); }
         setState( State::Disconnected );
         break;
     }
@@ -938,11 +945,8 @@ void AdbLogcatSource::setStateFromTransport( Generation generation,
 void AdbLogcatSource::setCaptureLimits( qint64 rollingMaxFileSize, int rollingBackupCount,
                                         qint64 maxTotalLines )
 {
-    if ( logData_ ) {
-        CaptureStore::Limits limits;
-        limits.rollingMaxFileSize = rollingMaxFileSize;
-        limits.rollingBackupCount = rollingBackupCount;
-        limits.maxTotalLines = maxTotalLines;
-        logData_->setCaptureLimits( std::move( limits ) );
+    Q_UNUSED( maxTotalLines );
+    if ( sink_ ) {
+        sink_->setRollingLimits( rollingMaxFileSize, rollingBackupCount );
     }
 }

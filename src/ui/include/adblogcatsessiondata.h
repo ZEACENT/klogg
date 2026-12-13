@@ -9,7 +9,7 @@
 #include <QStringList>
 
 #include "livesourcetransport.h"
-#include "streaminglogdata.h"
+#include "livestreamtypes.h"
 
 struct AdbLogcatSessionData {
     QString adbExecutable;

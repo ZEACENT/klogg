@@ -615,7 +615,7 @@ class StaticAnalysisRegressionTest(unittest.TestCase):
         self.assertIn("stopCaptureBackgroundThreads();", source)
         for entry_point in (APP_MAIN, UNIT_TEST_MAIN, UI_TEST_MAIN):
             self.assertIn(
-                "CaptureStore::shutdownBackgroundWorkers();",
+                "LiveStreamFileSink::shutdownBackgroundWorkers();",
                 entry_point.read_text(),
             )
 
@@ -640,7 +640,7 @@ class StaticAnalysisRegressionTest(unittest.TestCase):
         validity = function_body(
             adb_session_data, "bool AdbLogcatSessionData::isValid"
         )
-        self.assertIn("CaptureStore::isValidCaptureId", validity)
+        self.assertIn("LiveStreamFileSink::isValidCaptureId", validity)
 
         opener = function_body(session_source, "ViewInterface* Session::openAdbAlways")
         self.assertIn("runtimeSessionData.runIntent = startConnected", opener)

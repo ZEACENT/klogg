@@ -65,12 +65,13 @@
 #include "ioslogdialog.h"
 #include "ioslogprocesstransport.h"
 #include "livesourcetransport.h"
+#include "livestreamfilesink.h"
+#include "logdata.h"
 #include "optionsdialog.h"
 #include "process_observation.h"
 #include "recentfiles.h"
 #include "savedsearches.h"
 #include "shortcuts.h"
-#include "streaminglogdata.h"
 #include "test_utils.h"
 
 namespace {
@@ -523,7 +524,15 @@ QString makeCaptureId()
     return QUuid::createUuid().toString( QUuid::WithoutBraces );
 }
 
-bool waitForLineCount( const std::shared_ptr<StreamingLogData>& logData,
+std::pair<std::shared_ptr<LogData>, std::shared_ptr<klogg::LiveStreamFileSink>>
+makeLiveSink( const QString& captureId, const QString& rootPath )
+{
+    auto logData = std::make_shared<LogData>();
+    auto sink = std::make_shared<klogg::LiveStreamFileSink>( captureId, logData, rootPath );
+    return { std::move( logData ), std::move( sink ) };
+}
+
+bool waitForLineCount( const std::shared_ptr<LogData>& logData,
                        unsigned long long lineCount )
 {
     const auto reached = [ & ] {
@@ -2363,7 +2372,7 @@ TEST_CASE( "Unavailable iOS native transport reports a source-neutral error" )
     QTemporaryDir tempDir;
     REQUIRE( tempDir.isValid() );
     const auto captureId = makeCaptureId();
-    auto logData = std::make_shared<StreamingLogData>( captureId, tempDir.path() );
+    auto [ logData, liveSink ] = makeLiveSink( captureId, tempDir.path() );
 
     AdbLogcatSessionData sessionData;
     sessionData.sourceType = LiveLogSourceType::IosLogStream;
@@ -2371,13 +2380,13 @@ TEST_CASE( "Unavailable iOS native transport reports a source-neutral error" )
     sessionData.deviceSerial = QStringLiteral( "native-ios-device" );
     sessionData.captureId = captureId;
 
-    AdbLogcatSource source( sessionData, logData );
+    AdbLogcatSource source( sessionData, liveSink );
     REQUIRE_FALSE( source.connectSource() );
     CHECK_FALSE( source.lastError().contains( QStringLiteral( "ADB" ), Qt::CaseInsensitive ) );
     CHECK( source.lastError().contains( QStringLiteral( "live log" ), Qt::CaseInsensitive ) );
 }
 
-TEST_CASE( "Sparse live capture persistence schedules only sealed segments",
+TEST_CASE( "Sparse live capture persists directly to backing file without deferred spill timers",
            "[livecapture][persistence][sparse-stream][review-red]" )
 {
     class IdleTransport final : public LiveSourceTransport {
@@ -2399,44 +2408,31 @@ TEST_CASE( "Sparse live capture persistence schedules only sealed segments",
     QTemporaryDir tempDir;
     REQUIRE( tempDir.isValid() );
     const auto captureId = makeCaptureId();
-    auto logData = std::make_shared<StreamingLogData>( captureId,
-                                                       tempDir.path() );
-    CaptureStore::Limits limits;
-    limits.segmentTargetBytes = 8;
-    limits.memoryBudgetBytes = 64;
-    logData->setCaptureLimits( limits );
+    auto [ logData, liveSink ] = makeLiveSink( captureId, tempDir.path() );
     AdbLogcatSessionData sessionData;
     sessionData.captureId = captureId;
     sessionData.deviceSerial = QStringLiteral( "SERIAL" );
     IdleFactory factory;
-    AdbLogcatSource source( sessionData, logData, factory );
+    AdbLogcatSource source( sessionData, liveSink, factory );
     LiveSourceTransportConfig config;
     config.deviceId = sessionData.deviceSerial;
     constexpr LiveSourceTransport::Generation generation = 41u;
     source.openTransport( generation, config );
-    auto* timer = source.findChild<QTimer*>(
-        QStringLiteral( "liveCapturePersistenceRetry" ) );
-    REQUIRE( timer != nullptr );
 
     REQUIRE( source.appendTransportBytes(
                          generation, QByteArrayLiteral( "a\n" ) )
                  .disposition
              == klogg::livecapture::DeliveryDisposition::Complete );
-    CHECK_FALSE( timer->isActive() );
-    CHECK( logData->persistenceState().pendingSegments == 1 );
-    CHECK( logData->persistenceState().retryableSegments == 0 );
+    CHECK( logData->getNbLine() == 1_lcount );
 
     REQUIRE( source.appendTransportBytes(
                          generation, QByteArrayLiteral( "bbbbbb\n" ) )
                  .disposition
              == klogg::livecapture::DeliveryDisposition::Complete );
-    CHECK( logData->persistenceState().retryableSegments == 1 );
-    REQUIRE( timer->isActive() );
-    timer->stop();
-    REQUIRE( QMetaObject::invokeMethod( timer, "timeout",
-                                        Qt::DirectConnection ) );
-    CHECK_FALSE( timer->isActive() );
-    CHECK( logData->persistenceState().complete() );
+    CHECK( logData->getNbLine() == 2_lcount );
+    QFile backing( liveSink->backingFilePath() );
+    REQUIRE( backing.open( QIODevice::ReadOnly ) );
+    CHECK( backing.readAll() == QByteArrayLiteral( "a\nbbbbbb\n" ) );
 }
 
 TEST_CASE( "Controller-owned manual reconnect never starts a source-local generation" )
@@ -2501,12 +2497,12 @@ TEST_CASE( "Controller-owned manual reconnect never starts a source-local genera
 
     QTemporaryDir tempDir;
     REQUIRE( tempDir.isValid() );
-    auto logData = std::make_shared<StreamingLogData>( makeCaptureId(), tempDir.path() );
+    auto [ logData, liveSink ] = makeLiveSink( makeCaptureId(), tempDir.path() );
     AdbLogcatSessionData sessionData;
     sessionData.captureId = makeCaptureId();
     sessionData.deviceSerial = QStringLiteral( "SERIAL" );
     RecordingFactory factory;
-    AdbLogcatSource source( sessionData, logData, factory );
+    AdbLogcatSource source( sessionData, liveSink, factory );
     CHECK( factory.created == nullptr );
 
     int controllerRestarts = 0;
@@ -2604,7 +2600,7 @@ TEST_CASE( "AdbLogcatSource clears and restarts iOS log streams without remote c
     REQUIRE( script.setPermissions( QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner ) );
 
     const auto captureId = makeCaptureId();
-    auto logData = std::make_shared<StreamingLogData>( captureId, tempDir.path() );
+    auto [ logData, liveSink ] = makeLiveSink( captureId, tempDir.path() );
     AdbLogcatSessionData sessionData{
         scriptPath,
         QStringLiteral( "00008030-001C195E36D8802E" ),
@@ -2616,7 +2612,7 @@ TEST_CASE( "AdbLogcatSource clears and restarts iOS log streams without remote c
     };
     sessionData.iosBackend = IosTransportBackend::LegacyProcess;
 
-    AdbLogcatSource source( sessionData, logData );
+    AdbLogcatSource source( sessionData, liveSink );
 
     REQUIRE( source.connectSource() );
     REQUIRE( waitForSourceState( source, AdbLogcatSource::State::Connected ) );
@@ -2656,7 +2652,7 @@ TEST_CASE( "AdbLogcatSource clears disconnected ADB capture without waiting for 
     REQUIRE( script.setPermissions( QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner ) );
 
     const auto captureId = makeCaptureId();
-    auto logData = std::make_shared<StreamingLogData>( captureId, tempDir.path() );
+    auto [ logData, liveSink ] = makeLiveSink( captureId, tempDir.path() );
     const AdbLogcatSessionData sessionData{
         scriptPath,
         QStringLiteral( "emulator-5554" ),
@@ -2667,7 +2663,7 @@ TEST_CASE( "AdbLogcatSource clears disconnected ADB capture without waiting for 
         LiveLogSourceType::AdbLogcat,
     };
 
-    AdbLogcatSource source( sessionData, logData );
+    AdbLogcatSource source( sessionData, liveSink );
 
     REQUIRE( source.connectSource() );
     REQUIRE( waitForLineCount( logData, 1 ) );
@@ -2708,7 +2704,7 @@ TEST_CASE( "AdbLogcatSource clears connected ADB capture even when remote clear 
     REQUIRE( script.setPermissions( QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner ) );
 
     const auto captureId = makeCaptureId();
-    auto logData = std::make_shared<StreamingLogData>( captureId, tempDir.path() );
+    auto [ logData, liveSink ] = makeLiveSink( captureId, tempDir.path() );
     const AdbLogcatSessionData sessionData{
         scriptPath,
         QStringLiteral( "emulator-5554" ),
@@ -2719,7 +2715,7 @@ TEST_CASE( "AdbLogcatSource clears connected ADB capture even when remote clear 
         LiveLogSourceType::AdbLogcat,
     };
 
-    AdbLogcatSource source( sessionData, logData );
+    AdbLogcatSource source( sessionData, liveSink );
 
     REQUIRE( source.connectSource() );
     REQUIRE( waitForSourceState( source, AdbLogcatSource::State::Connected ) );
@@ -2762,7 +2758,7 @@ TEST_CASE( "AdbLogcatSource clears iOS log stream capture even when restart cann
     REQUIRE( script.setPermissions( QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner ) );
 
     const auto captureId = makeCaptureId();
-    auto logData = std::make_shared<StreamingLogData>( captureId, tempDir.path() );
+    auto [ logData, liveSink ] = makeLiveSink( captureId, tempDir.path() );
     AdbLogcatSessionData sessionData{
         scriptPath,
         QStringLiteral( "00008030-001C195E36D8802E" ),
@@ -2774,7 +2770,7 @@ TEST_CASE( "AdbLogcatSource clears iOS log stream capture even when restart cann
     };
     sessionData.iosBackend = IosTransportBackend::LegacyProcess;
 
-    AdbLogcatSource source( sessionData, logData );
+    AdbLogcatSource source( sessionData, liveSink );
 
     REQUIRE( source.connectSource() );
     REQUIRE( waitForSourceState( source, AdbLogcatSource::State::Connected ) );

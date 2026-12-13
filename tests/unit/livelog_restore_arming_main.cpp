@@ -26,6 +26,8 @@
 #include <logger.h>
 
 #include "capturestore.h"
+#include "configuration.h"
+#include "livestreamfilesink.h"
 #include <persistentinfo.h>
 
 // Session restore touches the persistables (SessionInfo, SavedSearches); keep
@@ -63,8 +65,10 @@ int main( int argc, char* argv[] )
 
     logging::enableLogging( true, logging::LogLevel::Warning );
     configureTestTempDir();
+    Configuration::getSynced();
 
     const auto result = Catch::Session().run( argc, argv );
+    klogg::LiveStreamFileSink::shutdownBackgroundWorkers();
     CaptureStore::shutdownBackgroundWorkers();
     return result;
 }

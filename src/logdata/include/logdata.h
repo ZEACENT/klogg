@@ -169,6 +169,7 @@ class LogData : public SearchableLogData {
     void checkFileChangesFinished( MonitoredFileStatus status );
 
   private:
+    friend struct LogDataManagedTimerTestAccess;
     LogData( std::shared_ptr<IndexingData> index, const QString& preparedPath );
     void connectFileWatcher();
 
