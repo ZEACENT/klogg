@@ -431,6 +431,7 @@ bool LiveLogExportJob::invokeOnDataThread( const std::function<void()>& operatio
         const std::lock_guard<std::mutex> lock( ownerCallsMutex_ );
         ownerCalls_.push_back( call );
     }
+    ownerCallsCv_.notify_all();
 
     // Qt transports only a wakeup, never a transient callable or result. The
     // mailbox publishes requests and each call's condition publishes results,
@@ -514,6 +515,7 @@ void LiveLogExportJob::complete( LiveLogExportResult result )
         result_ = result;
     }
     finishedCondition_.notify_all();
+    ownerCallsCv_.notify_all();
     Q_EMIT finished( result );
 }
 

@@ -75,16 +75,16 @@ bool isManagerOpen( const RollingFileManager& manager )
     return manager.isValid() && manager.isOpen();
 }
 
-void migrateLegacySegmentsIfNeeded( const QString& captureDirPath, const QString& captureLogPath )
+bool migrateLegacySegmentsIfNeeded( const QString& captureDirPath, const QString& captureLogPath )
 {
     const QFileInfo existingCapture( captureLogPath );
     if ( existingCapture.exists() && existingCapture.size() > 0 ) {
-        return;
+        return true;
     }
 
     QDir dir( captureDirPath );
     if ( !dir.exists() ) {
-        return;
+        return true;
     }
 
     static const QRegularExpression segmentPattern( QStringLiteral( "^segment_(\\d+)\\.log$" ) );
@@ -106,7 +106,7 @@ void migrateLegacySegmentsIfNeeded( const QString& captureDirPath, const QString
         }
     }
     if ( segments.empty() ) {
-        return;
+        return true;
     }
 
     std::sort( segments.begin(), segments.end(),
@@ -118,7 +118,7 @@ void migrateLegacySegmentsIfNeeded( const QString& captureDirPath, const QString
     if ( !staged.open( QIODevice::WriteOnly ) ) {
         LOG_WARNING << "Failed to stage legacy capture segment migration for "
                     << captureDirPath.toStdString();
-        return;
+        return false;
     }
 
     QByteArray buffer( static_cast<int>( kExportSnapshotChunkBytes ), Qt::Uninitialized );
@@ -128,7 +128,7 @@ void migrateLegacySegmentsIfNeeded( const QString& captureDirPath, const QString
             staged.cancelWriting();
             LOG_WARNING << "Failed to open legacy capture segment "
                         << segment.filePath.toStdString();
-            return;
+            return false;
         }
         while ( true ) {
             const auto bytesRead = reader.read( buffer.data(), buffer.size() );
@@ -136,9 +136,15 @@ void migrateLegacySegmentsIfNeeded( const QString& captureDirPath, const QString
                 staged.cancelWriting();
                 LOG_WARNING << "Failed to read legacy capture segment "
                             << segment.filePath.toStdString();
-                return;
+                return false;
             }
             if ( bytesRead == 0 ) {
+                if ( !reader.atEnd() ) {
+                    staged.cancelWriting();
+                    LOG_WARNING << "Unexpected short read in legacy capture segment "
+                                << segment.filePath.toStdString();
+                    return false;
+                }
                 break;
             }
             qint64 offset = 0;
@@ -149,7 +155,7 @@ void migrateLegacySegmentsIfNeeded( const QString& captureDirPath, const QString
                     staged.cancelWriting();
                     LOG_WARNING << "Failed to write migrated capture log "
                                 << captureLogPath.toStdString();
-                    return;
+                    return false;
                 }
                 offset += written;
             }
@@ -158,12 +164,13 @@ void migrateLegacySegmentsIfNeeded( const QString& captureDirPath, const QString
 
     if ( !staged.commit() ) {
         LOG_WARNING << "Failed to commit migrated capture log " << captureLogPath.toStdString();
-        return;
+        return false;
     }
 
     for ( const auto& segment : segments ) {
         (void) QFile::remove( segment.filePath );
     }
+    return true;
 }
 
 std::vector<std::thread>& cleanupWorkers()
@@ -351,37 +358,12 @@ LiveStreamFileSink::LiveStreamFileSink( QString captureId, std::shared_ptr<LogDa
     captureDirectory_ = QDir::cleanPath( QDir( captureRoot_ ).filePath( captureId_ ) );
     {
         std::lock_guard<std::mutex> lock( activeCaptureMutex() );
+        if ( activeCapturePaths().count( captureDirectory_ ) != 0 ) {
+            throw std::runtime_error( "Live capture directory is already active in this process" );
+        }
         activeCapturePaths().insert( captureDirectory_ );
     }
-    captureDir_ = std::make_unique<SecureCaptureDirectory>( captureDirectory_ );
-    if ( !captureDir_->ensureExists() ) {
-        std::lock_guard<std::mutex> lock( activeCaptureMutex() );
-        activeCapturePaths().erase( captureDirectory_ );
-        throw std::runtime_error( "Failed to create secure live capture directory" );
-    }
-
-    processLease_ = std::make_unique<QLockFile>( captureLeaseLockPath( captureDirectory_ ) );
-    processLease_->setStaleLockTime( 0 );
-    (void) processLease_->tryLock( 0 );
-
-    tempCaptureLogPath_ = QDir( captureDirectory_ ).filePath( QStringLiteral( "capture.log" ) );
-    activeBackingPath_ = tempCaptureLogPath_;
-
-    migrateLegacySegmentsIfNeeded( captureDirectory_, tempCaptureLogPath_ );
-
-    if ( !openBackingFile( activeBackingPath_, false ) ) {
-        if ( processLease_ ) {
-            processLease_->unlock();
-            processLease_.reset();
-        }
-        std::lock_guard<std::mutex> lock( activeCaptureMutex() );
-        activeCapturePaths().erase( captureDirectory_ );
-        throw std::runtime_error( "Failed to open live capture backing file" );
-    }
-
-    syncTrailingNewlineStateFromFile( activeBackingPath_ );
-
-    if ( !logData_->attachManagedFile( activeBackingPath_ ) ) {
+    const auto releaseOwnership = [ this ]() {
         backingFile_.close();
         if ( processLease_ ) {
             processLease_->unlock();
@@ -389,6 +371,39 @@ LiveStreamFileSink::LiveStreamFileSink( QString captureId, std::shared_ptr<LogDa
         }
         std::lock_guard<std::mutex> lock( activeCaptureMutex() );
         activeCapturePaths().erase( captureDirectory_ );
+    };
+
+    processLease_ = std::make_unique<QLockFile>( captureLeaseLockPath( captureDirectory_ ) );
+    processLease_->setStaleLockTime( 0 );
+    if ( !processLease_->tryLock( 0 ) ) {
+        processLease_.reset();
+        releaseOwnership();
+        throw std::runtime_error( "Failed to acquire live capture directory lease" );
+    }
+
+    captureDir_ = std::make_unique<SecureCaptureDirectory>( captureDirectory_ );
+    if ( !captureDir_->ensureExists() ) {
+        releaseOwnership();
+        throw std::runtime_error( "Failed to create secure live capture directory" );
+    }
+
+    tempCaptureLogPath_ = QDir( captureDirectory_ ).filePath( QStringLiteral( "capture.log" ) );
+    activeBackingPath_ = tempCaptureLogPath_;
+
+    if ( !migrateLegacySegmentsIfNeeded( captureDirectory_, tempCaptureLogPath_ ) ) {
+        releaseOwnership();
+        throw std::runtime_error( "Failed to migrate legacy live capture segments" );
+    }
+
+    if ( !openBackingFile( activeBackingPath_, false ) ) {
+        releaseOwnership();
+        throw std::runtime_error( "Failed to open live capture backing file" );
+    }
+
+    syncTrailingNewlineStateFromFile( activeBackingPath_ );
+
+    if ( !logData_->attachManagedFile( activeBackingPath_ ) ) {
+        releaseOwnership();
         throw std::runtime_error( "Failed to attach LogData to live capture backing file" );
     }
 
@@ -538,7 +553,6 @@ LiveStreamFileSink::AppendResult LiveStreamFileSink::appendUtf8( const QByteArra
         return result;
     }
 
-    inputFinished_ = false;
     QByteArray payloadStorage;
     const QByteArray* activeData = &data;
     bool prependedSeparator = false;
@@ -547,7 +561,6 @@ LiveStreamFileSink::AppendResult LiveStreamFileSink::appendUtf8( const QByteArra
         payloadStorage.append( '\n' );
         payloadStorage.append( data );
         activeData = &payloadStorage;
-        pendingGenerationSeparator_ = false;
         prependedSeparator = true;
     }
 
@@ -568,6 +581,11 @@ LiveStreamFileSink::AppendResult LiveStreamFileSink::appendUtf8( const QByteArra
                 result.outputBytes.reset();
             }
             break;
+        }
+
+        inputFinished_ = false;
+        if ( prependedSeparator && offset == 0 ) {
+            pendingGenerationSeparator_ = false;
         }
 
         const bool chunkRotated = backingFile_.rotated();
@@ -683,19 +701,32 @@ void LiveStreamFileSink::clear()
 
     if ( isManagerOpen( backingFile_ ) ) {
         if ( !backingFile_.clearIfCurrent() ) {
-            (void) openBackingFile( activeBackingPath_, true );
+            if ( isBoundInPreserveMode() && activeBackingPath_ == boundOutputFile_ ) {
+                // Bound Preserve output was externally replaced or deleted; never
+                // truncate an unrelated replacement file at boundOutputFile_.
+                backingFile_.close();
+                reportOutputError( CaptureOutputError::Open );
+                (void) openBackingFile( tempCaptureLogPath_, true );
+            }
+            else {
+                (void) openBackingFile( activeBackingPath_, true );
+            }
         }
-        (void) backingFile_.flush();
+        if ( isManagerOpen( backingFile_ ) ) {
+            (void) backingFile_.flush();
+        }
     }
 
     if ( isBoundInStripMode() && isManagerOpen( stripMirror_ ) ) {
         if ( !stripMirror_.clearIfCurrent() ) {
+            // Bound Strip output was externally replaced or deleted; never
+            // truncate an unrelated replacement file at boundOutputFile_.
             stripMirror_.close();
-            stripMirror_ = RollingFileManager( boundOutputFile_, rollingMaxFileSize_,
-                                               rollingBackupCount_ );
-            (void) stripMirror_.open( true );
+            reportOutputError( CaptureOutputError::Open );
         }
-        (void) stripMirror_.flush();
+        else {
+            (void) stripMirror_.flush();
+        }
     }
 
     if ( pendingExport_ && !pendingExport_->failure ) {
@@ -804,13 +835,21 @@ bool LiveStreamFileSink::bindOutputFile( const QString& outputPath, LiveLogSaveA
                 suspendedBackingId = backingFile_.suspendForReplacement( outputPath );
             }
             const auto restoreAfterCommitFailure = [ & ]() {
-                if ( suspendedBackingId.has_value() ) {
-                    (void) openBackingFile( previousBacking, false, suspendedBackingId );
-                }
+                const bool reopenedPrevious = !suspendedBackingId.has_value()
+                    || openBackingFile( previousBacking, false, suspendedBackingId );
                 if ( movedLogDataToTemp ) {
-                    (void) logData_->rebindManagedFile( previousBacking, previousBackingId, true );
-                    stagedTempBacking.close();
-                    QFile::remove( tempCaptureLogPath_ );
+                    if ( reopenedPrevious
+                         && logData_->rebindManagedFile( previousBacking, previousBackingId,
+                                                         true ) ) {
+                        stagedTempBacking.close();
+                        QFile::remove( tempCaptureLogPath_ );
+                    }
+                    else {
+                        backingFile_.close();
+                        backingFile_ = std::move( stagedTempBacking );
+                        activeBackingPath_ = tempCaptureLogPath_;
+                        reportOutputError( CaptureOutputError::Reopen );
+                    }
                 }
             };
             QSaveFile staged( outputPath );
@@ -992,13 +1031,20 @@ bool LiveStreamFileSink::bindOutputFile( const QString& outputPath, LiveLogSaveA
             suspendedStripId = stripMirror_.suspendForReplacement( outputPath );
         }
         const auto restoreStripTargets = [ & ]() {
-            if ( suspendedBackingId.has_value() ) {
-                (void) openBackingFile( previousBacking, false, suspendedBackingId );
-            }
+            const bool reopenedPrevious = !suspendedBackingId.has_value()
+                || openBackingFile( previousBacking, false, suspendedBackingId );
             if ( movedLogDataToTemp ) {
-                (void) logData_->rebindManagedFile( previousBacking, previousBackingId, true );
-                preparedTempBacking.close();
-                QFile::remove( tempCaptureLogPath_ );
+                if ( reopenedPrevious
+                     && logData_->rebindManagedFile( previousBacking, previousBackingId, true ) ) {
+                    preparedTempBacking.close();
+                    QFile::remove( tempCaptureLogPath_ );
+                }
+                else {
+                    backingFile_.close();
+                    backingFile_ = std::move( preparedTempBacking );
+                    activeBackingPath_ = tempCaptureLogPath_;
+                    reportOutputError( CaptureOutputError::Reopen );
+                }
             }
             if ( suspendedStripId.has_value() ) {
                 stripMirror_ = RollingFileManager( boundOutputFile_, rollingMaxFileSize_,
@@ -1095,6 +1141,14 @@ bool LiveStreamFileSink::bindOutputFile( const QString& outputPath, LiveLogSaveA
     }
 
     if ( seedCaptureFromRestoredOutput ) {
+        const auto rollbackSeed = [ this ]() {
+            if ( !isManagerOpen( backingFile_ ) || !backingFile_.clearIfCurrent() ) {
+                (void) openBackingFile( tempCaptureLogPath_, true );
+            }
+            if ( isManagerOpen( backingFile_ ) ) {
+                (void) backingFile_.flush();
+            }
+        };
         QFile existing( outputPath );
         if ( !klogg::platform::openFileSharedForReplacement( existing, QIODevice::ReadOnly ) ) {
             return failBind( CaptureOutputError::Open );
@@ -1103,10 +1157,12 @@ bool LiveStreamFileSink::bindOutputFile( const QString& outputPath, LiveLogSaveA
         while ( true ) {
             const auto bytesRead = existing.read( buf.data(), buf.size() );
             if ( bytesRead < 0 ) {
+                rollbackSeed();
                 return failBind( CaptureOutputError::Write );
             }
             if ( bytesRead == 0 ) {
                 if ( !existing.atEnd() ) {
+                    rollbackSeed();
                     return failBind( CaptureOutputError::Write );
                 }
                 break;
@@ -1117,15 +1173,18 @@ bool LiveStreamFileSink::bindOutputFile( const QString& outputPath, LiveLogSaveA
                     buf.constData() + writeOffset, static_cast<int>( bytesRead - writeOffset ) );
                 const auto written = backingFile_.write( slice );
                 if ( written <= 0 ) {
+                    rollbackSeed();
                     return failBind( CaptureOutputError::Write );
                 }
                 writeOffset += written;
             }
         }
         if ( !backingFile_.flush() ) {
+            rollbackSeed();
             return failBind( CaptureOutputError::Flush );
         }
         if ( !logData_->resetManagedFile( activeBackingPath_ ) ) {
+            rollbackSeed();
             return failBind( CaptureOutputError::Reopen );
         }
         syncTrailingNewlineStateFromFile( activeBackingPath_ );
@@ -1199,6 +1258,14 @@ bool LiveStreamFileSink::recreateDeletedPreserveOutput()
         } );
 
     if ( recreated.result == klogg::stagedoutput::Result::DestinationExists ) {
+        if ( !wasUsingBoundBacking && isManagerOpen( backingFile_ )
+             && backingFile_.currentFileSize() > 0 ) {
+            // Fallback records were already captured into tempCaptureLogPath_ while
+            // boundOutputFile_ was missing. Retain them instead of discarding them
+            // for an unrelated file that reappeared at boundOutputFile_.
+            reportOutputError( CaptureOutputError::Reopen );
+            return false;
+        }
         // Externally recreated concurrently: reattach cleanly without overwriting.
         RollingFileManager reopened( boundOutputFile_, rollingMaxFileSize_, rollingBackupCount_ );
         if ( !reopened.openExisting() ) {
@@ -1259,17 +1326,30 @@ bool LiveStreamFileSink::recreateDeletedStripOutput()
     }
     stripMirror_.close();
 
+    ExportCandidate candidate;
+    candidate.snapshot = snapshot;
+    candidate.ansiMode = LiveLogSaveAnsiMode::Strip;
+    candidate.codecName = codec ? codec->name() : QByteArrayLiteral( "UTF-8" );
+    ExportEncodingState recoveryState;
+    const bool flushTrailingNow = inputFinished_;
+
     auto recreated = klogg::stagedoutput::recreateMissingOutput(
         boundOutputFile_, rollingMaxFileSize_, rollingBackupCount_,
-        [ &snapshot, codec ]( QIODevice* device ) {
-            if ( !snapshot ) {
+        [ &candidate, &recoveryState, flushTrailingNow ]( QIODevice* device ) {
+            recoveryState = ExportEncodingState{};
+            if ( !candidate.snapshot || candidate.snapshot->byteSize() == 0 ) {
                 return true;
             }
-            return streamSnapshotToDevice(
-                snapshot, LiveLogSaveAnsiMode::Strip, codec, {},
-                [ device ]( const QByteArray& chunk ) -> qint64 {
-                    return writeAllToDevice( device, chunk ) ? chunk.size() : -1;
-                } );
+            const auto writeCb = [ device ]( const QByteArray& chunk ) -> qint64 {
+                return writeAllToDevice( device, chunk ) ? chunk.size() : -1;
+            };
+            if ( !writeOutputExportSnapshot( candidate, recoveryState, writeCb ) ) {
+                return false;
+            }
+            if ( flushTrailingNow ) {
+                return flushOutputExportTrailingPartial( candidate, recoveryState, writeCb );
+            }
+            return true;
         } );
 
     if ( recreated.result == klogg::stagedoutput::Result::DestinationExists ) {
@@ -1289,7 +1369,7 @@ bool LiveStreamFileSink::recreateDeletedStripOutput()
     }
 
     stripMirror_ = std::move( recreated.output );
-    stripPartialLine_.clear();
+    stripPartialLine_ = std::move( recoveryState.partialLine );
     clearOutputError();
     return true;
 }
@@ -1342,12 +1422,18 @@ std::optional<CaptureOutputError> LiveStreamFileSink::flushOutputForClose()
     }
     if ( lastOutputError_.has_value() ) {
         // A successful retry flush resolves an earlier transient Flush error;
-        // actual write/open/reopen loss stays reported to the close dialog.
-        if ( *lastOutputError_ == CaptureOutputError::Flush ) {
+        // actual write/open/reopen loss stays reported to the close dialog even
+        // if a subsequent periodic flush also failed.
+        if ( *lastOutputError_ == CaptureOutputError::Flush
+             && !unresolvedOutputLossError_.has_value() ) {
             clearOutputError();
             return std::nullopt;
         }
-        return lastOutputError_;
+        return unresolvedOutputLossError_.has_value() ? unresolvedOutputLossError_
+                                                      : lastOutputError_;
+    }
+    if ( unresolvedOutputLossError_.has_value() ) {
+        return unresolvedOutputLossError_;
     }
     return std::nullopt;
 }
@@ -1500,13 +1586,20 @@ LiveStreamFileSink::ExportActivation LiveStreamFileSink::publishStagedOutputExpo
     const auto publishedIdentity = klogg::platform::fileIdentity( stagedOutput );
     const bool committed = stagedOutput.commit();
     if ( !committed ) {
-        if ( suspendedBackingId.has_value() ) {
-            (void) openBackingFile( previousBacking, false, suspendedBackingId );
-        }
+        const bool reopenedPrevious = !suspendedBackingId.has_value()
+            || openBackingFile( previousBacking, false, suspendedBackingId );
         if ( movedLogDataToTemp ) {
-            (void) logData_->rebindManagedFile( previousBacking, previousBackingId, true );
-            preparedTempBacking.close();
-            QFile::remove( tempCaptureLogPath_ );
+            if ( reopenedPrevious
+                 && logData_->rebindManagedFile( previousBacking, previousBackingId, true ) ) {
+                preparedTempBacking.close();
+                QFile::remove( tempCaptureLogPath_ );
+            }
+            else {
+                backingFile_.close();
+                backingFile_ = std::move( preparedTempBacking );
+                activeBackingPath_ = tempCaptureLogPath_;
+                reportOutputError( CaptureOutputError::Reopen );
+            }
         }
         if ( suspendedStripId.has_value() ) {
             stripMirror_
@@ -1904,6 +1997,9 @@ LiveStreamFileSink::writeStrippedMirrorBytes( const QByteArray& bytes, bool flus
 
 void LiveStreamFileSink::reportOutputError( CaptureOutputError error )
 {
+    if ( error != CaptureOutputError::Flush && !unresolvedOutputLossError_.has_value() ) {
+        unresolvedOutputLossError_ = error;
+    }
     const bool changed = !lastOutputError_.has_value() || *lastOutputError_ != error;
     lastOutputError_ = error;
     if ( changed ) {
@@ -1913,6 +2009,7 @@ void LiveStreamFileSink::reportOutputError( CaptureOutputError error )
 
 void LiveStreamFileSink::clearOutputError()
 {
+    unresolvedOutputLossError_.reset();
     if ( lastOutputError_.has_value() ) {
         const auto prev = *lastOutputError_;
         lastOutputError_.reset();

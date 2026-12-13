@@ -2031,15 +2031,14 @@ class SharedPtrUseCountMutationGateTest(unittest.TestCase):
         path = REPO_ROOT / "src" / "logdata" / "src" / "livestreamfilesink.cpp"
         text = path.read_text(encoding="utf-8")
         self.assertEqual(self.check(text, name=str(path)), [])
-        original = "if ( !backingFile_.isValid() )"
-        mutated = text.replace(
-            original,
-            "if ( logData_.use_count() == 1 && !backingFile_.isValid() )",
-            1,
+        probe = (
+            "\nvoid lintMutationProbe( const std::shared_ptr<int>& handle ) "
+            "{ if ( handle.use_count() == 1 ) {} }\n"
         )
-        self.assertNotEqual(mutated, text)
+        mutated = text + probe
         findings = self.check(mutated, name=str(path))
         self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0][0], text.count("\n") + 2)
 
 
 class TestPixelClickArithmetic(unittest.TestCase):

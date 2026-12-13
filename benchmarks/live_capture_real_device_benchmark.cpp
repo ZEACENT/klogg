@@ -393,7 +393,37 @@ public:
     void appendBytes( ::klogg::livecapture::Generation generation,
                       const QByteArray& bytes ) override
     {
-        source_->appendTransportBytes( generation, bytes );
+        (void) acceptBytes( generation, bytes );
+    }
+
+    ::klogg::livecapture::CaptureDeliveryResult acceptBytes(
+        ::klogg::livecapture::Generation generation, const QByteArray& bytes ) override
+    {
+        const auto delivery = source_->appendTransportBytes( generation, bytes );
+        if ( delivery.committedLines > 0u ) {
+            completedLines_ += delivery.committedLines;
+            const auto committedAt = elapsedNanoseconds( started_ );
+            if ( observation_.lifecycle.samples.size() == 3u ) {
+                observation_.lifecycle.samples.push_back(
+                    { LifecycleMilestone::FirstCommittedRecord, committedAt } );
+            }
+            observation_.lastCommittedRecordNanoseconds = committedAt;
+            observation_.linesCommitted
+                = std::max( observation_.linesCommitted, completedLines_ );
+        }
+        if ( delivery.disposition != ::klogg::livecapture::DeliveryDisposition::Complete
+             || delivery.failureCode.has_value() || delivery.notificationFailed ) {
+            ++observation_.errorCount;
+            failure_ = ::klogg::livecapture::LiveSourceError{
+                ::klogg::livecapture::ErrorCategory::Capture,
+                delivery.failureCode.value_or( "capture-delivery-failed" ),
+                ::klogg::livecapture::ErrorScope::Capture,
+                ::klogg::livecapture::RetryPolicy::Never,
+                "The acceptance capture failed to commit live bytes.",
+                {}
+            };
+        }
+        return delivery;
     }
 
     bool ready() const noexcept
@@ -511,7 +541,6 @@ private:
             firstByte_ = true;
         }
         observation_.bytesReceived += static_cast<std::uint64_t>( bytes.size() );
-        std::uint64_t newCompletedLines = 0;
         for ( const auto value : bytes ) {
             if ( value == '\0' ) {
                 nulObserved_ = true;
@@ -519,21 +548,8 @@ private:
             if ( static_cast<unsigned char>( value ) == 0x1bu ) {
                 ++observation_.ansiEscapeCount;
             }
-            if ( value == '\n' ) {
-                ++newCompletedLines;
-            }
         }
         controller_->streamBytesReceived( generation, bytes );
-        if ( newCompletedLines > 0 ) {
-            completedLines_ += newCompletedLines;
-            const auto committedAt = elapsedNanoseconds( started_ );
-            if ( observation_.lifecycle.samples.size() == 3u ) {
-                observation_.lifecycle.samples.push_back(
-                    { LifecycleMilestone::FirstCommittedRecord, committedAt } );
-            }
-            observation_.lastCommittedRecordNanoseconds = committedAt;
-            observation_.linesCommitted = completedLines_;
-        }
     }
 
     void refreshCommittedLines()

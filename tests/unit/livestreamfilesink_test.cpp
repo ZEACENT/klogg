@@ -328,10 +328,13 @@ struct LiveLogExportServiceTestAccess {
         job.ownerEventPumpForTesting_ = std::move( callback );
     }
 
-    static bool hasPendingOwnerCall( LiveLogExportJob& job )
+    static bool waitForPendingOwnerCall( LiveLogExportJob& job )
     {
-        const std::lock_guard<std::mutex> lock( job.ownerCallsMutex_ );
-        return !job.ownerCalls_.empty();
+        std::unique_lock<std::mutex> lock( job.ownerCallsMutex_ );
+        return job.ownerCallsCv_.wait_for(
+            lock, std::chrono::seconds{ 60 },
+            [ &job ] { return !job.ownerCalls_.empty() || job.isFinished(); } )
+               && !job.ownerCalls_.empty();
     }
 
     static QTimer* progressTimer( LiveLogExportJob& job )
@@ -351,20 +354,6 @@ namespace {
 QString makeExportCaptureId()
 {
     return QUuid::createUuid().toString( QUuid::WithoutBraces );
-}
-
-template <typename Predicate>
-bool waitForSemanticStateWithoutEvents( Predicate&& predicate, int timeoutMs = 5000 )
-{
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( deadline.elapsed() < timeoutMs ) {
-        if ( predicate() ) {
-            return true;
-        }
-        std::this_thread::yield();
-    }
-    return predicate();
 }
 
 template <typename Predicate>
@@ -439,10 +428,13 @@ class ExportBarrier {
 
 QByteArray makeProgressBurstSnapshot()
 {
-    // Exceed kExportSnapshotChunkBytes (256 KiB) across multiple chunks so the
-    // snapshot worker records multiple progress updates before the first timer delivery.
-    constexpr int ProgressReportCount = 300000;
-    return QByteArrayLiteral( "p\n" ).repeated( ProgressReportCount );
+    // Exceed kExportSnapshotChunkBytes (256 KiB) across multiple chunks using
+    // long lines so multiple real recordProgress() callbacks fire without
+    // incurring hundreds of thousands of per-line regex calls under ASan.
+    constexpr int LineCount = 32;
+    constexpr int LinePayloadBytes = 16 * 1024;
+    const QByteArray line = QByteArray( LinePayloadBytes, 'p' ) + '\n';
+    return line.repeated( LineCount );
 }
 
 class ExportTeardownGuard {
@@ -520,9 +512,7 @@ TEST_CASE( "Live export progress coalesces a write burst into one coarse timer d
     };
 
     snapshotBarrier.release();
-    REQUIRE( waitForSemanticStateWithoutEvents( [ & ] {
-        return klogg::livelog::LiveLogExportServiceTestAccess::hasPendingOwnerCall( *job );
-    } ) );
+    REQUIRE( klogg::livelog::LiveLogExportServiceTestAccess::waitForPendingOwnerCall( *job ) );
     CHECK( progressValues().size() == 0u );
 
     REQUIRE( waitForSemanticStateWithMetaCalls(
@@ -606,9 +596,7 @@ TEST_CASE( "Live export completion and cancellation suppress pending late progre
     };
 
     snapshotBarrier.release();
-    REQUIRE( waitForSemanticStateWithoutEvents( [ & ] {
-        return klogg::livelog::LiveLogExportServiceTestAccess::hasPendingOwnerCall( *job );
-    } ) );
+    REQUIRE( klogg::livelog::LiveLogExportServiceTestAccess::waitForPendingOwnerCall( *job ) );
     REQUIRE( waitForSemanticStateWithMetaCalls(
         job.get(), [ &publicationBarrier ] { return publicationBarrier.entered(); } ) );
     auto* const timer = klogg::livelog::LiveLogExportServiceTestAccess::progressTimer( *job );
@@ -1152,4 +1140,84 @@ TEST_CASE( "LiveStreamFileSink flushOutputForClose retry clears Flush error but 
 
     klogg::LiveStreamFileSinkCloseTestAccess::injectOutputError( *sink, CaptureOutputError::Write );
     CHECK( sink->flushOutputForClose() == CaptureOutputError::Write );
+
+    // A later transient Flush error must not mask the earlier unresolved Write loss.
+    klogg::LiveStreamFileSinkCloseTestAccess::injectOutputError( *sink, CaptureOutputError::Flush );
+    CHECK( sink->flushOutputForClose() == CaptureOutputError::Write );
+}
+
+TEST_CASE( "LiveStreamFileSink clear never truncates an externally replaced bound output file",
+           "[live-sink][clear]" )
+{
+    const auto mode = GENERATE( LiveLogSaveAnsiMode::Preserve, LiveLogSaveAnsiMode::Strip );
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, sink ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    const auto outPath = root.filePath( QStringLiteral( "replaced-on-clear.log" ) );
+    REQUIRE( sink->bindOutputFile( outPath, mode ) );
+    sink->appendUtf8( QByteArrayLiteral( "original\n" ) );
+
+    if ( !QFile::remove( outPath ) ) {
+        SUCCEED( "Platform disallows unlinking open file; skip replacement check." );
+        return;
+    }
+    {
+        QFile foreign( outPath );
+        REQUIRE( foreign.open( QIODevice::WriteOnly ) );
+        REQUIRE( foreign.write( "foreign-content\n" ) == 16 );
+    }
+
+    sink->clear();
+
+    QFile verifyForeign( outPath );
+    REQUIRE( verifyForeign.open( QIODevice::ReadOnly ) );
+    CHECK( verifyForeign.readAll() == QByteArrayLiteral( "foreign-content\n" ) );
+    CHECK( sink->outputError() == CaptureOutputError::Open );
+    CHECK( logData->getNbLine() == 0_lcount );
+}
+
+TEST_CASE( "LiveStreamFileSink rejects concurrent capture directory lease acquisition",
+           "[live-sink][lease]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    const QString sharedId = QStringLiteral( "leased-duplicate-session" );
+    auto firstLog = std::make_shared<LogData>();
+    LiveStreamFileSink firstSink( sharedId, firstLog, root.path() );
+
+    auto secondLog = std::make_shared<LogData>();
+    CHECK_THROWS_AS( LiveStreamFileSink( sharedId, secondLog, root.path() ), std::runtime_error );
+
+    const QString externalId = QStringLiteral( "externally-leased-session" );
+    QLockFile externalLease(
+        QDir( root.path() ).filePath( QStringLiteral( ".%1.lock" ).arg( externalId ) ) );
+    externalLease.setStaleLockTime( 0 );
+    REQUIRE( externalLease.tryLock( 0 ) );
+    auto thirdLog = std::make_shared<LogData>();
+    CHECK_THROWS_AS( LiveStreamFileSink( externalId, thirdLog, root.path() ), std::runtime_error );
+    externalLease.unlock();
+}
+
+TEST_CASE( "LiveStreamFileSink Strip output recovery preserves active partial line",
+           "[live-sink][strip][recovery]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, sink ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    const auto outPath = root.filePath( QStringLiteral( "strip-recovery.log" ) );
+    REQUIRE( sink->bindOutputFile( outPath, LiveLogSaveAnsiMode::Strip ) );
+
+    sink->appendUtf8( QByteArrayLiteral( "ok\n\x1b[3" ) );
+    if ( !QFile::remove( outPath ) ) {
+        SUCCEED( "Platform disallows unlinking open file; skip delete recovery check." );
+        return;
+    }
+
+    REQUIRE( sink->ensureBoundOutputFile() );
+    sink->appendUtf8( QByteArrayLiteral( "1mred\x1b[0m\n" ) );
+    sink->finishInput();
+
+    QFile verifyOut( outPath );
+    REQUIRE( verifyOut.open( QIODevice::ReadOnly ) );
+    CHECK( verifyOut.readAll() == QByteArrayLiteral( "ok\nred\n" ) );
 }

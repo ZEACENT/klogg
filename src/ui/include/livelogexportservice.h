@@ -105,6 +105,7 @@ private:
     QTimer* progressTimer_ = nullptr;
     struct OwnerCall;
     std::mutex ownerCallsMutex_;
+    std::condition_variable ownerCallsCv_;
     std::deque<std::shared_ptr<OwnerCall>> ownerCalls_;
     mutable std::mutex stateMutex_;
     std::condition_variable finishedCondition_;

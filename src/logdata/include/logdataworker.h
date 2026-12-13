@@ -171,6 +171,17 @@ public:
         data_->hash_.tailHashStale = true;
     }
 
+    void setManagedHeaderDigestState( FileDigest&& digest, qint64 bytes )
+    {
+        data_->managedHeaderDigest_ = std::move( digest );
+        data_->managedHeaderBytes_ = bytes;
+    }
+
+    void markManagedHeaderDigestFull( qint64 maxHeaderBytes )
+    {
+        data_->managedHeaderBytes_ = maxHeaderBytes;
+    }
+
     quint64 appendManagedHeaderDigest( const char* data, size_t size, qint64 maxHeaderBytes )
     {
         if ( data_->managedHeaderBytes_ < maxHeaderBytes ) {
@@ -202,17 +213,6 @@ public:
 
     void clearTrailingAdditionalSpaces()
     {
-        data_->trailingAdditionalSpaces_ = 0;
-        data_->trailingAdditionalSpacesValid_ = false;
-    }
-
-    void restoreSnapshotState( IndexedContentSnapshot::Ptr snapshot, IndexedHash hash,
-                               LineLength maxLength, QTextCodec* encodingGuess )
-    {
-        data_->contentSnapshot_ = std::move( snapshot );
-        data_->hash_ = hash;
-        data_->maxLength_ = maxLength;
-        data_->encodingGuess_ = encodingGuess;
         data_->trailingAdditionalSpaces_ = 0;
         data_->trailingAdditionalSpacesValid_ = false;
     }

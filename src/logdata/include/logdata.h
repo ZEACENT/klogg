@@ -187,6 +187,7 @@ class LogData : public SearchableLogData {
 
     void reOpenFile() const;
     void finishOperation();
+    void reconcileDeferredManagedAppend();
     void scheduleManagedLoadingFinished( int delayMs );
     void deliverManagedLoadingFinished();
     void syncDetectedDisplayEncoding( bool allowInterpretationSignal );
@@ -195,7 +196,8 @@ class LogData : public SearchableLogData {
                                            QString ( *processLine )( QString&& ) ) const;
 
   private:
-    mutable std::unique_ptr<FileHolder> attached_file_;
+    mutable std::shared_ptr<FileHolder> attached_file_;
+    std::shared_ptr<FileHolder> activeOperationHolder_;
 
     // Indexing data, read by us, written by the worker thread
     std::shared_ptr<IndexingData> indexing_data_;
@@ -211,6 +213,7 @@ class LogData : public SearchableLogData {
     bool displayEncodingExplicit_ = false;
     bool hasCompletedLoad_ = false;
     bool managedFile_ = false;
+    bool managedAppendDeferred_ = false;
     bool managedLoadingFinishedQueued_ = false;
     QTimer managedLoadingFinishedTimer_;
     enum class PreparedPhase : uint8_t { Native, Ready, Announced };

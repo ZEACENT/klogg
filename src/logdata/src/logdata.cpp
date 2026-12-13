@@ -193,7 +193,12 @@ LogData::LogData()
 LogData::LogData( std::shared_ptr<IndexingData> index, const QString& preparedPath )
     : SearchableLogData()
     , indexing_data_( std::move( index ) )
-    , operationQueue_( [ this ] { attached_file_->attachReader(); } )
+    , operationQueue_( [ this ] {
+        activeOperationHolder_ = attached_file_;
+        if ( activeOperationHolder_ ) {
+            activeOperationHolder_->attachReader();
+        }
+    } )
     , codec_( QTextCodec::codecForName( "UTF-8" ) )
 {
     // A private source must not subscribe to global events from another owner
@@ -319,7 +324,7 @@ void LogData::attachFile( const QString& fileName )
 
     indexingFileName_ = fileName;
     watchedFilePath_ = QDir::cleanPath( QFileInfo( indexingFileName_ ).absoluteFilePath() );
-    attached_file_.reset( new FileHolder( keepFileClosed_ ) );
+    attached_file_ = std::make_shared<FileHolder>( keepFileClosed_ );
     attached_file_->open( indexingFileName_ );
 
     operationQueue_.enqueueOperation<AttachOperation>( fileName );
@@ -348,7 +353,7 @@ bool LogData::attachManagedFile( const QString& fileName )
     indexingFileName_ = fileName;
     watchedFilePath_ = QDir::cleanPath( QFileInfo( indexingFileName_ ).absoluteFilePath() );
     managedFile_ = true;
-    attached_file_ = std::make_unique<FileHolder>( keepFileClosed_ );
+    attached_file_ = std::make_shared<FileHolder>( keepFileClosed_ );
     attached_file_->open( indexingFileName_ );
     operationQueue_.setWorkerFileName( indexingFileName_ );
 
@@ -378,11 +383,12 @@ bool LogData::indexManagedAppend( const char* data, size_t size, qint64 expected
         return true;
     }
 
-    // Serialize managed appends against any in-flight asynchronous reindexing
-    // (e.g. Reload or encoding change) so the worker cannot mutate the same
-    // FileBackedIndexedStorage concurrently or overwrite our newer snapshot.
+    // Avoid blocking the UI thread joining an in-flight Reload or watcher check.
+    // The new bytes are already flushed to disk; defer reconciliation until the
+    // active worker operation finishes cleanly.
     if ( operationQueue_.isBusy() ) {
-        operationQueue_.waitForWorkerDone();
+        managedAppendDeferred_ = true;
+        return true;
     }
 
     const auto previousLineCount = doGetNbLine();
@@ -462,7 +468,7 @@ bool LogData::rebindManagedFile( const QString& newFileName,
 
     indexingFileName_ = newFileName;
     watchedFilePath_ = QDir::cleanPath( QFileInfo( indexingFileName_ ).absoluteFilePath() );
-    attached_file_ = std::make_unique<FileHolder>( keepFileClosed_ );
+    attached_file_ = std::make_shared<FileHolder>( keepFileClosed_ );
     attached_file_->open( indexingFileName_ );
     operationQueue_.setWorkerFileName( indexingFileName_ );
 
@@ -515,7 +521,7 @@ bool LogData::resetManagedFile( const QString& fileName )
 
     indexingFileName_ = fileName;
     watchedFilePath_ = QDir::cleanPath( QFileInfo( indexingFileName_ ).absoluteFilePath() );
-    attached_file_ = std::make_unique<FileHolder>( keepFileClosed_ );
+    attached_file_ = std::make_shared<FileHolder>( keepFileClosed_ );
     attached_file_->open( indexingFileName_ );
     operationQueue_.setWorkerFileName( indexingFileName_ );
 
@@ -605,7 +611,7 @@ std::unique_ptr<LogData> LogData::fromPrepared( std::unique_ptr<PreparedFileSour
         model->codec_.setCodec( index.getForcedEncoding() ? index.getForcedEncoding()
                                                          : index.getEncodingGuess() );
     }
-    model->attached_file_ = std::make_unique<FileHolder>( model->keepFileClosed_ );
+    model->attached_file_ = std::make_shared<FileHolder>( model->keepFileClosed_ );
     const auto& identity = source->metadata_.identity;
     if ( !model->attached_file_->adoptForReader(
              source->path_, source->file_, FileId{ identity.file, identity.device } ) ) {
@@ -762,6 +768,31 @@ void LogData::finishOperation()
     }
 }
 
+void LogData::reconcileDeferredManagedAppend()
+{
+    if ( !managedFile_ || !managedAppendDeferred_ || retiring_ || shuttingDown_
+         || operationQueue_.isBusy() ) {
+        return;
+    }
+    managedAppendDeferred_ = false;
+    const QFileInfo fileInfo( indexingFileName_ );
+    const auto snapshot = indexedContentSnapshot();
+    if ( !fileInfo.exists() ) {
+        return;
+    }
+    const auto diskIdentity = klogg::platform::fileIdentity( indexingFileName_ );
+    const auto snapshotIdentity
+        = snapshot ? snapshot->fileIdentity() : std::optional<klogg::platform::FileIdentity>{};
+    if ( !snapshot || !snapshot->isFileBacked() || fileInfo.size() < snapshot->byteSize()
+         || ( diskIdentity && snapshotIdentity && *diskIdentity != *snapshotIdentity ) ) {
+        operationQueue_.enqueueOperation<FullReindexOperation>();
+        return;
+    }
+    if ( fileInfo.size() > snapshot->byteSize() ) {
+        operationQueue_.enqueueOperation<PartialReindexOperation>();
+    }
+}
+
 void LogData::indexingFinished( LoadingStatus status )
 {
     if ( shuttingDown_ || !attached_file_ ) {
@@ -773,7 +804,12 @@ void LogData::indexingFinished( LoadingStatus status )
     // with the tail of the indexing operation on slower/x86 builds.
     operationQueue_.waitForWorkerDone();
 
-    attached_file_->detachReader();
+    if ( auto operationHolder = std::exchange( activeOperationHolder_, nullptr ) ) {
+        operationHolder->detachReader();
+    }
+    else {
+        attached_file_->detachReader();
+    }
     if ( retiring_ ) {
         finishOperation();
         return;
@@ -805,6 +841,7 @@ void LogData::indexingFinished( LoadingStatus status )
     Q_EMIT loadingFinished( status );
 
     finishOperation();
+    reconcileDeferredManagedAppend();
 }
 
 void LogData::indexingTruncated()
@@ -826,7 +863,12 @@ void LogData::checkFileChangesFinished( MonitoredFileStatus status )
     // reader or scheduling follow-up operations.
     operationQueue_.waitForWorkerDone();
 
-    attached_file_->detachReader();
+    if ( auto operationHolder = std::exchange( activeOperationHolder_, nullptr ) ) {
+        operationHolder->detachReader();
+    }
+    else {
+        attached_file_->detachReader();
+    }
     if ( retiring_ ) {
         finishOperation();
         return;
@@ -859,6 +901,7 @@ void LogData::checkFileChangesFinished( MonitoredFileStatus status )
     }
 
     finishOperation();
+    reconcileDeferredManagedAppend();
 }
 
 //

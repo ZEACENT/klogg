@@ -932,6 +932,13 @@ void IndexOperation::doIndex( QFile& file, OffsetInFile initialPosition,
     LOG_DEBUG << "Indexed up to " << state.pos;
 
     scopedAccessor.setHeaderHash( headerHash, hashSize );
+    if ( state.preserveExistingHeaderHash ) {
+        scopedAccessor.markManagedHeaderDigestFull( IndexingBlockSize );
+    }
+    else {
+        scopedAccessor.setManagedHeaderDigestState( std::move( state.headerDigest ),
+                                                    state.headerHashedBytes );
+    }
     scopedAccessor.setTailHash( tailHash, tailOffset, hashSize );
 
     scopedAccessor.setEncodingGuess( state.encodingGuess );
@@ -1063,22 +1070,11 @@ OperationResult FullIndexOperation::run()
 
 OperationResult PartialIndexOperation::run()
 {
-    IndexedContentSnapshot::Ptr savedSnapshot;
-    IndexedHash savedHash{};
-    LineLength savedMaxLength{ 0 };
-    QTextCodec* savedGuess = nullptr;
-    {
-        IndexingData::ConstAccessor constAccessor{ indexing_data_.get() };
-        savedSnapshot = constAccessor.getContentSnapshot();
-        savedHash = constAccessor.getHash();
-        savedMaxLength = constAccessor.getMaxLength();
-        savedGuess = constAccessor.getEncodingGuess();
-    }
-
     try {
         LOG_INFO << "PartialIndexOperation::run(), file " << fileName_.toStdString();
 
-        const auto initialPosition = OffsetInFile( savedHash.size );
+        const auto initialPosition
+            = OffsetInFile( IndexingData::ConstAccessor{ indexing_data_.get() }.getIndexedSize() );
 
         LOG_INFO << "PartialIndexOperation: Starting the count at " << initialPosition << " ...";
 
@@ -1098,17 +1094,13 @@ OperationResult PartialIndexOperation::run()
             IssueReporter::askUserAndReportIssue( IssueTemplate::Exception, errorString );
         } );
 
+        // A failed partial pass may have already advanced the shared file-backed
+        // line storage or streaming full digest before throwing. Clear unconditionally
+        // so subsequent checks rebuild cleanly from offset 0 instead of failing with
+        // storage/digest mismatches.
         {
             IndexingData::MutateAccessor scopedAccessor{ indexing_data_.get() };
-            if ( rebuiltFromStart_ ) {
-                scopedAccessor.clear( settings_ );
-            }
-            else {
-                // Restore the pre-operation coherent snapshot, extent, and fast-change
-                // digests so a failed mid-stream read never leaves extent ahead of digests.
-                scopedAccessor.restoreSnapshotState( savedSnapshot, savedHash, savedMaxLength,
-                                                     savedGuess );
-            }
+            scopedAccessor.clear( settings_ );
         }
 
         Q_EMIT indexingFinished( false );
@@ -1201,36 +1193,23 @@ MonitoredFileStatus CheckFileChangesOperation::doCheckFileChanges()
             isFileModified = headerDigest != indexedHash.headerDigest;
 
             if ( !isFileModified ) {
-                if ( indexedHash.tailHashStale && previousSnapshot
-                     && previousSnapshot->isFileBacked()
-                     && previousSnapshot->byteSize() == indexedHash.size ) {
-                    const auto hashSize = std::min<qint64>( indexedHash.size, IndexingBlockSize );
-                    const auto tailOffset = indexedHash.size - hashSize;
-                    quint64 computedTail = indexedHash.headerDigest;
-                    if ( tailOffset > 0 ) {
-                        FileDigest snapTailDigest;
-                        const auto snapTail = previousSnapshot->readBytes( tailOffset, hashSize );
-                        snapTailDigest.addData( snapTail.constData(),
-                                                static_cast<size_t>( snapTail.size() ) );
-                        computedTail = snapTailDigest.digest();
-                    }
-                    indexedHash.tailOffset = tailOffset;
-                    indexedHash.tailSize = hashSize;
-                    indexedHash.tailDigest = computedTail;
-                    indexedHash.tailHashStale = false;
-                    IndexingData::MutateAccessor mutateAccessor{ indexing_data_.get() };
-                    if ( mutateAccessor.getIndexedSize() == indexedHash.size ) {
-                        mutateAccessor.setTailHash( computedTail, tailOffset, hashSize );
-                    }
+                if ( indexedHash.tailHashStale ) {
+                    // No consumed-byte tail baseline exists for this >5 MiB managed
+                    // extent; never synthesize a baseline from live disk bytes (which
+                    // would self-match an in-place edit). Force a clean rebuild.
+                    LOG_INFO << "Managed tail hash stale; requiring rebuild on external change";
+                    isFileModified = true;
                 }
-                file.seek( indexedHash.tailOffset );
-                const auto tailDigest = getDigest( indexedHash.tailSize );
+                else {
+                    file.seek( indexedHash.tailOffset );
+                    const auto tailDigest = getDigest( indexedHash.tailSize );
 
-                LOG_INFO << "indexed tail xxhash " << indexedHash.tailDigest;
-                LOG_INFO << "current tail xxhash " << tailDigest << ", size "
-                         << indexedHash.tailSize;
+                    LOG_INFO << "indexed tail xxhash " << indexedHash.tailDigest;
+                    LOG_INFO << "current tail xxhash " << tailDigest << ", size "
+                             << indexedHash.tailSize;
 
-                isFileModified = tailDigest != indexedHash.tailDigest;
+                    isFileModified = tailDigest != indexedHash.tailDigest;
+                }
             }
         }
         else {

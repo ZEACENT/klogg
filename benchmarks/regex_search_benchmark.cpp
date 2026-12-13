@@ -47,6 +47,7 @@
 #include <QSaveFile>
 #include <QStorageInfo>
 #include <QSysInfo>
+#include <QTemporaryDir>
 #include <QTextStream>
 #include <QTimer>
 

@@ -264,6 +264,7 @@ class LiveStreamFileSink : public QObject {
     bool pendingGenerationSeparator_ = false;
     bool lastWrittenByteWasNewline_ = true;
     std::optional<CaptureOutputError> lastOutputError_;
+    std::optional<CaptureOutputError> unresolvedOutputLossError_;
     std::optional<CaptureOutputError> closeFlushErrorForTesting_;
     std::optional<CaptureFailure> failNextAppendForTesting_;
 
