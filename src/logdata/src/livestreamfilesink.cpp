@@ -448,11 +448,19 @@ bool LiveStreamFileSink::openBackingFile(
     return true;
 }
 
+IndexedContentSnapshot::Ptr LiveStreamFileSink::syncedSnapshot()
+{
+    if ( isManagerOpen( backingFile_ ) && !backingFile_.isDeletedOnDisk() ) {
+        (void) logData_->syncManagedFileForSnapshot( backingFile_.currentFileSize() );
+    }
+    return logData_->indexedContentSnapshot();
+}
+
 bool LiveStreamFileSink::prepareTempRawBacking(
     RollingFileManager& outTempBacking,
     std::optional<klogg::platform::FileIdentity>& outTempId )
 {
-    const auto snapshot = logData_->indexedContentSnapshot();
+    const auto snapshot = syncedSnapshot();
     QSaveFile stagedTemp( tempCaptureLogPath_ );
     if ( !stagedTemp.open( QIODevice::WriteOnly ) ) {
         return false;
@@ -812,7 +820,7 @@ bool LiveStreamFileSink::bindOutputFile( const QString& outputPath, LiveLogSaveA
 
     if ( ansiMode == LiveLogSaveAnsiMode::Preserve ) {
         if ( mode == OutputBindMode::FreshSave ) {
-            const auto snapshot = logData_->indexedContentSnapshot();
+            const auto snapshot = syncedSnapshot();
             RollingFileManager stagedTempBacking;
             std::optional<klogg::platform::FileIdentity> stagedTempId;
             bool movedLogDataToTemp = false;
@@ -927,7 +935,7 @@ bool LiveStreamFileSink::bindOutputFile( const QString& outputPath, LiveLogSaveA
             }
             else if ( !QFileInfo::exists( outputPath ) ) {
                 // Destination missing on restore: publish current capture (if any) without overwrite.
-                const auto snapshot = logData_->indexedContentSnapshot();
+                const auto snapshot = syncedSnapshot();
                 const auto pub = klogg::stagedoutput::publishSibling(
                     outputPath, [ &snapshot ]( QIODevice* device ) {
                         if ( !snapshot ) {
@@ -1021,7 +1029,7 @@ bool LiveStreamFileSink::bindOutputFile( const QString& outputPath, LiveLogSaveA
     RollingFileManager nextStrip( outputPath, rollingMaxFileSize_, rollingBackupCount_ );
     bool seedCaptureFromRestoredOutput = false;
     if ( mode == OutputBindMode::FreshSave ) {
-        const auto snapshot = logData_->indexedContentSnapshot();
+        const auto snapshot = syncedSnapshot();
         std::optional<klogg::platform::FileIdentity> suspendedBackingId;
         std::optional<klogg::platform::FileIdentity> suspendedStripId;
         if ( isManagerOpen( backingFile_ ) && backingFile_.refersToPath( outputPath ) ) {
@@ -1097,7 +1105,7 @@ bool LiveStreamFileSink::bindOutputFile( const QString& outputPath, LiveLogSaveA
                 = backingFile_.currentFileSize() == 0 && QFileInfo( outputPath ).size() > 0;
         }
         else if ( !QFileInfo::exists( outputPath ) ) {
-            const auto snapshot = logData_->indexedContentSnapshot();
+            const auto snapshot = syncedSnapshot();
             const auto pub = klogg::stagedoutput::publishSibling(
                 outputPath, [ &snapshot, codec ]( QIODevice* device ) {
                     if ( !snapshot ) {
@@ -1225,7 +1233,7 @@ bool LiveStreamFileSink::ensureBoundOutputFile()
 
 bool LiveStreamFileSink::recreateDeletedPreserveOutput()
 {
-    const auto snapshot = logData_->indexedContentSnapshot();
+    const auto snapshot = syncedSnapshot();
     const bool wasUsingBoundBacking = activeBackingPath_ == boundOutputFile_;
     if ( wasUsingBoundBacking ) {
         backingFile_.close();
@@ -1319,7 +1327,7 @@ bool LiveStreamFileSink::recreateDeletedPreserveOutput()
 
 bool LiveStreamFileSink::recreateDeletedStripOutput()
 {
-    const auto snapshot = logData_->indexedContentSnapshot();
+    const auto snapshot = syncedSnapshot();
     QTextCodec* codec = logData_->getDisplayEncoding();
     if ( !codec ) {
         codec = QTextCodec::codecForName( "UTF-8" );
@@ -1443,6 +1451,11 @@ LiveStreamFileSink::beginOutputExport( LiveLogSaveAnsiMode ansiMode, qint64 maxi
 {
     std::lock_guard<std::recursive_mutex> lock( mutex_ );
     if ( pendingExport_.has_value() ) {
+        return std::nullopt;
+    }
+
+    if ( isManagerOpen( backingFile_ ) && !backingFile_.isDeletedOnDisk()
+         && !logData_->syncManagedFileForSnapshot( backingFile_.currentFileSize() ) ) {
         return std::nullopt;
     }
 

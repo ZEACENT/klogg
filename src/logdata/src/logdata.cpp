@@ -542,6 +542,69 @@ bool LogData::resetManagedFile( const QString& fileName )
     return true;
 }
 
+bool LogData::syncManagedFileForSnapshot( qint64 expectedMinimumByteSize )
+{
+    if ( retiring_ || shuttingDown_ || !managedFile_ || !attached_file_ ) {
+        return false;
+    }
+
+    const auto currentSnapshot = indexedContentSnapshot();
+    const bool snapshotBehind
+        = !currentSnapshot || !currentSnapshot->isFileBacked()
+          || currentSnapshot->byteSize() < expectedMinimumByteSize;
+    if ( !managedAppendDeferred_ && !operationQueue_.isBusy() && !snapshotBehind ) {
+        return true;
+    }
+
+    operationQueue_.interrupt();
+    operationQueue_.waitForWorkerDone();
+    managedAppendDeferred_ = false;
+
+    const auto postWaitSnapshot = indexedContentSnapshot();
+    const QFileInfo fileInfo( indexingFileName_ );
+    const qint64 diskSize = fileInfo.exists() ? fileInfo.size() : qint64{ 0 };
+    const qint64 targetSize = std::max( expectedMinimumByteSize, diskSize );
+    const auto diskIdentity = klogg::platform::fileIdentity( indexingFileName_ );
+    const auto snapshotIdentity = postWaitSnapshot ? postWaitSnapshot->fileIdentity()
+                                                   : std::optional<klogg::platform::FileIdentity>{};
+    const bool sameIdentity = !diskIdentity || !snapshotIdentity
+                              || *diskIdentity == *snapshotIdentity;
+    if ( postWaitSnapshot && postWaitSnapshot->isFileBacked() && sameIdentity
+         && postWaitSnapshot->byteSize() >= targetSize ) {
+        return true;
+    }
+
+    const auto previousLineCount = doGetNbLine();
+    const qint64 previousByteSize
+        = postWaitSnapshot ? postWaitSnapshot->byteSize() : qint64{ 0 };
+    QFile file( indexingFileName_ );
+    if ( !klogg::platform::openFileSharedForReplacement( file, QIODevice::ReadOnly ) ) {
+        LOG_ERROR << "LogData::syncManagedFileForSnapshot failed to open "
+                  << indexingFileName_.toStdString();
+        return false;
+    }
+    const auto settings = IndexingSettings::capture();
+    QTextCodec* forcedEncoding
+        = IndexingData::ConstAccessor{ indexing_data_.get() }.getForcedEncoding();
+    if ( !klogg::indexing::indexManagedFileInitial( *indexing_data_, file, settings,
+                                                    forcedEncoding ) ) {
+        return false;
+    }
+
+    syncDetectedDisplayEncoding( true );
+    lastModifiedDate_ = QDateTime::currentDateTime();
+    if ( file.size() < previousByteSize || !sameIdentity ) {
+        fileChangedOnDisk_ = MonitoredFileStatus::Truncated;
+        Q_EMIT fileChanged( MonitoredFileStatus::Truncated );
+        scheduleManagedLoadingFinished( 0 );
+    }
+    else if ( doGetNbLine() != previousLineCount ) {
+        Q_EMIT fileChanged( MonitoredFileStatus::DataAdded );
+        scheduleManagedLoadingFinished( 0 );
+    }
+    return true;
+}
+
 void LogData::flushManagedLoadingFinished()
 {
     if ( !managedLoadingFinishedQueued_ ) {
@@ -785,6 +848,8 @@ void LogData::reconcileDeferredManagedAppend()
         = snapshot ? snapshot->fileIdentity() : std::optional<klogg::platform::FileIdentity>{};
     if ( !snapshot || !snapshot->isFileBacked() || fileInfo.size() < snapshot->byteSize()
          || ( diskIdentity && snapshotIdentity && *diskIdentity != *snapshotIdentity ) ) {
+        fileChangedOnDisk_ = MonitoredFileStatus::Truncated;
+        Q_EMIT fileChanged( MonitoredFileStatus::Truncated );
         operationQueue_.enqueueOperation<FullReindexOperation>();
         return;
     }

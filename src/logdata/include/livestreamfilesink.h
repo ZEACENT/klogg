@@ -219,6 +219,7 @@ class LiveStreamFileSink : public QObject {
                           = std::nullopt );
     bool prepareTempRawBacking( RollingFileManager& outTempBacking,
                                 std::optional<klogg::platform::FileIdentity>& outTempId );
+    IndexedContentSnapshot::Ptr syncedSnapshot();
     void syncTrailingNewlineStateFromFile( const QString& path );
     bool isBoundInPreserveMode() const;
     bool isBoundInStripMode() const;

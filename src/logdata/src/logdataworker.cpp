@@ -942,6 +942,7 @@ void IndexOperation::doIndex( QFile& file, OffsetInFile initialPosition,
     scopedAccessor.setTailHash( tailHash, tailOffset, hashSize );
 
     scopedAccessor.setEncodingGuess( state.encodingGuess );
+    scopedAccessor.setTrailingAdditionalSpaces( state.additional_spaces );
     scopedAccessor.setContentSnapshot( finalSnapshot );
 
     const auto indexingEndTime = high_resolution_clock::now();
@@ -1060,7 +1061,11 @@ OperationResult FullIndexOperation::run()
         // snapshot to preserve, and partial blocks may already have been published.
         {
             IndexingData::MutateAccessor scopedAccessor{ indexing_data_.get() };
+            QTextCodec* forcedEncoding = scopedAccessor.getForcedEncoding();
             scopedAccessor.clear( settings_ );
+            if ( forcedEncoding != nullptr ) {
+                scopedAccessor.forceEncoding( forcedEncoding );
+            }
         }
 
         Q_EMIT indexingFinished( false );
@@ -1100,7 +1105,11 @@ OperationResult PartialIndexOperation::run()
         // storage/digest mismatches.
         {
             IndexingData::MutateAccessor scopedAccessor{ indexing_data_.get() };
+            QTextCodec* forcedEncoding = scopedAccessor.getForcedEncoding();
             scopedAccessor.clear( settings_ );
+            if ( forcedEncoding != nullptr ) {
+                scopedAccessor.forceEncoding( forcedEncoding );
+            }
         }
 
         Q_EMIT indexingFinished( false );

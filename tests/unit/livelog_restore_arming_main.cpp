@@ -22,10 +22,13 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QEvent>
+#include <QThreadPool>
 
 #include <logger.h>
 
 #include "configuration.h"
+#include "filewatcher.h"
 #include "livestreamfilesink.h"
 #include <persistentinfo.h>
 
@@ -68,5 +71,13 @@ int main( int argc, char* argv[] )
 
     const auto result = Catch::Session().run( argc, argv );
     klogg::LiveStreamFileSink::shutdownBackgroundWorkers();
+    QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
+    QCoreApplication::processEvents();
+    QThreadPool::globalInstance()->waitForDone();
+#ifdef KLOGG_TESTING
+    if ( auto* watcher = FileWatcher::existingInstanceForTest(); watcher != nullptr ) {
+        (void) watcher->waitForIdleForTest( 5000 );
+    }
+#endif
     return result;
 }

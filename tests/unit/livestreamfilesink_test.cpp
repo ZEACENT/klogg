@@ -1221,3 +1221,45 @@ TEST_CASE( "LiveStreamFileSink Strip output recovery preserves active partial li
     REQUIRE( verifyOut.open( QIODevice::ReadOnly ) );
     CHECK( verifyOut.readAll() == QByteArrayLiteral( "ok\nred\n" ) );
 }
+
+TEST_CASE( "Live export includes deferred managed append bytes flushed while reload is busy",
+           "[live-sink][live-save-cutover][deferred]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, sink ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    sink->appendUtf8( QByteArrayLiteral( "initial-line\n" ) );
+
+    // Trigger an asynchronous reload and immediately append while the worker is busy.
+    logData->reload();
+    sink->appendUtf8( QByteArrayLiteral( "deferred-batch\n" ) );
+
+    const auto outPath = root.filePath( QStringLiteral( "deferred-export.log" ) );
+    klogg::livelog::LiveLogExportService service( sink );
+    const auto job = service.start( outPath, LiveLogSaveAnsiMode::Preserve, 4096 );
+    REQUIRE( job != nullptr );
+    job->waitForFinished();
+    REQUIRE( job->result() == klogg::livelog::LiveLogExportResult::Succeeded );
+
+    QFile exported( outPath );
+    REQUIRE( exported.open( QIODevice::ReadOnly ) );
+    CHECK( exported.readAll() == QByteArrayLiteral( "initial-line\ndeferred-batch\n" ) );
+}
+
+TEST_CASE( "Managed append preserves exact tab width after worker reload on trailing tab line",
+           "[live-sink][tabs]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, sink ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    sink->appendUtf8( QByteArrayLiteral( "1234567\t\n\t" ) );
+
+    QSignalSpy loadedSpy( logData.get(), &SearchableLogData::loadingFinished );
+    REQUIRE( loadedSpy.isValid() );
+    logData->reload();
+    REQUIRE( waitUiState( [ & ] { return loadedSpy.count() > 0; } ) );
+
+    sink->appendUtf8( QByteArrayLiteral( "12345678\n" ) );
+    // Line 1 is "\t12345678" -> tab expands to 8 spaces + 8 chars = 16 columns.
+    CHECK( logData->getMaxLength() == 16_length );
+}

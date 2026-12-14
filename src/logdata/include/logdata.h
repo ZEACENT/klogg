@@ -118,6 +118,9 @@ class LogData : public SearchableLogData {
     // Resets the managed file index from offset 0 (used on clear or rolling
     // rotation), emitting MonitoredFileStatus::Truncated.
     bool resetManagedFile( const QString& fileName );
+    // Reconciles any deferred managed append bytes or in-flight worker work so
+    // indexedContentSnapshot() reflects all bytes flushed to disk.
+    bool syncManagedFileForSnapshot( qint64 expectedMinimumByteSize = 0 );
     // Synchronously flushes any coalesced loadingFinished timer for managed appends.
     void flushManagedLoadingFinished();
     // Returns the currently attached file path.
