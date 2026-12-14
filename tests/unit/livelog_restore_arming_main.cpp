@@ -74,10 +74,6 @@ int main( int argc, char* argv[] )
     QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
     QCoreApplication::processEvents();
     QThreadPool::globalInstance()->waitForDone();
-#ifdef KLOGG_TESTING
-    if ( auto* watcher = FileWatcher::existingInstanceForTest(); watcher != nullptr ) {
-        (void) watcher->waitForIdleForTest( 5000 );
-    }
-#endif
+    FileWatcher::shutdownBackgroundWorkers();
     return result;
 }

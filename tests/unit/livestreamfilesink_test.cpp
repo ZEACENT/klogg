@@ -987,7 +987,7 @@ TEST_CASE( "LiveStreamFileSink migrates legacy segment_*.log files on startup",
         REQUIRE( seg.open( QIODevice::WriteOnly ) );
         REQUIRE( seg.write( bytes ) == bytes.size() );
     };
-    writeSegment( QStringLiteral( "segment_000001.log" ), QByteArrayLiteral( "second\n" ) );
+    writeSegment( QStringLiteral( "segment_000001.log" ), QByteArrayLiteral( "second" ) );
     writeSegment( QStringLiteral( "segment_000000.log" ), QByteArrayLiteral( "first\n" ) );
     writeSegment( QStringLiteral( "segment_000010.log" ), QByteArrayLiteral( "tenth\n" ) );
 
@@ -1262,4 +1262,28 @@ TEST_CASE( "Managed append preserves exact tab width after worker reload on trai
     sink->appendUtf8( QByteArrayLiteral( "12345678\n" ) );
     // Line 1 is "\t12345678" -> tab expands to 8 spaces + 8 chars = 16 columns.
     CHECK( logData->getMaxLength() == 16_length );
+}
+
+TEST_CASE( "Snapshot sync on verified growth preserves complete-row identities",
+           "[live-sink][live-save-cutover][deferred]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+    auto [ logData, sink ] = makeLiveExportSink( makeExportCaptureId(), root.path() );
+    sink->appendUtf8( QByteArrayLiteral( "line-zero\nline-one\n" ) );
+
+    const auto beforeSnapshot = logData->createReadSnapshot( klogg::SnapshotScope::PresentedRows );
+    REQUIRE( beforeSnapshot );
+    const auto rowZeroId = beforeSnapshot->row( 0_lnum ).identity;
+
+    // Append directly to the backing file to simulate deferred growth on disk.
+    {
+        QFile diskFile( sink->backingFilePath() );
+        REQUIRE( diskFile.open( QIODevice::WriteOnly | QIODevice::Append ) );
+        REQUIRE( diskFile.write( "line-two\n" ) == 9 );
+    }
+
+    REQUIRE( logData->syncManagedFileForSnapshot( 28 ) );
+    CHECK( logData->getNbLine() == 3_lcount );
+    CHECK( logData->rowForIdentity( rowZeroId ) == 0_lnum );
 }

@@ -39,12 +39,6 @@
 #include "filewatcher.h"
 #include "logdata.h"
 
-// Generous bound for "the dispatched efsw work completed"; it only has to
-// outlast a loaded runner, it is not a latency budget. The unit tests assert
-// the executing thread instead of the elapsed time, so CI keeps checking the
-// non-blocking contract without gating on machine speed.
-constexpr int WorkerIdleTimeoutMs = 5000;
-
 TEST_CASE( "Retiring one source preserves another owner's watcher after reload and polling",
            "[filewatcher-ownership]" )
 {
@@ -59,7 +53,7 @@ TEST_CASE( "Retiring one source preserves another owner's watcher after reload a
     }
     QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
     auto& watcher = FileWatcher::getFileWatcher();
-    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+    watcher.waitUntilIdleForTest();
     const auto baseline = watcher.watchedFileCountForTest();
     auto first = std::make_unique<LogData>();
     auto second = std::make_unique<LogData>();
@@ -73,12 +67,12 @@ TEST_CASE( "Retiring one source preserves another owner's watcher after reload a
     first->reload(); // Re-registering the same owner must not leak another claim.
     REQUIRE( firstLoaded.safeWait( 10000 ) );
     REQUIRE( QMetaObject::invokeMethod( &watcher, "checkWatches", Qt::DirectConnection ) );
-    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+    watcher.waitUntilIdleForTest();
     REQUIRE( watcher.watchedFileCountForTest() == baseline + 1 );
     if ( closeFirst ) first.reset();
     else second.reset();
     auto* survivor = closeFirst ? second.get() : first.get();
-    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+    watcher.waitUntilIdleForTest();
     REQUIRE( watcher.watchedFileCountForTest() == baseline + 1 );
     SafeQSignalSpy changed( survivor, &SearchableLogData::loadingFinished );
     {
@@ -92,7 +86,7 @@ TEST_CASE( "Retiring one source preserves another owner's watcher after reload a
     REQUIRE( waitUiState( [&] { return changed.count() > 0 && survivor->getNbLine() == 2_lcount; } ) );
     first.reset();
     second.reset();
-    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+    watcher.waitUntilIdleForTest();
     CHECK( watcher.watchedFileCountForTest() == baseline );
 }
 
@@ -151,7 +145,7 @@ TEST_CASE( "FileWatcher addFile returns immediately without blocking caller" )
     // expression unless KLOGG_PERF_GATES is set, and CI never sets it.
     const auto callerThread = std::this_thread::get_id();
     watcher.addFile( tempFile.fileName(), &tempFile );
-    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+    watcher.waitUntilIdleForTest();
     REQUIRE( watcher.efswOperationThreadForTest() != callerThread );
 
     watcher.removeFile( tempFile.fileName(), &tempFile );
@@ -185,7 +179,7 @@ TEST_CASE( "FileWatcher::updateConfiguration returns immediately" )
     // enableWatch must run on the serial worker, not on the calling thread.
     const auto callerThread = std::this_thread::get_id();
     watcher.updateConfiguration();
-    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+    watcher.waitUntilIdleForTest();
     REQUIRE( watcher.efswOperationThreadForTest() != callerThread );
 }
 
@@ -198,7 +192,7 @@ TEST_CASE( "FileWatcher::checkWatches returns immediately" )
     const bool invoked
         = QMetaObject::invokeMethod( &watcher, "checkWatches", Qt::DirectConnection );
     REQUIRE( invoked );
-    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+    watcher.waitUntilIdleForTest();
     REQUIRE( watcher.efswOperationThreadForTest() != callerThread );
 }
 
@@ -217,7 +211,7 @@ TEST_CASE( "FileWatcher polling detects same-size same-mtime inode replacement",
             cfg.setNativeFileWatchEnabled( native );
             cfg.setPollingEnabled( polling );
             FileWatcher::getFileWatcher().updateConfiguration();
-            FileWatcher::getFileWatcher().waitForIdleForTest( WorkerIdleTimeoutMs );
+            FileWatcher::getFileWatcher().waitUntilIdleForTest();
         }
     } restore{ previousNative, previousPolling };
     config.setNativeFileWatchEnabled( false );
@@ -238,14 +232,14 @@ TEST_CASE( "FileWatcher polling detects same-size same-mtime inode replacement",
 
     auto& watcher = FileWatcher::getFileWatcher();
     watcher.updateConfiguration();
-    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+    watcher.waitUntilIdleForTest();
 
     QSignalSpy changedSpy{ &watcher, &FileWatcher::fileChanged };
     REQUIRE( changedSpy.isValid() );
 
     int ownerToken = 0;
     watcher.addFile( targetPath, &ownerToken );
-    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+    watcher.waitUntilIdleForTest();
 
     // Atomically replace targetPath with a new file of identical size and identical mtime.
     {
@@ -263,7 +257,7 @@ TEST_CASE( "FileWatcher polling detects same-size same-mtime inode replacement",
 
     changedSpy.clear();
     REQUIRE( QMetaObject::invokeMethod( &watcher, "checkWatches", Qt::DirectConnection ) );
-    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+    watcher.waitUntilIdleForTest();
 
     QElapsedTimer deadline;
     deadline.start();
@@ -279,6 +273,6 @@ TEST_CASE( "FileWatcher polling detects same-size same-mtime inode replacement",
         std::this_thread::yield();
     }
     watcher.removeFile( targetPath, &ownerToken );
-    REQUIRE( watcher.waitForIdleForTest( WorkerIdleTimeoutMs ) );
+    watcher.waitUntilIdleForTest();
     CHECK( notified );
 }

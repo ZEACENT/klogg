@@ -63,7 +63,6 @@ constexpr rlim_t LifecycleFdLimit = 64;
 constexpr rlim_t LifecycleFdHeadroom = 32;
 constexpr int InsufficientFdHeadroomExitCode = 77;
 constexpr int LifecycleIterations = 48;
-constexpr int WatcherIdleTimeoutMs = 5000;
 
 bool countOpenFileDescriptors( std::size_t& openFileDescriptors, std::string& error )
 {
@@ -130,7 +129,7 @@ public:
         configuration_.setPollingEnabled( pollingEnabled_ );
         if ( auto* watcher = FileWatcher::existingInstanceForTest(); watcher != nullptr ) {
             watcher->updateConfiguration();
-            (void)watcher->waitForIdleForTest( WatcherIdleTimeoutMs );
+            watcher->waitUntilIdleForTest();
         }
     }
 
@@ -154,19 +153,19 @@ public:
 
     ~ScopedFileWatchRegistration()
     {
-        (void)remove();
+        remove();
     }
 
     ScopedFileWatchRegistration( const ScopedFileWatchRegistration& ) = delete;
     ScopedFileWatchRegistration& operator=( const ScopedFileWatchRegistration& ) = delete;
 
-    bool remove()
+    void remove()
     {
         if ( active_ ) {
             watcher_.removeFile( path_, this );
             active_ = false;
         }
-        return watcher_.waitForIdleForTest( WatcherIdleTimeoutMs );
+        watcher_.waitUntilIdleForTest();
     }
 
 private:
@@ -345,7 +344,7 @@ TEST_CASE( "Native FileWatcher teardown closes kqueue descriptors",
     const auto sourcePath
         = QDir{ fixtureRoot.path() }.filePath( QStringLiteral( "fixture-0.log" ) );
     auto& watcher = FileWatcher::getFileWatcher();
-    REQUIRE( watcher.waitForIdleForTest( WatcherIdleTimeoutMs ) );
+    watcher.waitUntilIdleForTest();
 
     std::size_t baselineDescriptors = 0;
     std::string descriptorError;
@@ -355,7 +354,7 @@ TEST_CASE( "Native FileWatcher teardown closes kqueue descriptors",
     const auto baselineDirectoryCount = watcher.watchedDirectoryCountForTest();
 
     ScopedFileWatchRegistration registration{ watcher, sourcePath };
-    REQUIRE( watcher.waitForIdleForTest( WatcherIdleTimeoutMs ) );
+    watcher.waitUntilIdleForTest();
     REQUIRE( watcher.watchedFileCountForTest() == baselineFileCount + 1 );
     REQUIRE( watcher.watchedDirectoryCountForTest() == baselineDirectoryCount + 1 );
 
@@ -365,7 +364,7 @@ TEST_CASE( "Native FileWatcher teardown closes kqueue descriptors",
           << baselineDescriptors << ", while active=" << activeDescriptors );
     REQUIRE( activeDescriptors > baselineDescriptors );
 
-    REQUIRE( registration.remove() );
+    registration.remove();
     REQUIRE( watcher.watchedFileCountForTest() == baselineFileCount );
     REQUIRE( watcher.watchedDirectoryCountForTest() == baselineDirectoryCount );
 
@@ -384,7 +383,7 @@ TEST_CASE( "File-backed UI lifecycles release watcher registrations",
     REQUIRE( fixtureRoot.isValid() );
 
     auto& watcher = FileWatcher::getFileWatcher();
-    REQUIRE( watcher.waitForIdleForTest( WatcherIdleTimeoutMs ) );
+    watcher.waitUntilIdleForTest();
     const auto baselineFileCount = watcher.watchedFileCountForTest();
     const auto baselineDirectoryCount = watcher.watchedDirectoryCountForTest();
 
@@ -427,9 +426,9 @@ TEST_CASE( "File-backed UI lifecycles release watcher registrations",
         }
 
         // Bound every asynchronous add/remove pair before starting the next
-        // lifecycle. If this barrier reports idle, any count growth is a leak,
-        // not queue latency, and must stop the test immediately.
-        REQUIRE( watcher.waitForIdleForTest( WatcherIdleTimeoutMs ) );
+        // lifecycle. Once the serial watcher worker is idle, any count growth is
+        // a leak, not queue latency, and must stop the test immediately.
+        watcher.waitUntilIdleForTest();
 
         const auto currentFileCount = watcher.watchedFileCountForTest();
         const auto currentDirectoryCount = watcher.watchedDirectoryCountForTest();

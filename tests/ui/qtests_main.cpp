@@ -194,14 +194,12 @@ class ThreadDrainListener : public Catch::TestEventListenerBase {
         };
 
         for ( int pass = 1;; ++pass ) {
-            if ( !threadPool->waitForDone( remainingTimeMs( "global-qthreadpool", pass ) ) ) {
+            if ( !threadPool->waitForDone( remainingTimeMs( "global-qthreadpool", pass ) ) ) { // lint-allow: test-timing -- ThreadDrainListener teardown timeout contract
                 failDrain( "global-qthreadpool", pass );
             }
 
-            if ( auto* watcher = FileWatcher::existingInstanceForTest();
-                 watcher != nullptr
-                 && !watcher->waitForIdleForTest( remainingTimeMs( "filewatcher", pass ) ) ) {
-                failDrain( "filewatcher", pass );
+            if ( auto* watcher = FileWatcher::existingInstanceForTest(); watcher != nullptr ) {
+                watcher->waitUntilIdleForTest();
             }
 
             QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
@@ -211,7 +209,7 @@ class ThreadDrainListener : public Catch::TestEventListenerBase {
             const auto watcherNotificationsFlushed
                 = watcher != nullptr && watcher->flushPendingNotificationsForTest();
             const auto threadPoolIdle = threadPool->waitForDone( 0 );
-            const auto watcherIdle = watcher == nullptr || watcher->waitForIdleForTest( 0 );
+            const auto watcherIdle = watcher == nullptr || watcher->isIdleForTest();
             quietPasses = threadPoolIdle && watcherIdle && !watcherNotificationsFlushed
                               ? quietPasses + 1
                               : 0;
@@ -310,5 +308,6 @@ int main( int argc, char* argv[] )
 
     runner.process();
     klogg::LiveStreamFileSink::shutdownBackgroundWorkers();
+    FileWatcher::shutdownBackgroundWorkers();
     return runner.result();
 }

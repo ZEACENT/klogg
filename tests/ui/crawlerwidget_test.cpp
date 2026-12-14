@@ -5318,7 +5318,7 @@ TEST_CASE( "Truncation clears all kept filtered views, not only the active pane"
     REQUIRE( secondData != firstData );
 
     // Truncate file on disk and trigger watcher refresh.
-    REQUIRE( FileWatcher::getFileWatcher().waitForIdleForTest( 5000 ) );
+    FileWatcher::getFileWatcher().waitUntilIdleForTest();
     {
         QFile truncFile{ file.fileName() };
         REQUIRE( truncFile.open( QIODevice::WriteOnly | QIODevice::Truncate ) );

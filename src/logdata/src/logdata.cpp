@@ -556,7 +556,9 @@ bool LogData::syncManagedFileForSnapshot( qint64 expectedMinimumByteSize )
         return true;
     }
 
-    operationQueue_.interrupt();
+    // Wait for the active worker pass to finish normally instead of interrupting
+    // it, so an in-flight Reload never reports LoadingStatus::Interrupted and
+    // triggers tab closure after Save As reconciles the snapshot.
     operationQueue_.waitForWorkerDone();
     managedAppendDeferred_ = false;
 
@@ -584,11 +586,43 @@ bool LogData::syncManagedFileForSnapshot( qint64 expectedMinimumByteSize )
         return false;
     }
     const auto settings = IndexingSettings::capture();
-    QTextCodec* forcedEncoding
-        = IndexingData::ConstAccessor{ indexing_data_.get() }.getForcedEncoding();
-    if ( !klogg::indexing::indexManagedFileInitial( *indexing_data_, file, settings,
-                                                    forcedEncoding ) ) {
-        return false;
+    bool reconciledByAppend = false;
+    if ( postWaitSnapshot && postWaitSnapshot->isFileBacked() && sameIdentity
+         && file.size() > previousByteSize && file.seek( previousByteSize ) ) {
+        constexpr qint64 ReconcileChunkBytes = 256LL * 1024;
+        QByteArray chunkBuffer( static_cast<int>( ReconcileChunkBytes ), Qt::Uninitialized );
+        qint64 currentOffset = previousByteSize;
+        bool appendFailed = false;
+        while ( currentOffset < file.size() ) {
+            const auto bytesRead = file.read( chunkBuffer.data(), chunkBuffer.size() );
+            if ( bytesRead < 0 ) {
+                appendFailed = true;
+                break;
+            }
+            if ( bytesRead == 0 ) {
+                break;
+            }
+            currentOffset += bytesRead;
+            if ( !klogg::indexing::indexManagedFileAppend(
+                     *indexing_data_, chunkBuffer.constData(), static_cast<size_t>( bytesRead ),
+                     currentOffset, diskIdentity, settings ) ) {
+                appendFailed = true;
+                break;
+            }
+        }
+        reconciledByAppend = !appendFailed && currentOffset >= file.size();
+    }
+
+    if ( !reconciledByAppend ) {
+        if ( !file.seek( 0 ) ) {
+            return false;
+        }
+        QTextCodec* forcedEncoding
+            = IndexingData::ConstAccessor{ indexing_data_.get() }.getForcedEncoding();
+        if ( !klogg::indexing::indexManagedFileInitial( *indexing_data_, file, settings,
+                                                        forcedEncoding ) ) {
+            return false;
+        }
     }
 
     syncDetectedDisplayEncoding( true );

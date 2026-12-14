@@ -65,22 +65,22 @@ TEST_CASE( "Prepared source presentation and native watch activation are distinc
 {
     PreparedLifecycleFixture fixture;
     auto& watcher = FileWatcher::getFileWatcher();
-    REQUIRE( watcher.waitForIdleForTest( 10000 ) );
+    watcher.waitUntilIdleForTest();
     const auto before = watcher.watchedFileCountForTest();
     SafeQSignalSpy loaded{ fixture.model.get(), &LogData::loadingFinished };
     CHECK_FALSE( fixture.model->activatePrepared() );
     REQUIRE( fixture.model->completePreparedLoading() );
     CHECK( loaded.count() == 1 );
     CHECK_FALSE( fixture.model->completePreparedLoading() );
-    REQUIRE( watcher.waitForIdleForTest( 10000 ) );
+    watcher.waitUntilIdleForTest();
     CHECK( watcher.watchedFileCountForTest() == before );
     REQUIRE( fixture.model->activatePrepared() );
     CHECK_FALSE( fixture.model->activatePrepared() );
-    REQUIRE( watcher.waitForIdleForTest( 10000 ) );
+    watcher.waitUntilIdleForTest();
     CHECK( watcher.watchedFileCountForTest() == before + 1 );
     CHECK( loaded.count() == 1 );
     fixture.model.reset();
-    REQUIRE( watcher.waitForIdleForTest( 10000 ) );
+    watcher.waitUntilIdleForTest();
     CHECK( watcher.watchedFileCountForTest() == before );
 }
 

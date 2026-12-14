@@ -122,6 +122,8 @@ bool migrateLegacySegmentsIfNeeded( const QString& captureDirPath, const QString
     }
 
     QByteArray buffer( static_cast<int>( kExportSnapshotChunkBytes ), Qt::Uninitialized );
+    bool hasWrittenSegment = false;
+    bool previousEndedWithNewline = true;
     for ( const auto& segment : segments ) {
         QFile reader( segment.filePath );
         if ( !klogg::platform::openFileSharedForReplacement( reader, QIODevice::ReadOnly ) ) {
@@ -130,6 +132,19 @@ bool migrateLegacySegmentsIfNeeded( const QString& captureDirPath, const QString
                         << segment.filePath.toStdString();
             return false;
         }
+        // Legacy CaptureStore sealed each segment's trailing bytes as a distinct
+        // record even without a trailing LF; preserve that boundary before the
+        // next segment begins.
+        if ( hasWrittenSegment && !previousEndedWithNewline ) {
+            if ( staged.write( "\n", 1 ) != 1 ) {
+                staged.cancelWriting();
+                LOG_WARNING << "Failed to write migrated segment boundary "
+                            << captureLogPath.toStdString();
+                return false;
+            }
+            previousEndedWithNewline = true;
+        }
+        bool segmentHadBytes = false;
         while ( true ) {
             const auto bytesRead = reader.read( buffer.data(), buffer.size() );
             if ( bytesRead < 0 ) {
@@ -147,6 +162,8 @@ bool migrateLegacySegmentsIfNeeded( const QString& captureDirPath, const QString
                 }
                 break;
             }
+            segmentHadBytes = true;
+            previousEndedWithNewline = buffer.at( static_cast<int>( bytesRead - 1 ) ) == '\n';
             qint64 offset = 0;
             while ( offset < bytesRead ) {
                 const auto written
@@ -159,6 +176,9 @@ bool migrateLegacySegmentsIfNeeded( const QString& captureDirPath, const QString
                 }
                 offset += written;
             }
+        }
+        if ( segmentHadBytes ) {
+            hasWrittenSegment = true;
         }
     }
 
@@ -600,6 +620,11 @@ LiveStreamFileSink::AppendResult LiveStreamFileSink::appendUtf8( const QByteArra
         if ( !backingFile_.flush() ) {
             result.disposition = AppendDisposition::PartialUnknown;
             result.failure = CaptureFailure::Write;
+            if ( pendingExport_ && !pendingExport_->failure ) {
+                pendingExport_->failure = ExportFailure::PartialUnknown;
+                pendingExport_->tail.clear();
+                pendingExport_->tailBytes = 0;
+            }
             if ( isBoundInPreserveMode() ) {
                 reportOutputError( CaptureOutputError::Flush );
                 result.outputFailure = CaptureOutputError::Flush;

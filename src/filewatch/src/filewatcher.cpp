@@ -67,11 +67,16 @@ class SerialExecutor {
         taskAvailable_.notify_one();
     }
 
-    bool waitForDone( std::chrono::milliseconds timeout )
+    void waitUntilIdle()
     {
         std::unique_lock<std::mutex> lock( mutex_ );
-        return idle_.wait_for( lock, std::max( timeout, std::chrono::milliseconds::zero() ),
-                               [ this ] { return tasks_.empty() && !runningTask_; } );
+        idle_.wait( lock, [ this ] { return tasks_.empty() && !runningTask_; } );
+    }
+
+    bool isIdle() const
+    {
+        std::lock_guard<std::mutex> lock( mutex_ );
+        return tasks_.empty() && !runningTask_;
     }
 
     void shutdown()
@@ -123,7 +128,7 @@ class SerialExecutor {
         }
     }
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable taskAvailable_;
     std::condition_variable idle_;
     std::deque<std::function<void()>> tasks_;
@@ -526,6 +531,22 @@ FileWatcher& FileWatcher::getFileWatcher()
     return *instance;
 }
 
+void FileWatcher::shutdownBackgroundWorkers()
+{
+    if ( auto* instance = fileWatcherInstance; instance != nullptr ) {
+        if ( instance->checkTimer_ != nullptr ) {
+            instance->checkTimer_->stop();
+        }
+        if ( instance->throttler_ != nullptr ) {
+            instance->throttler_->blockSignals( true );
+        }
+        if ( instance->worker_ != nullptr ) {
+            instance->worker_->shutdown();
+        }
+        instance->efswWatcher_.reset();
+    }
+}
+
 FileWatcher* FileWatcher::existingInstance()
 {
     return fileWatcherInstance;
@@ -534,7 +555,7 @@ FileWatcher* FileWatcher::existingInstance()
 void FileWatcher::addFile( const QString& fileName, const void* owner )
 {
     Q_ASSERT( owner != nullptr );
-    if ( !owner ) return;
+    if ( !owner || !efswWatcher_ ) return;
     updateConfiguration();
     // Dispatch the efsw watch setup to a worker thread to keep the main
     // thread responsive. On macOS, open() on TCC-protected directories
@@ -548,7 +569,7 @@ void FileWatcher::addFile( const QString& fileName, const void* owner )
 void FileWatcher::removeFile( const QString& fileName, const void* owner )
 {
     Q_ASSERT( owner != nullptr );
-    if ( !owner ) return;
+    if ( !owner || !efswWatcher_ ) return;
     updateConfiguration();
     // Dispatch to the same dedicated worker pool so that removeFile is
     // serialized with any in-progress addFile on the same worker thread.
@@ -556,24 +577,31 @@ void FileWatcher::removeFile( const QString& fileName, const void* owner )
     worker_->post( [ watcher, fileName, owner ] { watcher->removeFile( fileName, owner ); } );
 }
 
-bool FileWatcher::waitForIdle( int timeoutMs )
+void FileWatcher::waitUntilIdle()
 {
-    return worker_->waitForDone( std::chrono::milliseconds{ timeoutMs } );
+    if ( worker_ != nullptr ) {
+        worker_->waitUntilIdle();
+    }
+}
+
+bool FileWatcher::isIdle() const
+{
+    return worker_ == nullptr || worker_->isIdle();
 }
 
 std::size_t FileWatcher::watchedFileCount()
 {
-    return efswWatcher_->watchedFileCount();
+    return efswWatcher_ != nullptr ? efswWatcher_->watchedFileCount() : 0U;
 }
 
 std::size_t FileWatcher::watchedDirectoryCount()
 {
-    return efswWatcher_->watchedDirectoryCount();
+    return efswWatcher_ != nullptr ? efswWatcher_->watchedDirectoryCount() : 0U;
 }
 
 std::thread::id FileWatcher::efswOperationThread() const
 {
-    return efswWatcher_->lastOperationThread();
+    return efswWatcher_ != nullptr ? efswWatcher_->lastOperationThread() : std::thread::id{};
 }
 
 void FileWatcher::fileChangedOnDisk( const QString& fileName )
@@ -596,6 +624,9 @@ void FileWatcher::sendChangesNotifications()
 
 void FileWatcher::updateConfiguration()
 {
+    if ( !efswWatcher_ ) {
+        return;
+    }
     const auto& config = Configuration::get();
 
     if ( config.pollingEnabled() ) {
@@ -622,6 +653,9 @@ void FileWatcher::updateConfiguration()
 
 void FileWatcher::checkWatches()
 {
+    if ( !efswWatcher_ ) {
+        return;
+    }
     // Dispatch to the dedicated worker thread so that efsw check
     // operations are serialized with addFile/removeFile/enableWatch
     // and never block the main thread on mutex_.

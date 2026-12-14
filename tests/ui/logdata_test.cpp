@@ -383,7 +383,7 @@ TEST_CASE( "Partial incremental indexing preserves full max line length across s
     REQUIRE( finishedSpy.safeWait( 10000 ) );
     REQUIRE( logData.getNbLine() == 1_lcount );
     REQUIRE( logData.getMaxLength() == 10_length );
-    REQUIRE( FileWatcher::getFileWatcher().waitForIdleForTest( 5000 ) );
+    FileWatcher::getFileWatcher().waitUntilIdleForTest();
 
     finishedSpy.clear();
     REQUIRE( file.write( "abcdefghij\n" ) == 11 );
@@ -411,7 +411,7 @@ TEST_CASE( "Empty file auto-detects UTF-16LE encoding when content is appended l
     logData.attachFile( QFileInfo{ file }.absoluteFilePath() );
     REQUIRE( finishedSpy.safeWait( 10000 ) );
     REQUIRE( logData.getNbLine() == 0_lcount );
-    REQUIRE( FileWatcher::getFileWatcher().waitForIdleForTest( 5000 ) );
+    FileWatcher::getFileWatcher().waitUntilIdleForTest();
 
     finishedSpy.clear();
     QByteArray utf16Payload;
