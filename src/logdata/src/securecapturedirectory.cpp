@@ -1922,7 +1922,7 @@ SecureCaptureDirectory::PublishResult SecureCaptureDirectory::publishTemporaryFi
     if ( statusSucceeded( renameStatus ) ) {
         // The source handle now owns the published target even if the public
         // capture pathname changed concurrently. Report the completed atomic
-        // rename so CaptureStore transfers ownership to the target name.
+        // rename so the caller transfers ownership to the target name.
         return PublishResult::Success;
     }
     LOG_WARNING << "SecureCaptureDirectory: publish rename of " << temporaryName

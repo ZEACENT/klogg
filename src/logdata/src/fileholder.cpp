@@ -122,7 +122,7 @@ void FileHolder::detachReader()
         counter_--;
     }
 
-    if ( keep_closed_ && counter_ == 0 ) {
+    if ( keep_closed_ && counter_ == 0 && attached_file_ ) {
         attached_file_->close();
         LOG_INFO << "last reader closed for " << file_name_;
     }

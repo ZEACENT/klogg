@@ -47,6 +47,7 @@
 #include <QSaveFile>
 #include <QStorageInfo>
 #include <QSysInfo>
+#include <QTemporaryDir>
 #include <QTextStream>
 #include <QTimer>
 
@@ -60,7 +61,7 @@
 #include "persistentinfo.h"
 #include "qtcompat/qtcompat.h"
 #include "regularexpressionpattern.h"
-#include "streaminglogdata.h"
+#include "livestreamfilesink.h"
 #include "taskschedulerlifetime.h"
 
 const bool PersistentInfo::ForcePortable = true;
@@ -966,8 +967,14 @@ CaseResult benchmarkCaseStreaming( const BenchmarkOptions& options, const SizeSp
     const auto streamMib = static_cast<double>( streamBytes ) / ( 1024.0 * 1024.0 );
 
     for ( int iteration = 0; iteration < options.iterations; ++iteration ) {
+        QTemporaryDir benchCaptureRoot;
+        if ( !benchCaptureRoot.isValid() ) {
+            err << "Failed to create private streaming benchmark capture root\n";
+            break;
+        }
         auto captureId = QString( "bench-stream-%1" ).arg( iteration );
-        auto streamingLogData = std::make_unique<StreamingLogData>( captureId );
+        auto streamingLogData = std::make_shared<LogData>();
+        klogg::LiveStreamFileSink liveSink( captureId, streamingLogData, benchCaptureRoot.path() );
         if ( options.streamingRenderAnsi ) {
             streamingLogData->setAnsiProcessingMode( AnsiProcessingMode::Render );
         }
@@ -1018,7 +1025,7 @@ CaseResult benchmarkCaseStreaming( const BenchmarkOptions& options, const SizeSp
             for ( quint64 j = i; j < end; ++j ) {
                 batch.append( allLines[ j ] );
             }
-            streamingLogData->appendUtf8( batch );
+            liveSink.appendUtf8( batch );
             linesWritten = end;
 
             if ( options.streamingRenderAnsi && options.streamingVisibleLines > 0 ) {
@@ -1061,7 +1068,7 @@ CaseResult benchmarkCaseStreaming( const BenchmarkOptions& options, const SizeSp
         const auto appendUpdateMs = static_cast<double>( timer.nsecsElapsed() ) / 1'000'000.0;
 
         // Final catch-up: wait for search to cover all ingested lines.
-        streamingLogData->finishInput();
+        liveSink.finishInput();
         const auto finalEnd = LineNumber( streamingLogData->getNbLine().get() );
         QElapsedTimer catchupTimer;
         catchupTimer.start();
@@ -1100,7 +1107,7 @@ CaseResult benchmarkCaseStreaming( const BenchmarkOptions& options, const SizeSp
             static_cast<double>( counters.coalescedLiveUpdates ) );
 
         // Cleanup capture files
-        streamingLogData->deleteCaptureFiles();
+        liveSink.deleteCaptureFiles();
     }
 
     if ( result.searchedLineCount > 0 ) {

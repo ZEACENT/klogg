@@ -177,6 +177,7 @@ class CrawlerWidget : public QSplitter,
     QString encodingText() const;
 
     // Returns whether follow is enabled in this crawler
+    void setFollowAllowedWithoutFileWatch( bool allowed ) override;
     bool isFollowEnabled() const override;
 
     // Returns whether the initial file load has completed
@@ -320,6 +321,7 @@ class CrawlerWidget : public QSplitter,
     // Called when there was activity in the views
     void activityDetected();
 
+    void setSearchStart( LineNumber startLine );
     void setSearchLimits( LineNumber startLine, LineNumber endLine );
     void clearSearchLimits();
 
@@ -333,6 +335,7 @@ class CrawlerWidget : public QSplitter,
     void applyContextLines();
 
     void fireThrottledSearchUpdate();
+    void syncFollowModeFromView( bool enabled );
 
   private:
     // State machine holding the state of the search, used to allow/disallow
@@ -489,6 +492,7 @@ class CrawlerWidget : public QSplitter,
     // should consider we are loading something.
     bool loadingInProgress_ = true;
     bool firstLoadDone_ = false;
+    bool followAllowedWithoutFileWatch_ = false;
 
     klogg::vector<LineNumber> savedMarkedLines_;
 
@@ -515,6 +519,8 @@ class CrawlerWidget : public QSplitter,
     QTimer searchUpdateThrottleTimer_;
     bool searchUpdatePending_ = false;
     LineNumber pendingSearchEndLine_;
+    bool searchEndTracksEof_ = true;
+    bool syncingFollowMode_ = false;
 
     const InitialFocusPolicy initialFocusPolicy_;
     bool resourcesRetiring_ = false;

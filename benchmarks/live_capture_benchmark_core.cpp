@@ -41,7 +41,8 @@
 #include "livelogcontroller.h"
 #include "livesourcetransport.h"
 #include "logfiltereddata.h"
-#include "streaminglogdata.h"
+#include "livestreamfilesink.h"
+#include "logdata.h"
 
 namespace klogg::benchmarks::livecapture {
 namespace {
@@ -210,55 +211,59 @@ recordsFromNormalizedText( const std::vector<SyntheticRecord>& metadata,
     return records;
 }
 
-Bytes readSnapshot( const CaptureStore::Snapshot& snapshot )
+Bytes readSnapshot( const IndexedContentSnapshot::Ptr& snapshot )
 {
-    CaptureStore::Snapshot::Cursor cursor;
+    if ( !snapshot || snapshot->byteSize() == 0 ) {
+        return {};
+    }
     Bytes bytes;
-    while ( true ) {
-        const auto chunk = snapshot.readChunk( cursor );
-        if ( chunk.readFailed ) {
-            throw std::runtime_error( "benchmark capture snapshot read failed" );
-        }
-        const auto chunkBytes = toBytes( chunk.bytes );
-        bytes.insert( bytes.end(), chunkBytes.cbegin(), chunkBytes.cend() );
-        if ( chunk.complete ) {
-            return bytes;
-        }
-        if ( chunk.bytes.isEmpty() ) {
+    const qint64 totalBytes = snapshot->byteSize();
+    bytes.reserve( static_cast<std::size_t>( totalBytes ) );
+    constexpr qint64 ChunkSize = 64 * 1024;
+    qint64 offset = 0;
+    while ( offset < totalBytes ) {
+        const qint64 len = std::min<qint64>( ChunkSize, totalBytes - offset );
+        const auto chunk = snapshot->readBytes( offset, len );
+        if ( chunk.isEmpty() ) {
             throw std::runtime_error( "benchmark capture snapshot made no progress" );
         }
+        const auto chunkBytes = toBytes( chunk );
+        bytes.insert( bytes.end(), chunkBytes.cbegin(), chunkBytes.cend() );
+        offset += chunk.size();
     }
+    return bytes;
 }
 
-Bytes writeSaveSnapshot( StreamingLogData& data )
+Bytes writeSaveSnapshot( ::klogg::LiveStreamFileSink& sink )
 {
     constexpr qint64 MaximumConcurrentTailBytes = 1024 * 1024;
     auto candidate
-        = data.beginOutputExport( LiveLogSaveAnsiMode::Preserve, MaximumConcurrentTailBytes );
+        = sink.beginOutputExport( LiveLogSaveAnsiMode::Preserve, MaximumConcurrentTailBytes );
     if ( !candidate ) {
         throw std::runtime_error( "benchmark save snapshot could not be registered" );
     }
 
     try {
         QByteArray output;
-        StreamingLogData::OutputExportEncodingState encodingState;
+        ::klogg::LiveStreamFileSink::ExportEncodingState encodingState;
         const auto write = [ &output ]( const QByteArray& bytes ) {
             output.append( bytes );
             return static_cast<qint64>( bytes.size() );
         };
-        if ( !StreamingLogData::writeOutputExportSnapshot( *candidate, encodingState, write ) ) {
+        if ( !::klogg::LiveStreamFileSink::writeOutputExportSnapshot( *candidate, encodingState,
+                                                                      write ) ) {
             throw std::runtime_error( "benchmark save snapshot transform failed" );
         }
-        const auto tail = data.takeOutputExportTail( candidate->id );
+        const auto tail = sink.takeOutputExportTail( candidate->id );
         if ( tail.failure
-             || !StreamingLogData::writeOutputExportBatches( *candidate, tail.batches,
-                                                             encodingState, write ) ) {
+             || !::klogg::LiveStreamFileSink::writeOutputExportBatches( *candidate, tail.batches,
+                                                                        encodingState, write ) ) {
             throw std::runtime_error( "benchmark save tail transform failed" );
         }
-        data.cancelOutputExport( candidate->id );
+        sink.cancelOutputExport( candidate->id );
         return toBytes( output );
     } catch ( ... ) {
-        data.cancelOutputExport( candidate->id );
+        sink.cancelOutputExport( candidate->id );
         throw;
     }
 }
@@ -643,14 +648,15 @@ public:
         , observation_( observation )
         , started_( started )
         , decoder_( plan.fixture.binding )
-        , logData_( std::make_shared<StreamingLogData>(
+        , logData_( std::make_shared<LogData>() )
+        , liveSink_( std::make_shared<::klogg::LiveStreamFileSink>(
               QStringLiteral( "benchmark-%1-%2" )
                   .arg( plan.arm == BenchmarkArm::Process ? QStringLiteral( "process" )
                                                           : QStringLiteral( "integrated" ) )
                   .arg( plan.fixture.fixtureCrc32 ),
-              pathToQString( plan.captureRoot ) ) )
+              logData_, pathToQString( plan.captureRoot ) ) )
         , source_( std::make_unique<AdbLogcatSource>(
-              benchmarkSessionData( logData_->captureId(), plan.arm ), logData_, factory ) )
+              benchmarkSessionData( liveSink_->captureId(), plan.arm ), liveSink_, factory ) )
     {
     }
 
@@ -796,7 +802,8 @@ public:
 
         observation_.parserLedger = sequenceCrcLedger( parserRecords_ );
         observation_.captureLedger = sequenceCrcLedger( recordsFromNormalizedText(
-            parserRecords_, readSnapshot( logData_->captureSnapshot() ), "capture snapshot" ) );
+            parserRecords_, readSnapshot( logData_->indexedContentSnapshot() ),
+            "capture snapshot" ) );
 
         const auto lineCount = logData_->getNbLine();
         if ( static_cast<std::size_t>( lineCount.get() ) != parserRecords_.size() ) {
@@ -870,7 +877,7 @@ public:
         observation_.searchLedger = sequenceCrcLedger(
             recordsFromNormalizedText( parserRecords_, searchText, "live search" ) );
         observation_.saveLedger = sequenceCrcLedger( recordsFromNormalizedText(
-            parserRecords_, writeSaveSnapshot( *logData_ ), "save snapshot" ) );
+            parserRecords_, writeSaveSnapshot( *liveSink_ ), "save snapshot" ) );
     }
 
     void cleanup()
@@ -986,7 +993,8 @@ private:
     ArmObservation& observation_;
     std::chrono::steady_clock::time_point started_;
     FramedStreamDecoder decoder_;
-    std::shared_ptr<StreamingLogData> logData_;
+    std::shared_ptr<LogData> logData_;
+    std::shared_ptr<::klogg::LiveStreamFileSink> liveSink_;
     std::unique_ptr<AdbLogcatSource> source_;
     livelog::LiveLogController* controller_{ nullptr };
     Bytes receivedFramedBytes_;

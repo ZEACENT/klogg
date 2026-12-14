@@ -9,16 +9,16 @@ from pathlib import Path
 import re
 import subprocess
 
-# Allowances follow the retained PR #79 working-set evidence, not the old 250M
-# command (Linux's inherited 2G overrode it). Warm-run acceptance remains open.
+# Allowances reflect observed working sets from master CI build-metrics
+# (run 48978998572 showed 500M evicting 29-51% of objects on Focal/Jammy and
+# 250M evicting 15% on Jammy UBSan, while 24.04/26.04 stayed at 100% hit).
 BUDGETS = {
-    "ubuntu-22.04-deb": "500M",
+    "ubuntu-22.04-deb": "1G",
     "ubuntu-24.04-deb": "500M",
     "ubuntu-26.04-deb": "500M",
-    # No Focal size log survived; use the release-family allowance provisionally.
-    "ubuntu-20.04-appimage": "500M",
-    "ubuntu-22.04-asan-lsan": "250M",
-    "ubuntu-22.04-ubsan": "250M",
+    "ubuntu-20.04-appimage": "1G",
+    "ubuntu-22.04-asan-lsan": "500M",
+    "ubuntu-22.04-ubsan": "500M",
     "intel-qt6": "500M",
     "arm64-qt6": "500M",
     "intel-qt6-asan-ubsan": "250M",

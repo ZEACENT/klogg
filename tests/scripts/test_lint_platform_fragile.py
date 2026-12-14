@@ -1540,8 +1540,8 @@ class TestInstrumentedPerformanceBudget(unittest.TestCase):
         )
         self.assertEqual(self.check(text), [])
 
-    def test_current_capturestore_tests_are_clean(self):
-        path = REPO_ROOT / "tests" / "unit" / "capturestore_test.cpp"
+    def test_current_livestream_sink_tests_are_clean(self):
+        path = REPO_ROOT / "tests" / "unit" / "livestreamfilesink_test.cpp"
         self.assertEqual(
             lint._check_uninstrumented_performance_budget(
                 path.read_text(encoding="utf-8", errors="replace"), path
@@ -2028,17 +2028,17 @@ class SharedPtrUseCountMutationGateTest(unittest.TestCase):
         self.assertIn("synchronization", findings[0][1])
 
     def test_real_tree_mutation_restores_the_escaped_gate(self):
-        path = REPO_ROOT / "src" / "logdata" / "src" / "streaminglogdata.cpp"
+        path = REPO_ROOT / "src" / "logdata" / "src" / "livestreamfilesink.cpp"
         text = path.read_text(encoding="utf-8")
         self.assertEqual(self.check(text, name=str(path)), [])
-        original = "if ( tail->readers == 0"
-        mutated = text.replace(
-            original,
-            "if ( tail.use_count() == 1 && tail->readers == 0",
+        probe = (
+            "\nvoid lintMutationProbe( const std::shared_ptr<int>& handle ) "
+            "{ if ( handle.use_count() == 1 ) {} }\n"
         )
-        self.assertNotEqual(mutated, text)
+        mutated = text + probe
         findings = self.check(mutated, name=str(path))
         self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0][0], text.count("\n") + 2)
 
 
 class TestPixelClickArithmetic(unittest.TestCase):

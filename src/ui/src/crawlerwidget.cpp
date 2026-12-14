@@ -422,14 +422,16 @@ void CrawlerWidget::reload()
     searchState_.resetState();
     retireSearchStatusPresentation();
     constexpr auto DropCache = true;
-    logFilteredData_->clearSearch( DropCache );
+    for ( const auto& entry : filteredViewsData_ ) {
+        entry.second->clearSearch( DropCache );
+        entry.second->clearMarks();
+        if ( presentationActive_ ) {
+            entry.first->updateData();
+        }
+    }
     nbMatches_ = 0_lcount;
     lastPublishedMatchCount_ = 0_lcount;
-    logFilteredData_->clearMarks();
-    if ( presentationActive_ ) {
-        filteredView_->updateData();
-    }
-    else {
+    if ( !presentationActive_ ) {
         queuePresentationRefresh( false );
     }
     printSearchInfoMessage();
@@ -643,8 +645,8 @@ void CrawlerWidget::doSetViewContext( const QString& view_context )
     searchRefreshChangedHandler( context.autoRefresh() );
 
     const auto& config = Configuration::get();
-    const auto allowFollow = logData_ && ( logData_->isLiveSource() || config.anyFileWatchEnabled() );
-    logMainView_->followSet( context.followFile() && allowFollow );
+    const auto allowFollow = followAllowedWithoutFileWatch_ || config.anyFileWatchEnabled();
+    Q_EMIT followSet( context.followFile() && allowFollow );
 
     const auto savedMarks = context.marks();
     std::transform( savedMarks.cbegin(), savedMarks.cend(), std::back_inserter( savedMarkedLines_ ),
@@ -847,7 +849,7 @@ void CrawlerWidget::updateSearchStatus( LogFilteredData* source, LinesCount nbMa
     }
 
     const auto progressText
-        = logData_->isLiveSource() && remaining > 0
+        = followAllowedWithoutFileWatch_ && remaining > 0
               ? tr( "Search in progress — %1 lines pending..." ).arg( QString::number( remaining ) )
               : tr( "Search in progress (%1 %)..." ).arg( QString::number( progress ) );
     searchInfoLine_->setText(
@@ -991,12 +993,36 @@ QFont CrawlerWidget::configuredViewFont() const
     return font;
 }
 
+void CrawlerWidget::setFollowAllowedWithoutFileWatch( bool allowed )
+{
+    if ( followAllowedWithoutFileWatch_ == allowed ) {
+        return;
+    }
+    followAllowedWithoutFileWatch_ = allowed;
+    const bool isFollowModeAllowed = followAllowedWithoutFileWatch_
+                                     || Configuration::get().anyFileWatchEnabled();
+    if ( logMainView_ ) {
+        logMainView_->allowFollowMode( isFollowModeAllowed );
+    }
+    if ( tabbedFilteredView_ ) {
+        for ( auto i = 0; i < tabbedFilteredView_->count(); ++i ) {
+            if ( auto* filteredView
+                 = qobject_cast<FilteredView*>( tabbedFilteredView_->widget( i ) ) ) {
+                filteredView->allowFollowMode( isFollowModeAllowed );
+            }
+        }
+    }
+}
+
 void CrawlerWidget::configureFilteredView( FilteredView* view ) const
 {
     const auto& config = Configuration::get();
     view->setLineNumbersVisible( config.filteredLineNumbersVisible() );
-    view->allowFollowMode( logData_ && ( logData_->isLiveSource() || config.anyFileWatchEnabled() ) );
+    view->allowFollowMode( followAllowedWithoutFileWatch_ || config.anyFileWatchEnabled() );
     view->updateFont( configuredViewFont() );
+    if ( logMainView_ && view->isFollowEnabled() != logMainView_->isFollowEnabled() ) {
+        view->followSet( logMainView_->isFollowEnabled() );
+    }
 }
 
 void CrawlerWidget::applyConfiguration()
@@ -1020,7 +1046,8 @@ void CrawlerWidget::applyConfiguration()
 
     logMainView_->setLineNumbersVisible( config.mainLineNumbersVisible() );
 
-    const auto isFollowModeAllowed = logData_ && ( logData_->isLiveSource() || config.anyFileWatchEnabled() );
+    const auto isFollowModeAllowed
+        = followAllowedWithoutFileWatch_ || config.anyFileWatchEnabled();
     logMainView_->allowFollowMode( isFollowModeAllowed );
     overview_.setVisible( config.isOverviewVisible() );
     logMainView_->refreshOverview();
@@ -1110,33 +1137,30 @@ void CrawlerWidget::loadingFinishedHandler( LoadingStatus status )
     // searchButton_->setEnabled( true );
 
     // See if we need to auto-refresh the search
+    const auto newEndLine = LineNumber( logData_->getNbLine().get() );
+    if ( searchEndTracksEof_ ) {
+        searchEndLine_ = newEndLine;
+    }
+    else {
+        if ( searchStartLine_ > newEndLine ) {
+            searchStartLine_ = newEndLine;
+        }
+        if ( searchEndLine_ > newEndLine ) {
+            searchEndLine_ = newEndLine;
+        }
+    }
+
     if ( searchState_.isAutorefreshAllowed() ) {
-        searchEndLine_ = LineNumber( logData_->getNbLine().get() );
         if ( searchState_.isFileTruncated() ) {
             // We need to restart the search
             searchUpdateThrottleTimer_.stop();
             searchUpdatePending_ = false;
             replaceCurrentSearch( searchToolbar_->currentSearchText() );
         }
-        else if ( logData_->isLiveSource() ) {
-            // For live sources, defer search updates through a throttle timer
-            // to prevent the main thread from blocking repeatedly on
-            // operationsMutex_ inside LogFilteredDataWorker::updateSearch().
-            pendingSearchEndLine_ = searchEndLine_;
-            searchUpdatePending_ = true;
-            if ( presentationActive_ && !searchUpdateThrottleTimer_.isActive() ) {
-                searchUpdateThrottleTimer_.start( kSearchThrottleActiveMs );
-            }
-            else if ( !presentationActive_ ) {
-                searchUpdatePending_ = false;
-                logFilteredData_->updateSearch( searchStartLine_, pendingSearchEndLine_ );
-                queuePresentationRefresh( false );
-            }
-        }
         else {
-            // For static files, also defer through the throttle timer to
-            // prevent the main thread from blocking on operationsMutex_ while
-            // a previous search is still running.
+            // Defer incremental search updates through a throttle timer to
+            // prevent bursty file appends or live streams from flooding the
+            // worker while the tab is actively presented.
             pendingSearchEndLine_ = searchEndLine_;
             searchUpdatePending_ = true;
             if ( presentationActive_ && !searchUpdateThrottleTimer_.isActive() ) {
@@ -1153,8 +1177,6 @@ void CrawlerWidget::loadingFinishedHandler( LoadingStatus status )
     // Set the encoding for the views
     updateEncoding();
 
-    searchStartLine_ = 0_lnum;
-    searchEndLine_ = LineNumber( logData_->getNbLine().get() );
     if ( presentationActive_ ) {
         logMainView_->setSearchLimits( searchStartLine_, searchEndLine_ );
         filteredView_->setSearchLimits( searchStartLine_, searchEndLine_ );
@@ -1163,9 +1185,11 @@ void CrawlerWidget::loadingFinishedHandler( LoadingStatus status )
         queuePresentationRefresh( false );
     }
 
-    // Also change the data available icon
+    // Also change the data available icon (suppressed while actively following)
     if ( firstLoadDone_ ) {
-        changeDataStatus( DataStatus::NEW_DATA );
+        if ( !isFollowEnabled() ) {
+            changeDataStatus( DataStatus::NEW_DATA );
+        }
     }
     else {
         for ( const auto& m : savedMarkedLines_ ) {
@@ -1213,19 +1237,22 @@ void CrawlerWidget::fileChangedHandler( MonitoredFileStatus status )
     // Handle the case where the file has been truncated
     if ( status == MonitoredFileStatus::Truncated ) {
         invalidateMatchSelections();
-        // Clear all marks (TODO offer the option to keep them)
-        logFilteredData_->clearMarks();
         searchUpdateThrottleTimer_.stop();
         searchUpdatePending_ = false;
         retireSearchStatusPresentation();
 
-        // Truncation invalidates line-indexed search results regardless of the
-        // current status text or whether the first progress update was shown.
+        // Truncation invalidates line-indexed search results and marks across
+        // both the active filtered pane and all kept filtered panes.
         constexpr auto DropCache = true;
-        logFilteredData_->clearSearch( DropCache );
+        for ( const auto& entry : filteredViewsData_ ) {
+            entry.second->clearMarks();
+            entry.second->clearSearch( DropCache );
+            if ( presentationActive_ ) {
+                entry.first->updateData();
+            }
+        }
         lastPublishedMatchCount_ = 0_lcount;
         if ( presentationActive_ ) {
-            filteredView_->updateData();
             nbMatches_ = 0_lcount;
         }
         else {
@@ -1333,6 +1360,16 @@ void CrawlerWidget::activityDetected()
     changeDataStatus( DataStatus::OLD_DATA );
 }
 
+void CrawlerWidget::setSearchStart( LineNumber startLine )
+{
+    logMainView_->invalidateMatchSelection();
+    filteredView_->invalidateMatchSelection();
+    searchStartLine_ = startLine;
+
+    logMainView_->setSearchLimits( searchStartLine_, searchEndLine_ );
+    filteredView_->setSearchLimits( searchStartLine_, searchEndLine_ );
+}
+
 void CrawlerWidget::setSearchLimits( LineNumber startLine, LineNumber endLine )
 {
     // Explicit user range changes replace the snapshot. Automatic append-only
@@ -1341,6 +1378,7 @@ void CrawlerWidget::setSearchLimits( LineNumber startLine, LineNumber endLine )
     filteredView_->invalidateMatchSelection();
     searchStartLine_ = startLine;
     searchEndLine_ = endLine;
+    searchEndTracksEof_ = false;
 
     logMainView_->setSearchLimits( startLine, endLine );
     filteredView_->setSearchLimits( startLine, endLine );
@@ -1349,6 +1387,25 @@ void CrawlerWidget::setSearchLimits( LineNumber startLine, LineNumber endLine )
 void CrawlerWidget::clearSearchLimits()
 {
     setSearchLimits( 0_lnum, LineNumber( logData_->getNbLine().get() ) );
+    searchEndTracksEof_ = true;
+}
+
+void CrawlerWidget::syncFollowModeFromView( bool enabled )
+{
+    if ( syncingFollowMode_ ) {
+        return;
+    }
+    syncingFollowMode_ = true;
+    if ( logMainView_ && logMainView_->isFollowEnabled() != enabled ) {
+        logMainView_->followSet( enabled );
+    }
+    for ( const auto& entry : filteredViewsData_ ) {
+        if ( entry.first && entry.first->isFollowEnabled() != enabled ) {
+            entry.first->followSet( enabled );
+        }
+    }
+    syncingFollowMode_ = false;
+    Q_EMIT followModeChanged( enabled );
 }
 
 //
@@ -1626,12 +1683,15 @@ void CrawlerWidget::setup()
     // Follow option (up and down)
     connect( this, &CrawlerWidget::followSet, logMainView_, &LogMainView::followSet );
     connect( logMainView_, &LogMainView::followModeChanged, this,
-             &CrawlerWidget::followModeChanged );
+             &CrawlerWidget::syncFollowModeFromView );
 
     connect( this, &CrawlerWidget::textWrapSet, logMainView_, &LogMainView::textWrapSet );
 
     // Detect activity in the views
     connect( logMainView_, &LogMainView::activity, this, &CrawlerWidget::activityDetected );
+
+    connect( logMainView_, &LogMainView::changeSearchStart, this,
+             &CrawlerWidget::setSearchStart );
 
     connect( logMainView_, &LogMainView::changeSearchLimits, this,
              &CrawlerWidget::setSearchLimits );
@@ -1761,11 +1821,13 @@ void CrawlerWidget::connectAllFilteredViewSlots( FilteredView* view )
 
     connect( this, &CrawlerWidget::followSet, view, &FilteredView::followSet );
 
-    connect( view, &FilteredView::followModeChanged, this, &CrawlerWidget::followModeChanged );
+    connect( view, &FilteredView::followModeChanged, this, &CrawlerWidget::syncFollowModeFromView );
 
     connect( this, &CrawlerWidget::textWrapSet, view, &FilteredView::textWrapSet );
 
     connect( view, &FilteredView::activity, this, &CrawlerWidget::activityDetected );
+
+    connect( view, &FilteredView::changeSearchStart, this, &CrawlerWidget::setSearchStart );
 
     connect( view, &FilteredView::changeSearchLimits, this, &CrawlerWidget::setSearchLimits );
 

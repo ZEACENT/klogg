@@ -21,14 +21,18 @@
 #include <catch2/catch.hpp>
 
 #include <QApplication>
+#include <QCoreApplication>
 #include <QDir>
+#include <QEvent>
+#include <QThreadPool>
 
 #include <logger.h>
 
-#include "capturestore.h"
 #include "capture_child_observation.h"
 #include "configuration.h"
 #include "crash_trace.h"
+#include "filewatcher.h"
+#include "livestreamfilesink.h"
 #include <persistentinfo.h>
 #include "test_utils.h"
 #include "taskschedulerlifetime.h"
@@ -79,6 +83,10 @@ int main( int argc, char* argv[] )
 
     recordCaptureChildPhase( CaptureChildPhase::CatchDispatch );
     const auto result = Catch::Session().run( argc, argv );
-    CaptureStore::shutdownBackgroundWorkers();
+    klogg::LiveStreamFileSink::shutdownBackgroundWorkers();
+    QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
+    QCoreApplication::processEvents();
+    QThreadPool::globalInstance()->waitForDone();
+    FileWatcher::shutdownBackgroundWorkers();
     return result;
 }

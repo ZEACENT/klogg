@@ -97,6 +97,9 @@ public:
 
     void setEncodingParameters( const EncodingParameters& encodingParams );
     bool isFileBacked() const noexcept { return fileBacked_ != nullptr; }
+    qint64 lastCompleteEnd() const noexcept { return lastCompleteEnd_; }
+    void rebindFileHandle( std::shared_ptr<klogg::platform::SharedReadOnlyHandle> handle,
+                           std::optional<klogg::platform::FileIdentity> fileIdentity );
 
     void appendBlock( qint64 offset, const char* bytes, size_t size,
                       const klogg::vector<OffsetInFile>& completeLineEnds );

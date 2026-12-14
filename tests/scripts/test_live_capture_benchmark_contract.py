@@ -1128,7 +1128,7 @@ sys.stdout.write(text + ('\n' if MODE != 'no_newline' else ''))
             "IosNativeTransport",
             "AdbLogcatSource",
             "LiveLogController",
-            "StreamingLogData",
+            "LiveStreamFileSink",
         ):
             self.assertIn(token, core_source)
         for token in ("defined( _WIN32 )", "_setmode", "_O_BINARY"):

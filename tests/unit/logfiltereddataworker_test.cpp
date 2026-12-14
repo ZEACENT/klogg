@@ -92,10 +92,6 @@ public:
     {
         return {};
     }
-    bool isLiveSource() const override
-    {
-        return true;
-    }
 
 protected:
     QString doGetLineString( LineNumber ) const override
@@ -406,7 +402,6 @@ public:
     {
         return version->getLinesRaw( first, count );
     }
-    bool isLiveSource() const override { return live; }
     OptionalLineNumber rowForIdentity( const klogg::LogRowId& identity ) const override
     {
         if ( identity.row < version->lineCount().get()
@@ -785,7 +780,7 @@ struct LogFilteredDataWorker::access_by<LogFilteredDataWorkerPrivate> {
 private:
     static SearchRequest makeLiveRequest( quint64 operationId, LineNumber endLine )
     {
-        return SearchRequest{ SearchRequest::Type::LiveUpdate,
+        return SearchRequest{ SearchRequest::Type::Update,
                               RegularExpressionPattern{ QStringLiteral( "ERROR" ) },
                               0_lnum,
                               endLine,
@@ -1796,4 +1791,209 @@ TEST_CASE( "LogFilteredDataWorker delivers typed terminal progress on its owner 
     WorkerVisitor::queueTerminalProgress( &worker, 2, 8 );
     QCoreApplication::sendPostedEvents( &worker, QEvent::MetaCall );
     CHECK( progress.isEmpty() );
+}
+
+TEST_CASE( "Non-live incremental update coalesces follow-up appends without interrupting progress",
+           "[filtered-snapshot][phase1-unified-search]" )
+{
+    SnapshotSearchConfiguration configuration;
+    SnapshotSearchSource source;
+    source.live = false; // Single-file / Follow Mode source
+    LogFilteredData filtered{ &source };
+    filtered.runSearch( RegularExpressionPattern{ QStringLiteral( "ERROR" ) } );
+    finishFilteredSearch( filtered );
+    const auto generation = filtered.currentSearchGeneration();
+
+    const auto gate = std::make_shared<SnapshotReadGate>( 4_lnum );
+    ReleaseSnapshotGate release{ gate };
+    source.version = std::make_shared<FrozenSearchRows>(
+        QStringList{ QStringLiteral( "before" ), QStringLiteral( "ERROR old" ),
+                     QStringLiteral( "after" ), QStringLiteral( "ERROR prefix" ),
+                     QStringLiteral( "ERROR middle" ), QStringLiteral( "plain" ) }, gate );
+
+    QSignalSpy progressed{ &filtered, &LogFilteredData::searchProgressed };
+    filtered.updateSearch( 0_lnum, 6_lnum );
+    REQUIRE( gate->waitForEntry() );
+
+    // Append again while the first single-file incremental update is running.
+    source.version = std::make_shared<FrozenSearchRows>(
+        QStringList{ QStringLiteral( "before" ), QStringLiteral( "ERROR old" ),
+                     QStringLiteral( "after" ), QStringLiteral( "ERROR prefix" ),
+                     QStringLiteral( "changed" ), QStringLiteral( "plain" ),
+                     QStringLiteral( "ERROR newest" ) } );
+    filtered.updateSearch( 0_lnum, 7_lnum );
+
+    // Coalescing must not interrupt the running prefix or lose its progress.
+    QElapsedTimer deadline;
+    deadline.start();
+    while ( progressed.isEmpty() && deadline.elapsed() < 5000 ) {
+        QCoreApplication::processEvents();
+        std::this_thread::yield();
+    }
+    REQUIRE_FALSE( progressed.isEmpty() );
+    for ( const auto& arguments : progressed ) {
+        CHECK( arguments.at( 1 ).toInt() < 100 );
+    }
+    CHECK( filtered.getNbMatches() >= 2_lcount );
+    CHECK_FALSE( filtered.isSearchComplete() );
+    CHECK( filtered.currentSearchGeneration() == generation );
+
+    gate->release();
+    finishFilteredSearch( filtered );
+
+    const auto matches = filtered.createReadSnapshot( klogg::SnapshotScope::Matches );
+    REQUIRE( matches );
+    REQUIRE( matches->lineCount() == 3_lcount );
+    CHECK( matches->row( 2_lnum ).sourceLineNumber == 7_lnum );
+    CHECK( matches->lineString( 2_lnum ) == QStringLiteral( "ERROR newest" ) );
+    CHECK( filtered.currentSearchGeneration() == generation );
+}
+
+TEST_CASE( "Incremental update after cache hit stays incremental and caches its completion",
+           "[filtered-snapshot][phase1-unified-search]" )
+{
+    SnapshotSearchConfiguration configuration;
+    Configuration::get().setUseSearchResultsCache( true );
+
+    struct CountingRows final : public FrozenSearchRows {
+        explicit CountingRows( QStringList lines, std::shared_ptr<std::atomic<int>> rowZeroReads )
+            : FrozenSearchRows( std::move( lines ) ), rowZeroReads_( std::move( rowZeroReads ) ) {}
+        SearchableLogData::RawLines getLinesRaw( LineNumber first, LinesCount count ) const override
+        {
+            if ( first == 0_lnum && count > 0_lcount && rowZeroReads_ ) {
+                rowZeroReads_->fetch_add( 1 );
+            }
+            return FrozenSearchRows::getLinesRaw( first, count );
+        }
+        std::shared_ptr<std::atomic<int>> rowZeroReads_;
+    };
+
+    SnapshotSearchSource source;
+    source.live = false;
+    const auto rowZeroReads = std::make_shared<std::atomic<int>>( 0 );
+    source.version = std::make_shared<CountingRows>(
+        QStringList{ QStringLiteral( "ERROR zero" ), QStringLiteral( "plain one" ),
+                     QStringLiteral( "plain two" ), QStringLiteral( "plain three" ) },
+        rowZeroReads );
+
+    LogFilteredData filtered{ &source };
+    const RegularExpressionPattern errorPattern{ QStringLiteral( "ERROR" ) };
+    const RegularExpressionPattern otherPattern{ QStringLiteral( "plain" ) };
+
+    filtered.runSearch( errorPattern );
+    finishFilteredSearch( filtered );
+    REQUIRE( filtered.getNbMatches() == 1_lcount );
+
+    // Switch pattern and switch back to trigger cache hit on errorPattern.
+    filtered.runSearch( otherPattern );
+    finishFilteredSearch( filtered );
+    rowZeroReads->store( 0 );
+    filtered.runSearch( errorPattern );
+    REQUIRE( filtered.isSearchComplete() );
+    REQUIRE( rowZeroReads->load() == 0 );
+
+    // Append new lines and run incremental updateSearch: row 0 must NOT be re-read.
+    const auto appendedReads = std::make_shared<std::atomic<int>>( 0 );
+    source.version = std::make_shared<CountingRows>(
+        QStringList{ QStringLiteral( "ERROR zero" ), QStringLiteral( "plain one" ),
+                     QStringLiteral( "plain two" ), QStringLiteral( "plain three" ),
+                     QStringLiteral( "ERROR four" ) },
+        appendedReads );
+    filtered.updateSearch( 0_lnum, 5_lnum );
+    finishFilteredSearch( filtered );
+    CHECK( filtered.getNbMatches() == 2_lcount );
+    CHECK( appendedReads->load() == 0 );
+
+    // Switching away and back on the same updated snapshot should hit the cache.
+    filtered.runSearch( otherPattern );
+    finishFilteredSearch( filtered );
+    appendedReads->store( 0 );
+    filtered.runSearch( errorPattern );
+    CHECK( filtered.isSearchComplete() );
+    CHECK( filtered.getNbMatches() == 2_lcount );
+    CHECK( appendedReads->load() == 0 );
+}
+
+TEST_CASE( "Fallback full search during updateSearch clears stale matches before terminal progress",
+           "[filtered-snapshot][phase1-unified-search]" )
+{
+    SnapshotSearchConfiguration configuration;
+    SnapshotSearchSource source;
+    source.live = false;
+    source.version = std::make_shared<FrozenSearchRows>(
+        QStringList{ QStringLiteral( "ERROR stale0" ), QStringLiteral( "plain1" ),
+                     QStringLiteral( "ERROR stale2" ) } );
+    LogFilteredData filtered{ &source };
+    filtered.runSearch( RegularExpressionPattern{ QStringLiteral( "ERROR" ) } );
+    finishFilteredSearch( filtered );
+    REQUIRE( filtered.getNbMatches() == 2_lcount );
+
+    // Replace source with a non-append snapshot (row 0 changed), blocking at row 2
+    // so we observe intermediate progress < 100% after row 1 matches.
+    const auto gate = std::make_shared<SnapshotReadGate>( 2_lnum );
+    ReleaseSnapshotGate release{ gate };
+    source.version = std::make_shared<FrozenSearchRows>(
+        QStringList{ QStringLiteral( "plain0" ), QStringLiteral( "ERROR fresh1" ),
+                     QStringLiteral( "plain2" ), QStringLiteral( "plain3" ) }, gate );
+
+    QSignalSpy progressed{ &filtered, &LogFilteredData::searchProgressed };
+    filtered.updateSearch( 0_lnum, 4_lnum );
+    REQUIRE( gate->waitForEntry() );
+
+    QElapsedTimer deadline;
+    deadline.start();
+    while ( progressed.isEmpty() && deadline.elapsed() < 5000 ) {
+        QCoreApplication::processEvents();
+        std::this_thread::yield();
+    }
+    REQUIRE_FALSE( progressed.isEmpty() );
+    // Stale matches from rows 0 and 2 must NOT leak during intermediate progress.
+    CHECK( filtered.getNbMatches() == 1_lcount );
+    CHECK( filtered.getMatchingLineNumber( 0_lnum ) == 1_lnum );
+
+    gate->release();
+    finishFilteredSearch( filtered );
+    CHECK( filtered.getNbMatches() == 1_lcount );
+    CHECK( filtered.getMatchingLineNumber( 0_lnum ) == 1_lnum );
+}
+
+TEST_CASE( "Incremental update removes an unmatched final row before terminal progress",
+           "[filtered-snapshot][phase1-unified-search]" )
+{
+    SnapshotSearchConfiguration configuration;
+    SnapshotSearchSource source;
+    source.live = false;
+    source.version = std::make_shared<FrozenSearchRows>(
+        QStringList{ QStringLiteral( "ERROR retained" ), QStringLiteral( "ERROR tail" ) } );
+    LogFilteredData filtered{ &source };
+    filtered.runSearch( RegularExpressionPattern{ QStringLiteral( "ERROR" ) } );
+    finishFilteredSearch( filtered );
+    REQUIRE( filtered.getNbMatches() == 2_lcount );
+
+    // Row 1 stops matching, row 2 matches, gate blocks at row 3 so < 100% progress is observed.
+    const auto gate = std::make_shared<SnapshotReadGate>( 3_lnum );
+    ReleaseSnapshotGate release{ gate };
+    source.version = std::make_shared<FrozenSearchRows>(
+        QStringList{ QStringLiteral( "ERROR retained" ), QStringLiteral( "changed tail" ),
+                     QStringLiteral( "ERROR appended" ), QStringLiteral( "plain end" ) }, gate );
+
+    QSignalSpy progressed{ &filtered, &LogFilteredData::searchProgressed };
+    filtered.updateSearch( 0_lnum, 4_lnum );
+    REQUIRE( gate->waitForEntry() );
+
+    QElapsedTimer deadline;
+    deadline.start();
+    while ( progressed.isEmpty() && deadline.elapsed() < 5000 ) {
+        QCoreApplication::processEvents();
+        std::this_thread::yield();
+    }
+    REQUIRE_FALSE( progressed.isEmpty() );
+    CHECK( filtered.getNbMatches() == 2_lcount );
+    CHECK( filtered.getMatchingLineNumber( 0_lnum ) == 0_lnum );
+    CHECK( filtered.getMatchingLineNumber( 1_lnum ) == 2_lnum );
+
+    gate->release();
+    finishFilteredSearch( filtered );
+    CHECK( filtered.getNbMatches() == 2_lcount );
+    CHECK( filtered.getMatchingLineNumber( 1_lnum ) == 2_lnum );
 }

@@ -17,25 +17,9 @@
  * along with klogg.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-// Regression test for the macOS SIGABRT crash that occurred when saving a live
-// log whose in-memory window exceeds the rolling file size, forcing file
-// splitting during the save, followed by continued streaming.
-//
-// Root cause: StreamingLogData::appendUtf8() used to compute the range of lines
-// to write to the Strip-mode display file as [previousLineCount, currentLineCount),
-// i.e. count = currentLineCount - previousLineCount (both uint64).  When
-// CaptureStore::trimToLimits() (invoked during the append once the in-memory
-// window exceeds rollingMaxFileSize * rollingBackupCount) removed MORE lines
-// than were appended, currentLineCount < previousLineCount and the uint64
-// subtraction wrapped to ~2^64.  getLines() then did lines.reserve(lastLine -
-// first), which underflowed too and threw std::length_error("vector").
-//
-// On macOS that exception is thrown from a slot on the main event loop (queued
-// QProcess::readyRead -> AdbLogcatSource -> appendUtf8) and is uncaught, so it
-// propagates through the Cocoa event dispatcher and aborts with SIGABRT
-// (signature: objc_exception_rethrow -> -[NSApplication run]).  An uncaught
-// C++ exception from an event-loop slot is what produced the crash that three
-// prior commits mis-diagnosed as an AppKit NSException.
+// Regression test verifying that saving a live log with rolling file splitting
+// followed by continued streaming across multiple rotations never throws or
+// crashes.
 
 #include <catch2/catch.hpp>
 
@@ -44,8 +28,11 @@
 #include <QFileInfo>
 #include <QUuid>
 
-#include "capturestore.h"
-#include "streaminglogdata.h"
+#include <limits>
+#include <memory>
+
+#include "livestreamfilesink.h"
+#include "logdata.h"
 
 namespace {
 QString makeTestDir( const QString& prefix )
@@ -88,83 +75,67 @@ QByteArray makeChunk( int lineStart, int lineCount )
 }
 } // namespace
 
-TEST_CASE( "StreamingLogData: save with file splitting then stream past window does not crash",
-           "[streaming][live_save][live_crash]" )
+TEST_CASE( "LiveStreamFileSink: save with file splitting then stream past rolling limit does not crash",
+           "[live-sink][live_save][live_crash]" )
 {
-    // Field scenario: Max capture file size = 5 MB, Rolling backup count = 3
-    // (window = 15 MB), in-memory window > 14 MB before save.
-    constexpr qint64 RollingMaxBytes = 5 * 1024 * 1024;
+    constexpr qint64 RollingMaxBytes = 1 * 1024 * 1024;
     constexpr int RollingBackups = 3;
-    constexpr qint64 WindowBytes = RollingMaxBytes * RollingBackups;
 
-    StreamingLogData log( QUuid::createUuid().toString( QUuid::WithoutBraces ) );
+    auto log = std::make_shared<LogData>();
+    klogg::LiveStreamFileSink sink( QUuid::createUuid().toString( QUuid::WithoutBraces ), log );
+    sink.setRollingLimits( RollingMaxBytes, RollingBackups );
 
-    CaptureStore::Limits limits;
-    limits.segmentTargetBytes = 1 * 1024 * 1024;
-    limits.memoryBudgetBytes = 256 * 1024 * 1024;
-    limits.rollingMaxFileSize = RollingMaxBytes;
-    limits.rollingBackupCount = RollingBackups;
-    log.setCaptureLimits( limits );
-
-    // Fill the window to just under the limit so NO trimming happens during the
-    // initial feed — mirroring the field case where trimming only kicks in
-    // after the save, as streaming continues.
+    // Feed just under the rolling limit before saving so rotation triggers
+    // during post-save streaming.
     int lineIndex = 0;
-    constexpr int LinesPerChunk = 500;
-    constexpr qint64 TargetBytes = 14 * 1024 * 1024;
+    constexpr int LinesPerChunk = 200;
+    constexpr qint64 TargetBytes = 768 * 1024;
     qint64 fed = 0;
     while ( fed < TargetBytes ) {
         const auto chunk = makeChunk( lineIndex, LinesPerChunk );
         lineIndex += LinesPerChunk;
         fed += chunk.size();
-        log.appendUtf8( chunk );
+        sink.appendUtf8( chunk );
     }
 
-    const auto linesAtSave = log.getNbLine().get();
+    const auto linesAtSave = log->getNbLine().get();
     REQUIRE( linesAtSave > 0 );
-    REQUIRE( log.getFileSize() > TargetBytes );
-    REQUIRE( log.getFileSize() < WindowBytes ); // no trim yet
+    REQUIRE( log->getFileSize() >= TargetBytes );
+    REQUIRE( log->getFileSize() < RollingMaxBytes );
 
     const auto dir = makeTestDir( "live_crash_repro" );
     const auto outputPath = QDir( dir ).filePath( QStringLiteral( "iphone.log" ) );
 
-    // The save ("Without ANSI Sequences" = Strip mode).  openDisplayOutputFile()
-    // writes the whole >14MB window through the 5MB rolling file, rotating it.
-    REQUIRE( log.bindOutputFile( outputPath, LiveLogSaveAnsiMode::Strip ) );
+    REQUIRE( sink.bindOutputFile( outputPath, LiveLogSaveAnsiMode::Strip ) );
     REQUIRE( QFile::exists( outputPath ) );
 
-    // Continue streaming well past the 15 MB window.  These appends trigger
-    // trimToLimits(), which used to underflow the line range and throw.
     bool threw = false;
     std::string what;
-    bool observedTrim = false;
+    bool observedRotation = false;
     qint64 observedMin = std::numeric_limits<qint64>::max();
 
-    for ( int step = 0; step < 80; ++step ) {
-        const auto before = static_cast<qint64>( log.getNbLine().get() );
+    for ( int step = 0; step < 60; ++step ) {
+        const auto before = static_cast<qint64>( log->getNbLine().get() );
         try {
-            log.appendUtf8( makeChunk( lineIndex, LinesPerChunk / 5 ) );
-            lineIndex += LinesPerChunk / 5;
+            sink.appendUtf8( makeChunk( lineIndex, LinesPerChunk / 2 ) );
+            lineIndex += LinesPerChunk / 2;
         } catch ( const std::exception& e ) {
             threw = true;
             what = e.what();
             break;
         }
-        const auto after = static_cast<qint64>( log.getNbLine().get() );
+        const auto after = static_cast<qint64>( log->getNbLine().get() );
         observedMin = std::min( observedMin, after );
-        // Trimming removes oldest segments, so a net decrease across an append
-        // proves the buggy path is exercised.
         if ( after < before ) {
-            observedTrim = true;
+            observedRotation = true;
         }
     }
 
     INFO( "post-save streaming threw: " << ( threw ? what : std::string( "no" ) ) );
     REQUIRE_FALSE( threw );
-    REQUIRE( observedTrim ); // genuinely exercised the trim path
-    REQUIRE( observedMin < static_cast<qint64>( linesAtSave ) ); // window is bounded
+    REQUIRE( observedRotation );
+    REQUIRE( observedMin < static_cast<qint64>( linesAtSave ) );
 
-    // The display file rotated into backups (file splitting).
     const auto backups = QDir( dir ).entryList(
         { QFileInfo( outputPath ).fileName() + QStringLiteral( ".*" ) }, QDir::Files );
     CHECK( backups.size() >= 1 );

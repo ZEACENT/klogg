@@ -589,7 +589,9 @@ void MainWindow::reloadSession()
     if ( current_file_index >= 0 ) {
         mainTabWidget_.setCurrentIndex( current_file_index );
 
-        if ( followFileOnLoad ) {
+        const auto* currentDoc = currentDocument();
+        if ( followFileOnLoad && currentDoc
+             && session_.getDocumentKind( currentDoc ) == DocumentKind::File ) {
             followAction->setChecked( true );
         }
     }
@@ -2328,7 +2330,10 @@ void MainWindow::options()
                                     static_cast<logging::LogLevel>( config.loggingLevel() ) );
 
         newWindowAction->setVisible( config.allowMultipleWindows() );
-        followAction->setEnabled( config.anyFileWatchEnabled() );
+        const auto* const doc = currentDocument();
+        const bool isLiveDocument = doc != nullptr && session_.getAdbLogcatSource( doc ) != nullptr;
+        followAction->setEnabled( doc != nullptr
+                                  && ( isLiveDocument || config.anyFileWatchEnabled() ) );
 
         updateShortcuts();
         updateRecentFileActions();
@@ -2922,9 +2927,6 @@ void MainWindow::showLiveCloseFailureDialog(
     switch ( failure.kind ) {
     case klogg::livelog::LiveLogCloseTransaction::FailureKind::StopTimeout:
         failureText = tr( "The live source did not stop within the safety deadline. Closing now may discard unsettled input." );
-        break;
-    case klogg::livelog::LiveLogCloseTransaction::FailureKind::Persistence:
-        failureText = tr( "Capture data is still pending or could not be persisted. Closing now may lose the only remaining copy in memory." );
         break;
     case klogg::livelog::LiveLogCloseTransaction::FailureKind::OutputFlush:
         failureText = tr( "The active live output could not be flushed. Closing now may lose recent output." );

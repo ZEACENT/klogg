@@ -77,6 +77,7 @@ struct IndexedHash {
     qint64 tailSize = 0;
     qint64 tailOffset = 0;
     quint64 tailDigest = 0;
+    bool tailHashStale = false;
 };
 
 template <typename Data, typename LockGuard>
@@ -162,6 +163,79 @@ public:
         data_->hash_.tailSize = size;
         data_->hash_.tailOffset = offset;
         data_->hash_.tailDigest = digest;
+        data_->hash_.tailHashStale = false;
+    }
+
+    void markTailHashStale()
+    {
+        data_->hash_.tailHashStale = true;
+    }
+
+    void setManagedHeaderDigestState( FileDigest&& digest, qint64 bytes )
+    {
+        data_->managedHeaderDigest_ = std::move( digest );
+        data_->managedHeaderBytes_ = bytes;
+    }
+
+    void markManagedHeaderDigestFull( qint64 maxHeaderBytes )
+    {
+        data_->managedHeaderBytes_ = maxHeaderBytes;
+    }
+
+    quint64 appendManagedHeaderDigest( const char* data, size_t size, qint64 maxHeaderBytes )
+    {
+        if ( data_->managedHeaderBytes_ < maxHeaderBytes ) {
+            const auto take = std::min<qint64>( static_cast<qint64>( size ),
+                                                maxHeaderBytes - data_->managedHeaderBytes_ );
+            if ( take > 0 ) {
+                data_->managedHeaderDigest_.addData( data, static_cast<size_t>( take ) );
+                data_->managedHeaderBytes_ += take;
+            }
+            data_->hash_.headerSize = data_->managedHeaderBytes_;
+            data_->hash_.headerDigest = data_->managedHeaderDigest_.digest();
+        }
+        return data_->hash_.headerDigest;
+    }
+
+    std::optional<LineLength::UnderlyingType> getTrailingAdditionalSpaces() const
+    {
+        if ( !data_->trailingAdditionalSpacesValid_ ) {
+            return std::nullopt;
+        }
+        return data_->trailingAdditionalSpaces_;
+    }
+
+    void setTrailingAdditionalSpaces( LineLength::UnderlyingType spaces )
+    {
+        data_->trailingAdditionalSpaces_ = spaces;
+        data_->trailingAdditionalSpacesValid_ = true;
+    }
+
+    void clearTrailingAdditionalSpaces()
+    {
+        data_->trailingAdditionalSpaces_ = 0;
+        data_->trailingAdditionalSpacesValid_ = false;
+    }
+
+    void commitManagedInitial( const IndexingSettings& settings, QTextCodec* forcedEncoding,
+                               QTextCodec* encodingGuess, LineLength maxLength,
+                               FileDigest&& fullDigest, FileDigest&& headerDigest,
+                               qint64 headerBytes, const IndexedHash& hash,
+                               LineLength::UnderlyingType trailingSpaces,
+                               IndexedContentSnapshot::Ptr snapshot )
+    {
+        data_->clear( settings );
+        data_->encodingForced_ = forcedEncoding;
+        data_->encodingGuess_ = encodingGuess;
+        data_->maxLength_ = maxLength;
+        data_->hashBuilder_ = std::move( fullDigest );
+        data_->managedHeaderDigest_ = std::move( headerDigest );
+        data_->managedHeaderBytes_ = headerBytes;
+        data_->hash_ = hash;
+        data_->trailingAdditionalSpaces_ = trailingSpaces;
+        data_->trailingAdditionalSpacesValid_ = true;
+        data_->contentSnapshot_ = std::move( snapshot );
+        data_->progress_ = 100;
     }
 
     int getProgress() const
@@ -240,8 +314,12 @@ private:
     int progress_{};
 
     FileDigest hashBuilder_;
+    FileDigest managedHeaderDigest_;
+    qint64 managedHeaderBytes_ = 0;
     IndexedHash hash_;
     IndexedContentSnapshot::Ptr contentSnapshot_;
+    LineLength::UnderlyingType trailingAdditionalSpaces_ = 0;
+    bool trailingAdditionalSpacesValid_ = false;
 
     QTextCodec* encodingGuess_{};
     QTextCodec* encodingForced_{};
@@ -268,6 +346,7 @@ struct IndexingState {
     qint64 headerHashedBytes{};
     bool preserveExistingHeaderHash{};
     klogg::vector<char> tailWindow;
+    qint64 prefixCarryBytes{};
 };
 
 using OperationResult = std::variant<bool, MonitoredFileStatus>;
@@ -298,6 +377,7 @@ public:
 Q_SIGNALS:
     void indexingProgressed( int );
     void indexingFinished( bool );
+    void indexingTruncated();
     void fileCheckFinished( MonitoredFileStatus );
 
 protected:
@@ -317,6 +397,7 @@ protected:
     std::shared_ptr<IndexingData> indexing_data_;
     AtomicFlag& interruptRequest_;
     const IndexingSettings settings_;
+    bool rebuiltFromStart_ = false;
 
 private:
     void parseDataBlock( OffsetInFile::UnderlyingType blockBeginning,
@@ -424,6 +505,9 @@ Q_SIGNALS:
     // Sent when indexing is finished, signals the client
     // to copy the new data back.
     void indexingFinished( LoadingStatus status );
+    // Sent when an incremental index had to rebuild from offset 0 due to
+    // file rotation or truncation detected after the change check.
+    void indexingTruncated();
 
     // Sent when check file is finished, signals the client
     // to copy the new data back.
@@ -434,6 +518,7 @@ Q_SIGNALS:
     void onCheckFileFinished( MonitoredFileStatus result );
     void deliverIndexingProgressed( int percent );
     void deliverIndexingFinished( LoadingStatus status );
+    void deliverIndexingTruncated();
     void deliverCheckFileFinished( MonitoredFileStatus status );
 
   private:
@@ -442,6 +527,7 @@ Q_SIGNALS:
     OperationResult connectSignalsAndRun( IndexOperation* operationRequested );
     void emitIndexingProgressedOnOwnerThread( int percent );
     void emitIndexingFinishedOnOwnerThread( LoadingStatus status );
+    void emitIndexingTruncatedOnOwnerThread();
     void emitCheckFileFinishedOnOwnerThread( MonitoredFileStatus status );
 
     // Serializes controller access to fileName_ and opThread_. The background
@@ -458,5 +544,25 @@ Q_SIGNALS:
     // before other members are destroyed, guaranteeing the task has fully exited.
     std::thread opThread_;
 };
+
+namespace klogg::indexing {
+
+// Synchronously initialize file-backed IndexingData from an already-opened
+// file (0 bytes or existing content). Used by managed appendable files (live
+// streams) so they reuse the exact same FileBackedIndexedStorage,
+// BoundedLinePositionStorage, EncodingDetector, and IndexedHash pipeline.
+bool indexManagedFileInitial( IndexingData& indexingData, QFile& file,
+                              const IndexingSettings& settings,
+                              QTextCodec* forcedEncoding = nullptr );
+
+// Synchronously extend file-backed IndexingData with bytes just written to the
+// backing file. Returns false if the existing index does not match the backing
+// file's extent/identity (caller should reset/re-index).
+bool indexManagedFileAppend( IndexingData& indexingData, const char* data, size_t size,
+                             qint64 expectedNewFileSize,
+                             const std::optional<klogg::platform::FileIdentity>& identity,
+                             const IndexingSettings& settings );
+
+} // namespace klogg::indexing
 
 #endif

@@ -30,6 +30,7 @@ class RollingFileManager {
     RollingFileManager& operator=( const RollingFileManager& ) = delete;
 
     bool isValid() const;
+    bool isOpen() const;
     bool open( bool truncate = false );
     bool openExisting(
         const std::optional<klogg::platform::FileIdentity>& expectedIdentity = std::nullopt );
@@ -41,7 +42,7 @@ class RollingFileManager {
     // if rotation is needed; call again with the remaining data).
     qint64 write( const QByteArray& data );
 
-    // Force a rotation (e.g., during CaptureStore trim).
+    // Force an immediate rotation.
     void rotate();
 
     bool needsRotation() const;

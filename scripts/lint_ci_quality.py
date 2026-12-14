@@ -2545,9 +2545,14 @@ def ccache_workflow_issues(text: str) -> list[str]:
         if platform == "Linux":
             trim_command = 'python3 /usr/local/scripts/ci_ccache.py trim --label "$KLOGG_LABEL"'
         allowed_save_conditions = {
-            "Linux": {"${{ success() && env.KLOGG_SANITIZER != 'thread' && github.event_name == 'push' }}"},
-            "macOS": {"${{ success() && github.event_name == 'push' }}",
-                      "${{ success() && github.event_name == 'pull_request' && steps.restore-pr-ccache.outcome == 'success' }}"},
+            "Linux": {
+                "${{ success() && env.KLOGG_SANITIZER != 'thread' && github.event_name == 'push' }}",
+                "${{ success() && env.KLOGG_SANITIZER != 'thread' && github.event_name == 'pull_request' && steps.restore-pr-ccache.outcome == 'success' }}",
+            },
+            "macOS": {
+                "${{ success() && github.event_name == 'push' }}",
+                "${{ success() && github.event_name == 'pull_request' && steps.restore-pr-ccache.outcome == 'success' }}",
+            },
         }
         if (rows[prepare][0].get("run", "").strip() != expected_prepare
                 or not trim_lines or trim_lines[-1].strip() != trim_command

@@ -13,11 +13,11 @@
 
 #include "crawlerwidget.h"
 #include "configuration.h"
+#include "livestreamfilesink.h"
 #include "logdata.h"
 #include "preparedfilesource.h"
 #include "quickfindpattern.h"
 #include "savedsearches.h"
-#include "streaminglogdata.h"
 #include "test_utils.h"
 
 class CrawlerFilterPublicationAccess;
@@ -60,6 +60,7 @@ namespace {
 struct CrawlerFilterFixture {
     QTemporaryDir root;
     std::shared_ptr<SearchableLogData> source;
+    std::unique_ptr<klogg::LiveStreamFileSink> liveSink;
     std::shared_ptr<LogFilteredData> filtered;
     std::shared_ptr<QuickFindPattern> quick = std::make_shared<QuickFindPattern>();
     std::unique_ptr<CrawlerWidget> widget;
@@ -69,8 +70,10 @@ struct CrawlerFilterFixture {
         REQUIRE( root.isValid() );
         const QByteArray text{ "ERROR first\nplain\nERROR third\nlast\n" };
         if ( live ) {
-            source = std::make_shared<StreamingLogData>(
-                QUuid::createUuid().toString( QUuid::WithoutBraces ), root.path() );
+            auto liveLogData = std::make_shared<LogData>();
+            liveSink = std::make_unique<klogg::LiveStreamFileSink>(
+                QUuid::createUuid().toString( QUuid::WithoutBraces ), liveLogData, root.path() );
+            source = std::move( liveLogData );
         } else {
             const auto path = root.filePath( "source.log" );
             QFile file{ path };
@@ -92,7 +95,7 @@ struct CrawlerFilterFixture {
         widget->setQuickFindPattern( quick );
         widget->setSavedSearches( &SavedSearches::getSynced() );
         if ( live ) {
-            dynamic_cast<StreamingLogData*>( source.get() )->appendUtf8( text );
+            liveSink->appendUtf8( text );
             REQUIRE( waitUiState( [&] { return widget->isFirstLoadDone(); } ) );
         } else {
             REQUIRE( dynamic_cast<LogData*>( source.get() )->completePreparedLoading() );
@@ -207,7 +210,7 @@ TEST_CASE( "Crawler privately prepares and coherently installs a current-pane qu
     CHECK( published.size() == 1 );
     CHECK( QApplication::focusWidget() == &editor );
     if ( live ) {
-        dynamic_cast<StreamingLogData*>( fixture.source.get() )->appendUtf8( "ERROR appended\n" );
+        fixture.liveSink->appendUtf8( "ERROR appended\n" );
         REQUIRE( waitUiState( [&] {
             return fixture.filtered->isSearchComplete() && fixture.filtered->getNbMatches() == 3_lcount;
         } ) );
@@ -459,6 +462,7 @@ TEST_CASE( "Unpublished kept-pane resources survive closed owners only until the
     SECTION( "owner closes before acquisition" ) {
         fixture.widget.reset();
         fixture.filtered.reset();
+        fixture.liveSink.reset();
         fixture.source.reset();
         CHECK_FALSE( source.expired() );
         CHECK_FALSE( staging->lock( prepared.update ) );
@@ -469,6 +473,7 @@ TEST_CASE( "Unpublished kept-pane resources survive closed owners only until the
         const auto capture = staging->capture();
         fixture.widget.reset();
         fixture.filtered.reset();
+        fixture.liveSink.reset();
         fixture.source.reset();
         staging.reset();
         REQUIRE( source.expired() );
@@ -484,6 +489,7 @@ TEST_CASE( "Unpublished kept-pane resources survive closed owners only until the
         staging.reset();
         fixture.widget.reset();
         fixture.filtered.reset();
+        fixture.liveSink.reset();
         fixture.source.reset();
         CHECK_FALSE( source.expired() );
         CHECK_FALSE( publication->install() );
@@ -599,7 +605,7 @@ TEST_CASE( "Private kept-pane admission rejects a changed live source cutoff",
             return CrawlerWidget::prepareFilterUpdate( capture, cancelled );
         } ).get();
     REQUIRE( prepared.update );
-    dynamic_cast<StreamingLogData*>( fixture.source.get() )->appendUtf8( "later\n" );
+    fixture.liveSink->appendUtf8( "later\n" );
     CHECK_FALSE( staging->lock( prepared.update ) );
     CHECK( fixture.widget->paneInventory().size() == 2 );
     CHECK( fixture.toolbar()->currentSearchText().isEmpty() );

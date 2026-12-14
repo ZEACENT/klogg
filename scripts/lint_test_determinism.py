@@ -108,6 +108,12 @@ THREAD_SLEEP_RE = re.compile(
 PROCESS_WAIT_RE = re.compile(
     r"(?:\.|->)\s*(waitForStarted|waitForFinished)\s*\(([^()]*)\)", re.DOTALL
 )
+SYNC_WAIT_CALL_RE = re.compile(
+    r"(?:\.|->)\s*(waitForIdle\w*|waitForDone)\s*\("
+)
+TEST_MACRO_GUARD_RE = re.compile(
+    r"^\s*#\s*(?:ifdef|ifndef|if|elif)\b.*\bKLOGG_TEST(?:S|ING)\b"
+)
 ASSERT_RE = re.compile(r"\b(?:CHECK|REQUIRE|CHECK_FALSE|REQUIRE_FALSE)\s*\(")
 # An assertion opcode that inverts its expression. The `<` matchers below only
 # describe a runner-speed gate when the assertion demands a small duration;
@@ -325,6 +331,47 @@ def _process_wait_findings(
     return findings
 
 
+def _sync_wait_findings(
+    code: str, comment_lines: list[str], path: Path
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for match in SYNC_WAIT_CALL_RE.finditer(code):
+        depth = 1
+        end = None
+        for index in range(match.end(), len(code)):
+            depth += (code[index] == "(") - (code[index] == ")")
+            if depth == 0:
+                end = index
+                break
+        if end is None:
+            continue
+        arg = code[match.end() : end].strip()
+        # Zero-arg waitForDone()/waitUntilIdle() and -1 wait without a wall-clock
+        # cutoff; 0 is a non-blocking state probe.
+        if not arg or arg in ("-1", "0"):
+            continue
+        start_line = code.count("\n", 0, match.start())
+        end_line = code.count("\n", 0, end)
+        if any(
+            TIMING_REASONED_MARKER_RE.search(line)
+            for line in comment_lines[start_line : end_line + 1]
+        ):
+            continue
+        findings.append(
+            Finding(
+                "fixed-sync-wait-timeout",
+                path,
+                start_line + 1,
+                f"Fixed wall-clock timeout on `{match.group(1)}(...)` flakes under "
+                "loaded sanitizer CI runners. Use an event-driven wait without a "
+                "timeout (for example `waitForDone()`, `waitUntilIdleForTest()`, or "
+                "`shutdownBackgroundWorkers()`) and let CTest bound genuine hangs, "
+                "or add '// lint-allow: test-timing -- <reason>' on the call.",
+            )
+        )
+    return findings
+
+
 def check_text(text: str, path: Path) -> list[Finding]:
     if not _is_test_source(path):
         return []
@@ -341,9 +388,22 @@ def check_text(text: str, path: Path) -> list[Finding]:
     stripped = code_masked.splitlines()
     findings = _unicode_filter_findings(comment_masked, code_masked, comment_lines, path)
     findings.extend(_process_wait_findings(code_masked, comment_lines, path))
+    findings.extend(_sync_wait_findings(code_masked, comment_lines, path))
     for index, code in enumerate(stripped):
         original = original_lines[index] if index < len(original_lines) else ""
         line_no = index + 1
+        if TEST_MACRO_GUARD_RE.search(code):
+            findings.append(
+                Finding(
+                    "test-macro-guard-in-tests",
+                    path,
+                    line_no,
+                    "Do not guard test code with `#ifdef KLOGG_TESTS` / `KLOGG_TESTING`. "
+                    "`KLOGG_TESTS` belongs only in production headers; checking it inside "
+                    "`tests/` silently compiles out test logic or teardown when a target "
+                    "omits the define.",
+                )
+            )
         if QSLEEP_RE.search(code):
             findings.append(
                 Finding(

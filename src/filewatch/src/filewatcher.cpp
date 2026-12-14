@@ -21,6 +21,7 @@
 
 #include "configuration.h"
 #include "log.h"
+#include "platform/platform_files.h"
 #include "synchronization.h"
 
 #include <KDSignalThrottler.h>
@@ -66,11 +67,16 @@ class SerialExecutor {
         taskAvailable_.notify_one();
     }
 
-    bool waitForDone( std::chrono::milliseconds timeout )
+    void waitUntilIdle()
     {
         std::unique_lock<std::mutex> lock( mutex_ );
-        return idle_.wait_for( lock, std::max( timeout, std::chrono::milliseconds::zero() ),
-                               [ this ] { return tasks_.empty() && !runningTask_; } );
+        idle_.wait( lock, [ this ] { return tasks_.empty() && !runningTask_; } );
+    }
+
+    bool isIdle() const
+    {
+        std::lock_guard<std::mutex> lock( mutex_ );
+        return tasks_.empty() && !runningTask_;
     }
 
     void shutdown()
@@ -122,7 +128,7 @@ class SerialExecutor {
         }
     }
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable taskAvailable_;
     std::condition_variable idle_;
     std::deque<std::function<void()>> tasks_;
@@ -139,6 +145,7 @@ struct WatchedFile {
     std::string name;
     int64_t mTime;
     int64_t size;
+    std::optional<klogg::platform::FileIdentity> fileIdentity;
     std::set<const void*> owners;
 
     bool operator==( const std::string& filename ) const
@@ -189,9 +196,12 @@ class EfswFileWatcher final : public efsw::FileWatchListener {
             }
         }
         else {
-            for ( const auto& dir : watchedPaths_ ) {
+            for ( auto& dir : watchedPaths_ ) {
                 LOG_INFO << "Will disable watch for " << dir.name;
-                watcher_.removeWatch( dir.watchId );
+                if ( !isOnlyForPolling( dir ) ) {
+                    watcher_.removeWatch( dir.watchId );
+                    dir.watchId = -111;
+                }
             }
         }
     }
@@ -204,10 +214,14 @@ class EfswFileWatcher final : public efsw::FileWatchListener {
         LOG_DEBUG << fullFileName.toStdString();
 
         const QFileInfo fileInfo = QFileInfo( fullFileName );
+        const auto cleanPath
+            = QDir::cleanPath( fileInfo.absolutePath() + QDir::separator() + fileInfo.fileName() );
 
-        auto watchedFile
-            = WatchedFile{ fileInfo.fileName().toStdString(),
-                           fileInfo.lastModified().toMSecsSinceEpoch(), fileInfo.size(), { owner } };
+        auto watchedFile = WatchedFile{ fileInfo.fileName().toStdString(),
+                                        fileInfo.lastModified().toMSecsSinceEpoch(),
+                                        fileInfo.size(),
+                                        klogg::platform::fileIdentity( cleanPath ),
+                                        { owner } };
 
         const auto directory = fileInfo.absolutePath().toStdString();
 
@@ -320,13 +334,16 @@ class EfswFileWatcher final : public efsw::FileWatchListener {
 
                     const auto modified = fileInfo.lastModified().toMSecsSinceEpoch();
                     const auto size = fileInfo.size();
-                    if ( file.mTime != modified || file.size != size ) {
+                    const auto identity = klogg::platform::fileIdentity( path );
+                    if ( file.mTime != modified || file.size != size
+                         || file.fileIdentity != identity ) {
                         changedFiles.push_back( path );
                         LOG_INFO << "will notify for " << path;
                     }
                     // Polling updates disk observations, never registration ownership.
                     file.mTime = modified;
                     file.size = size;
+                    file.fileIdentity = identity;
                 }
             }
 
@@ -514,6 +531,22 @@ FileWatcher& FileWatcher::getFileWatcher()
     return *instance;
 }
 
+void FileWatcher::shutdownBackgroundWorkers()
+{
+    if ( auto* instance = fileWatcherInstance; instance != nullptr ) {
+        if ( instance->checkTimer_ != nullptr ) {
+            instance->checkTimer_->stop();
+        }
+        if ( instance->throttler_ != nullptr ) {
+            instance->throttler_->blockSignals( true );
+        }
+        if ( instance->worker_ != nullptr ) {
+            instance->worker_->shutdown();
+        }
+        instance->efswWatcher_.reset();
+    }
+}
+
 FileWatcher* FileWatcher::existingInstance()
 {
     return fileWatcherInstance;
@@ -522,7 +555,7 @@ FileWatcher* FileWatcher::existingInstance()
 void FileWatcher::addFile( const QString& fileName, const void* owner )
 {
     Q_ASSERT( owner != nullptr );
-    if ( !owner ) return;
+    if ( !owner || !efswWatcher_ ) return;
     updateConfiguration();
     // Dispatch the efsw watch setup to a worker thread to keep the main
     // thread responsive. On macOS, open() on TCC-protected directories
@@ -536,7 +569,7 @@ void FileWatcher::addFile( const QString& fileName, const void* owner )
 void FileWatcher::removeFile( const QString& fileName, const void* owner )
 {
     Q_ASSERT( owner != nullptr );
-    if ( !owner ) return;
+    if ( !owner || !efswWatcher_ ) return;
     updateConfiguration();
     // Dispatch to the same dedicated worker pool so that removeFile is
     // serialized with any in-progress addFile on the same worker thread.
@@ -544,24 +577,31 @@ void FileWatcher::removeFile( const QString& fileName, const void* owner )
     worker_->post( [ watcher, fileName, owner ] { watcher->removeFile( fileName, owner ); } );
 }
 
-bool FileWatcher::waitForIdle( int timeoutMs )
+void FileWatcher::waitUntilIdle()
 {
-    return worker_->waitForDone( std::chrono::milliseconds{ timeoutMs } );
+    if ( worker_ != nullptr ) {
+        worker_->waitUntilIdle();
+    }
+}
+
+bool FileWatcher::isIdle() const
+{
+    return worker_ == nullptr || worker_->isIdle();
 }
 
 std::size_t FileWatcher::watchedFileCount()
 {
-    return efswWatcher_->watchedFileCount();
+    return efswWatcher_ != nullptr ? efswWatcher_->watchedFileCount() : 0U;
 }
 
 std::size_t FileWatcher::watchedDirectoryCount()
 {
-    return efswWatcher_->watchedDirectoryCount();
+    return efswWatcher_ != nullptr ? efswWatcher_->watchedDirectoryCount() : 0U;
 }
 
 std::thread::id FileWatcher::efswOperationThread() const
 {
-    return efswWatcher_->lastOperationThread();
+    return efswWatcher_ != nullptr ? efswWatcher_->lastOperationThread() : std::thread::id{};
 }
 
 void FileWatcher::fileChangedOnDisk( const QString& fileName )
@@ -584,13 +624,19 @@ void FileWatcher::sendChangesNotifications()
 
 void FileWatcher::updateConfiguration()
 {
+    if ( !efswWatcher_ ) {
+        return;
+    }
     const auto& config = Configuration::get();
 
     if ( config.pollingEnabled() ) {
-        LOG_INFO << "Polling files enabled";
-        checkTimer_->start( config.pollIntervalMs() );
+        const auto intervalMs = config.pollIntervalMs();
+        if ( !checkTimer_->isActive() || checkTimer_->interval() != intervalMs ) {
+            LOG_INFO << "Polling files enabled";
+            checkTimer_->start( intervalMs );
+        }
     }
-    else {
+    else if ( checkTimer_->isActive() ) {
         LOG_INFO << "Polling files disabled";
         checkTimer_->stop();
     }
@@ -607,6 +653,9 @@ void FileWatcher::updateConfiguration()
 
 void FileWatcher::checkWatches()
 {
+    if ( !efswWatcher_ ) {
+        return;
+    }
     // Dispatch to the dedicated worker thread so that efsw check
     // operations are serialized with addFile/removeFile/enableWatch
     // and never block the main thread on mutex_.

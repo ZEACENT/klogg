@@ -419,7 +419,7 @@ void LogFilteredData::updateSearch( LineNumber startLine, LineNumber endLine )
     cancelPendingPublications();
     completedResult_.reset();
     setAllLinesVisible( false );
-    currentSearchKey_ = {};
+    currentSearchKey_ = makeCacheKey( currentRegExp_, startLine, endLine );
 
     attachReaderIfNeeded();
     setPresentedSource( workerThread_.updateSearch(
@@ -1154,6 +1154,24 @@ void LogFilteredData::updateSearchResultsCache()
                  << std::get<0>( currentSearchKey_ ).pattern << "_"
                  << std::get<1>( currentSearchKey_ ) << "_" << std::get<2>( currentSearchKey_ );
 
+        // Evict entries from obsolete source versions before inserting so
+        // repeated incremental appends (especially zero-match patterns) do not
+        // accumulate unbounded stale cache entries.
+        const auto currentSourceKey
+            = ( completedResult_ && completedResult_->source )
+                  ? completedResult_->source->cacheKey()
+                  : std::nullopt;
+        for ( auto entry = searchResultsCache_.begin(); entry != searchResultsCache_.end(); ) {
+            const auto& completed = entry->second.completed;
+            if ( !currentSourceKey || !completed || !completed->source
+                 || completed->source->cacheKey() != currentSourceKey ) {
+                entry = searchResultsCache_.erase( entry );
+            }
+            else {
+                ++entry;
+            }
+        }
+
         searchResultsCache_[ currentSearchKey_ ] = { matching_lines_, maxLength_, completedResult_ };
         auto cacheSize = std::accumulate( searchResultsCache_.cbegin(), searchResultsCache_.cend(),
                                           uint64_t{ 0 }, []( const auto& acc, const auto& next ) {
@@ -1205,10 +1223,28 @@ void LogFilteredData::handleSearchProgressed( LinesCount nbMatches, int progress
         LOG_WARNING << "Search terminal entered filtered data generation " << generation;
     }
     const auto searchResults = workerThread_.getSearchResults();
-    const bool resultsChanged = !searchResults.newMatches.isEmpty();
+    bool resultsChanged = !searchResults.newMatches.isEmpty();
 
-    matching_lines_ |= searchResults.newMatches;
-    marks_and_matches_ |= searchResults.newMatches;
+    if ( searchResults.replaceExisting ) {
+        resultsChanged = resultsChanged || !matching_lines_.isEmpty();
+        matching_lines_ = searchResults.newMatches;
+        marks_and_matches_ = matching_lines_ | marks_;
+    }
+    else {
+        if ( searchResults.removedMatchLine
+             && !searchResults.newMatches.contains( searchResults.removedMatchLine->get() ) ) {
+            const auto removed = searchResults.removedMatchLine->get();
+            if ( matching_lines_.contains( removed ) ) {
+                matching_lines_.remove( removed );
+                if ( !marks_.contains( removed ) ) {
+                    marks_and_matches_.remove( removed );
+                }
+                resultsChanged = true;
+            }
+        }
+        matching_lines_ |= searchResults.newMatches;
+        marks_and_matches_ |= searchResults.newMatches;
+    }
 
     maxLength_ = searchResults.maxLength;
     nbLinesProcessed_ = searchResults.processedLines;

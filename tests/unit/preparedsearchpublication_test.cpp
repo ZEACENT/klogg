@@ -6,10 +6,10 @@
 #include <QTemporaryDir>
 #include <QUuid>
 
+#include "livestreamfilesink.h"
 #include "logdata.h"
 #include "logfiltereddata.h"
 #include "preparedfilesource.h"
-#include "streaminglogdata.h"
 #include "test_utils.h"
 
 class PreparedSearchProjectionAccess;
@@ -21,7 +21,8 @@ struct LogFilteredData::access_by<PreparedSearchProjectionAccess> {
 namespace {
 struct SearchPublicationFixture {
     QTemporaryDir root;
-    std::unique_ptr<SearchableLogData> source;
+    std::shared_ptr<SearchableLogData> source;
+    std::unique_ptr<klogg::LiveStreamFileSink> liveSink;
     std::unique_ptr<LogFilteredData> filtered;
     AtomicFlag cancelled;
 
@@ -30,10 +31,11 @@ struct SearchPublicationFixture {
         REQUIRE( root.isValid() );
         const QByteArray text{ "ERROR first\nplain\nERROR third\nlast\n" };
         if ( live ) {
-            auto stream = std::make_unique<StreamingLogData>(
-                QUuid::createUuid().toString( QUuid::WithoutBraces ), root.path() );
-            stream->appendUtf8( text );
-            source = std::move( stream );
+            auto liveLogData = std::make_shared<LogData>();
+            liveSink = std::make_unique<klogg::LiveStreamFileSink>(
+                QUuid::createUuid().toString( QUuid::WithoutBraces ), liveLogData, root.path() );
+            liveSink->appendUtf8( text );
+            source = std::move( liveLogData );
         } else {
             const auto path = root.filePath( "source.log" );
             QFile file{ path };
@@ -242,7 +244,7 @@ TEST_CASE( "Prepared native search rejects relevant concurrent state changes",
     SECTION( "context" ) { model.setContextLines( 1, 1 ); }
     SECTION( "visibility" ) { model.setVisibility( LogFilteredData::VisibilityFlags::Marks ); }
     SECTION( "source append changes the search cutoff" ) {
-        dynamic_cast<StreamingLogData*>( fixture.source.get() )->appendUtf8( "ERROR new\n" );
+        fixture.liveSink->appendUtf8( "ERROR new\n" );
     }
     SECTION( "retirement" ) { model.retire(); }
     SECTION( "wrong owner" ) {
@@ -333,9 +335,8 @@ TEST_CASE( "Published private searches continue through the native live update p
     publication->notify();
     const auto retained = fixture.filtered->completedSearchResult();
     const auto generation = fixture.filtered->currentSearchGeneration();
-    auto* stream = dynamic_cast<StreamingLogData*>( fixture.source.get() );
-    stream->appendUtf8( "ERROR appended\nplain appended\n" );
-    fixture.filtered->updateSearch( 0_lnum, LineNumber{ stream->getNbLine().get() } );
+    fixture.liveSink->appendUtf8( "ERROR appended\nplain appended\n" );
+    fixture.filtered->updateSearch( 0_lnum, LineNumber{ fixture.source->getNbLine().get() } );
     REQUIRE( waitUiState( [&] { return fixture.filtered->isSearchComplete(); } ) );
     CHECK( fixture.filtered->getNbMatches() == 3_lcount );
     CHECK( fixture.filtered->currentSearchGeneration() == generation );
@@ -390,7 +391,7 @@ TEST_CASE( "Prepared terminal notifications cannot overtake a reentrant native u
     QSignalSpy progress{ fixture.filtered.get(), &LogFilteredData::searchProgressed };
     QObject::connect( fixture.filtered.get(), &LogFilteredData::searchResultsChanged,
         fixture.source.get(), [&] {
-            dynamic_cast<StreamingLogData*>( fixture.source.get() )->appendUtf8( "ERROR later\n" );
+            fixture.liveSink->appendUtf8( "ERROR later\n" );
             fixture.filtered->updateSearch( 0_lnum, LineNumber{ fixture.source->getNbLine().get() } );
         } );
     publication->notify();
@@ -418,7 +419,7 @@ TEST_CASE( "Earlier owner observers may supersede a later prepared notification"
     QSignalSpy progress{ second.filtered.get(), &LogFilteredData::searchProgressed };
     QObject::connect( first.filtered.get(), &LogFilteredData::searchResultsChanged,
         first.source.get(), [&] {
-            dynamic_cast<StreamingLogData*>( second.source.get() )->appendUtf8( "ERROR later\n" );
+            second.liveSink->appendUtf8( "ERROR later\n" );
             second.filtered->updateSearch( 0_lnum, LineNumber{ second.source->getNbLine().get() } );
         } );
     firstPublication->notify();

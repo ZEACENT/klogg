@@ -39,7 +39,8 @@
 #include "iosnativetransport.h"
 #include "livelogcontroller.h"
 #include "livesourcetransport.h"
-#include "streaminglogdata.h"
+#include "livestreamfilesink.h"
+#include "logdata.h"
 
 namespace klogg::benchmarks::livecapture {
 namespace {
@@ -301,14 +302,15 @@ public:
                  std::chrono::steady_clock::time_point started, RealTransportFactory& factory )
         : observation_( observation )
         , started_( started )
-        , logData_( std::make_shared<StreamingLogData>(
+        , logData_( std::make_shared<LogData>() )
+        , liveSink_( std::make_shared<::klogg::LiveStreamFileSink>(
               QStringLiteral( "real-acceptance-%1-%2" )
                   .arg( plan.arm == RealDeviceArm::NativeIntegrated ? QStringLiteral( "native" )
                                                                     : QStringLiteral( "baseline" ) )
                   .arg( elapsedNanoseconds( started ) ),
-              toQString( plan.captureRoot ) ) )
+              logData_, toQString( plan.captureRoot ) ) )
         , source_( std::make_unique<AdbLogcatSource>(
-              realSessionData( plan, logData_->captureId() ), logData_, factory ) )
+              realSessionData( plan, liveSink_->captureId() ), liveSink_, factory ) )
     {
     }
 
@@ -391,7 +393,37 @@ public:
     void appendBytes( ::klogg::livecapture::Generation generation,
                       const QByteArray& bytes ) override
     {
-        source_->appendTransportBytes( generation, bytes );
+        (void) acceptBytes( generation, bytes );
+    }
+
+    ::klogg::livecapture::CaptureDeliveryResult acceptBytes(
+        ::klogg::livecapture::Generation generation, const QByteArray& bytes ) override
+    {
+        const auto delivery = source_->appendTransportBytes( generation, bytes );
+        if ( delivery.committedLines > 0u ) {
+            completedLines_ += delivery.committedLines;
+            const auto committedAt = elapsedNanoseconds( started_ );
+            if ( observation_.lifecycle.samples.size() == 3u ) {
+                observation_.lifecycle.samples.push_back(
+                    { LifecycleMilestone::FirstCommittedRecord, committedAt } );
+            }
+            observation_.lastCommittedRecordNanoseconds = committedAt;
+            observation_.linesCommitted
+                = std::max( observation_.linesCommitted, completedLines_ );
+        }
+        if ( delivery.disposition != ::klogg::livecapture::DeliveryDisposition::Complete
+             || delivery.failureCode.has_value() || delivery.notificationFailed ) {
+            ++observation_.errorCount;
+            failure_ = ::klogg::livecapture::LiveSourceError{
+                ::klogg::livecapture::ErrorCategory::Capture,
+                delivery.failureCode.value_or( "capture-delivery-failed" ),
+                ::klogg::livecapture::ErrorScope::Capture,
+                ::klogg::livecapture::RetryPolicy::Never,
+                "The acceptance capture failed to commit live bytes.",
+                {}
+            };
+        }
+        return delivery;
     }
 
     bool ready() const noexcept
@@ -517,24 +549,14 @@ private:
                 ++observation_.ansiEscapeCount;
             }
         }
-        const auto before = logData_->getNbLine();
         controller_->streamBytesReceived( generation, bytes );
-        const auto after = logData_->getNbLine();
-        if ( after > before ) {
-            const auto committedAt = elapsedNanoseconds( started_ );
-            if ( observation_.lifecycle.samples.size() == 3u ) {
-                observation_.lifecycle.samples.push_back(
-                    { LifecycleMilestone::FirstCommittedRecord, committedAt } );
-            }
-            observation_.lastCommittedRecordNanoseconds = committedAt;
-            observation_.linesCommitted = after.get<std::uint64_t>();
-        }
     }
 
     void refreshCommittedLines()
     {
         const auto count = logData_->getNbLine().get<std::uint64_t>();
         if ( count > observation_.linesCommitted ) {
+            completedLines_ = count;
             observation_.linesCommitted = count;
             observation_.lastCommittedRecordNanoseconds = elapsedNanoseconds( started_ );
             if ( observation_.lifecycle.samples.size() == 3u ) {
@@ -548,7 +570,8 @@ private:
 private:
     RealDeviceObservation& observation_;
     std::chrono::steady_clock::time_point started_;
-    std::shared_ptr<StreamingLogData> logData_;
+    std::shared_ptr<LogData> logData_;
+    std::shared_ptr<::klogg::LiveStreamFileSink> liveSink_;
     std::unique_ptr<AdbLogcatSource> source_;
     livelog::LiveLogController* controller_{ nullptr };
     std::optional<::klogg::livecapture::LiveSourceError> failure_;
@@ -557,6 +580,7 @@ private:
     bool firstByte_{ false };
     bool nulObserved_{ false };
     bool cleaned_{ false };
+    std::uint64_t completedLines_{ 0 };
 };
 
 bool pumpUntil( const std::function<bool()>& predicate,

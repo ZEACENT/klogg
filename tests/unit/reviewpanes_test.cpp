@@ -29,7 +29,8 @@
 #include "regularexpression.h"
 #include "savedsearches.h"
 #include "searchablelogdata.h"
-#include "streaminglogdata.h"
+#include "livestreamfilesink.h"
+#include "logdata.h"
 
 namespace {
 using Pane = AbstractCrawlerWidget::Pane;
@@ -175,8 +176,10 @@ TEST_CASE( "Pane inventory includes unavailable main views and stable live sourc
     CHECK( empty.paneInventory().empty() );
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    auto data = std::make_shared<StreamingLogData>( QUuid::createUuid().toString(), root.path() );
-    data->appendUtf8( "before\n" );
+    auto data = std::make_shared<LogData>();
+    klogg::LiveStreamFileSink sink( QUuid::createUuid().toString( QUuid::WithoutBraces ), data,
+                                    root.path() );
+    sink.appendUtf8( "before\n" );
     std::shared_ptr<LogFilteredData> filtered = data->getNewFilteredData();
     SavedSearches searches;
     CrawlerWidget live;
@@ -189,7 +192,7 @@ TEST_CASE( "Pane inventory includes unavailable main views and stable live sourc
     const auto mainId = panes.front().paneId;
     const auto retained = live.createPaneSnapshot( mainId, Scope::PresentedRows );
     REQUIRE( retained );
-    data->appendUtf8( "after\n" );
+    sink.appendUtf8( "after\n" );
     CHECK( live.paneInventory().front().paneId == mainId );
     CHECK( live.paneMetadata( mainId ).sourceRowCount == 2_lcount );
     CHECK( retained->lineCount() == 1_lcount );
@@ -593,9 +596,11 @@ TEST_CASE( "Source mark owner separates worker preparation installation and noti
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    StreamingLogData data( QUuid::createUuid().toString( QUuid::WithoutBraces ), root.path() );
-    data.appendUtf8( "a\nb\nc\n" );
-    auto filtered = data.getNewFilteredData();
+    auto data = std::make_shared<LogData>();
+    klogg::LiveStreamFileSink sink( QUuid::createUuid().toString( QUuid::WithoutBraces ), data,
+                                    root.path() );
+    sink.appendUtf8( "a\nb\nc\n" );
+    auto filtered = data->getNewFilteredData();
     auto candidate = *filtered->reviewMarksSnapshot();
     candidate.groups.push_back( { {}, { 1_lnum } } );
     klogg::ReviewMarksBudget budget;
@@ -626,9 +631,11 @@ TEST_CASE( "Source mark owner admission cancellation and closure never publish a
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    StreamingLogData data( QUuid::createUuid().toString( QUuid::WithoutBraces ), root.path() );
-    data.appendUtf8( "a\nb\n" );
-    auto filtered = data.getNewFilteredData();
+    auto data = std::make_shared<LogData>();
+    klogg::LiveStreamFileSink sink( QUuid::createUuid().toString( QUuid::WithoutBraces ), data,
+                                    root.path() );
+    sink.appendUtf8( "a\nb\n" );
+    auto filtered = data->getNewFilteredData();
     auto candidate = *filtered->reviewMarksSnapshot();
     candidate.groups.push_back( { {}, { 1_lnum } } );
     klogg::ReviewMarksBudget budget;
@@ -657,9 +664,11 @@ TEST_CASE( "Source marks prepare context privately and publish one native revisi
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    StreamingLogData data( QUuid::createUuid().toString( QUuid::WithoutBraces ), root.path() );
-    data.appendUtf8( "a\nb\nc\nd\ne\n" );
-    auto filtered = data.getNewFilteredData();
+    auto data = std::make_shared<LogData>();
+    klogg::LiveStreamFileSink sink( QUuid::createUuid().toString( QUuid::WithoutBraces ), data,
+                                    root.path() );
+    sink.appendUtf8( "a\nb\nc\nd\ne\n" );
+    auto filtered = data->getNewFilteredData();
     filtered->setVisibility( LogFilteredData::VisibilityFlags::Marks );
     filtered->setContextLines( 1, 1 );
     filtered->addMark( 0_lnum );
@@ -690,9 +699,11 @@ TEST_CASE( "Source mark preparation rejects concurrent edits and replacement but
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    StreamingLogData data( QUuid::createUuid().toString( QUuid::WithoutBraces ), root.path() );
-    data.appendUtf8( "a\nb\nc\n" );
-    auto filtered = data.getNewFilteredData();
+    auto data = std::make_shared<LogData>();
+    klogg::LiveStreamFileSink sink( QUuid::createUuid().toString( QUuid::WithoutBraces ), data,
+                                    root.path() );
+    sink.appendUtf8( "a\nb\nc\n" );
+    auto filtered = data->getNewFilteredData();
     filtered->setVisibility( LogFilteredData::VisibilityFlags::Marks );
     const auto captured = filtered->captureMarksUpdate( { 1_lnum } );
     REQUIRE( captured );
@@ -702,10 +713,10 @@ TEST_CASE( "Source mark preparation rejects concurrent edits and replacement but
     SECTION( "human mark ABA" ) { filtered->addMark( 0_lnum ); filtered->deleteMark( 0_lnum ); }
     SECTION( "human context" ) { filtered->setContextLines( 1, 1 ); }
     SECTION( "human visibility" ) { filtered->setVisibility( LogFilteredData::VisibilityFlags::Matches ); }
-    SECTION( "source replacement" ) { data.clearCapture(); data.appendUtf8( "x\ny\nz\n" ); }
-    SECTION( "sealed append preserves targeted rows" ) { data.appendUtf8( "d\n" ); valid = true; }
+    SECTION( "source replacement" ) { sink.clear(); sink.appendUtf8( "x\ny\nz\n" ); }
+    SECTION( "sealed append preserves targeted rows" ) { sink.appendUtf8( "d\n" ); valid = true; }
     SECTION( "another owner" ) {
-        auto other = data.getNewFilteredData();
+        auto other = data->getNewFilteredData();
         other->setVisibility( LogFilteredData::VisibilityFlags::Marks );
         CHECK_FALSE( other->lockMarksUpdate( prepared ) );
         return;
@@ -721,9 +732,11 @@ TEST_CASE( "Source mark no-op remains revision neutral and bounded admission rej
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    StreamingLogData data( QUuid::createUuid().toString( QUuid::WithoutBraces ), root.path() );
-    data.appendUtf8( "a\nb\nc\n" );
-    auto filtered = data.getNewFilteredData();
+    auto data = std::make_shared<LogData>();
+    klogg::LiveStreamFileSink sink( QUuid::createUuid().toString( QUuid::WithoutBraces ), data,
+                                    root.path() );
+    sink.appendUtf8( "a\nb\nc\n" );
+    auto filtered = data->getNewFilteredData();
     filtered->setVisibility( LogFilteredData::VisibilityFlags::Marks );
     filtered->addMark( 1_lnum );
     const auto revision = filtered->reviewMarksRevision();
@@ -746,9 +759,11 @@ TEST_CASE( "Prepared source context permits append only beyond its completed ran
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    StreamingLogData data( QUuid::createUuid().toString( QUuid::WithoutBraces ), root.path() );
-    data.appendUtf8( "a\nb\nc\n" );
-    auto filtered = data.getNewFilteredData();
+    auto data = std::make_shared<LogData>();
+    klogg::LiveStreamFileSink sink( QUuid::createUuid().toString( QUuid::WithoutBraces ), data,
+                                    root.path() );
+    sink.appendUtf8( "a\nb\nc\n" );
+    auto filtered = data->getNewFilteredData();
     filtered->setVisibility( LogFilteredData::VisibilityFlags::Marks );
     filtered->setContextLines( 0, 1 );
     const bool clipped = GENERATE( false, true );
@@ -756,7 +771,7 @@ TEST_CASE( "Prepared source context permits append only beyond its completed ran
     REQUIRE( captured );
     const auto prepared = LogFilteredData::prepareMarksUpdate( captured );
     REQUIRE( prepared );
-    data.appendUtf8( "d\n" );
+    sink.appendUtf8( "d\n" );
     auto publication = filtered->lockMarksUpdate( prepared );
     REQUIRE( static_cast<bool>( publication ) == !clipped );
     if ( publication ) {
@@ -773,10 +788,12 @@ TEST_CASE( "Source private mark work survives owner deletion and rejects unobser
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    StreamingLogData data( QUuid::createUuid().toString( QUuid::WithoutBraces ), root.path() );
-    data.appendUtf8( "a\nb\n" );
-    REQUIRE( data.getNbLine() == 2_lcount );
-    auto filtered = data.getNewFilteredData();
+    auto data = std::make_shared<LogData>();
+    klogg::LiveStreamFileSink sink( QUuid::createUuid().toString( QUuid::WithoutBraces ), data,
+                                    root.path() );
+    sink.appendUtf8( "a\nb\n" );
+    REQUIRE( data->getNbLine() == 2_lcount );
+    auto filtered = data->getNewFilteredData();
     const auto captured = filtered->captureMarksUpdate( { 1_lnum } );
     REQUIRE( captured );
     SECTION( "worker uses only detached input" ) {
@@ -791,35 +808,32 @@ TEST_CASE( "Source private mark work survives owner deletion and rejects unobser
     }
 }
 
-TEST_CASE( "Mark source identities resolve current live rows rather than segment-local ordinals",
+TEST_CASE( "Mark source identities track current live rows and invalidate on rotation or clear",
            "[review-marks-source]" )
 {
     QTemporaryDir root;
     REQUIRE( root.isValid() );
-    StreamingLogData data( QUuid::createUuid().toString( QUuid::WithoutBraces ), root.path() );
-    CaptureStore::Limits limits;
-    limits.segmentTargetBytes = 2;
-    limits.maxTotalLines = 2;
-    data.setCaptureLimits( limits );
-    data.appendUtf8( "a\nb\n" );
-    auto filtered = data.getNewFilteredData();
-    const auto snapshot = data.createReadSnapshot( Scope::PresentedRows );
+    auto data = std::make_shared<LogData>();
+    klogg::LiveStreamFileSink sink( QUuid::createUuid().toString( QUuid::WithoutBraces ), data,
+                                    root.path() );
+    sink.setRollingLimits( 5, 2 );
+    sink.appendUtf8( "a\nb\n" );
+    auto filtered = data->getNewFilteredData();
+    const auto snapshot = data->createReadSnapshot( Scope::PresentedRows );
     REQUIRE( snapshot );
-    const auto evicted = snapshot->row( 0_lnum ).identity;
-    const auto survivor = snapshot->row( 1_lnum ).identity;
-    const auto before = filtered->resolveReviewMark( survivor );
+    const auto first = snapshot->row( 0_lnum ).identity;
+    const auto second = snapshot->row( 1_lnum ).identity;
+    const auto before = filtered->resolveReviewMark( second );
     REQUIRE( before );
     CHECK( before->memberPath.isEmpty() );
     CHECK( before->row == 1_lnum );
-    data.appendUtf8( "c\n" );
-    CHECK_FALSE( filtered->resolveReviewMark( evicted ) );
-    const auto after = filtered->resolveReviewMark( survivor );
-    REQUIRE( after );
-    CHECK( after->row == 0_lnum );
-    CHECK( *before != *after );
-    data.clearCapture();
-    data.appendUtf8( "replacement\n" );
-    CHECK_FALSE( filtered->resolveReviewMark( survivor ) );
+    sink.appendUtf8( "c\n" );
+    // Rolling rotation resets the active live file, invalidating prior incarnation identities.
+    CHECK_FALSE( filtered->resolveReviewMark( first ) );
+    CHECK_FALSE( filtered->resolveReviewMark( second ) );
+    sink.clear();
+    sink.appendUtf8( "replacement\n" );
+    CHECK_FALSE( filtered->resolveReviewMark( second ) );
     CHECK( filtered->getNbMarks() == 0_lcount );
 }
 
@@ -1065,15 +1079,17 @@ TEST_CASE( "Review panes expose live owner state while captured rows stay frozen
     REQUIRE( root.isValid() );
     klogg::LogSnapshot::Ptr retained;
     {
-        auto data = std::make_shared<StreamingLogData>(
-            QUuid::createUuid().toString( QUuid::WithoutBraces ), root.path() );
-        data->appendUtf8( "before\n" );
+        auto data = std::make_shared<LogData>();
+        klogg::LiveStreamFileSink sink( QUuid::createUuid().toString( QUuid::WithoutBraces ), data,
+                                        root.path() );
+        sink.appendUtf8( "before\n" );
         std::shared_ptr<LogFilteredData> filtered = data->getNewFilteredData();
         SavedSearches searches;
         CrawlerWidget widget;
         widget.setData( data, filtered );
         widget.setQuickFindPattern( std::make_shared<QuickFindPattern>() );
         widget.setSavedSearches( &searches );
+        widget.setFollowAllowedWithoutFileWatch( true );
         const AbstractCrawlerWidget& owner = widget;
         CHECK( owner.paneMetadata( Pane::Main ).available );
         CHECK( owner.paneMetadata( Pane::Main ).sourceRowCount == 1_lcount );
@@ -1081,7 +1097,7 @@ TEST_CASE( "Review panes expose live owner state while captured rows stay frozen
         CHECK( owner.paneMetadata( Pane::Results ).sourceRowCount == filtered->getNbLine() );
         retained = owner.createPaneSnapshot( Pane::Main, Scope::PresentedRows );
         REQUIRE( retained );
-        data->appendUtf8( "after\n" );
+        sink.appendUtf8( "after\n" );
         CHECK( owner.paneMetadata( Pane::Main ).sourceRowCount == 2_lcount );
         CHECK( retained->lineCount() == 1_lcount );
         widget.followSet( true );

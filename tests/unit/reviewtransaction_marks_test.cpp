@@ -8,9 +8,10 @@
 #include "configuration.h"
 #include "foldercrawlerwidget.h"
 #include "foldersearchengine.h"
+#include "livestreamfilesink.h"
+#include "logdata.h"
 #include "logfiltereddata.h"
 #include "reviewtransaction.h"
-#include "streaminglogdata.h"
 #include "test_utils.h"
 
 namespace {
@@ -20,15 +21,18 @@ using Kind = MarkEdit::Kind;
 
 struct Fixture {
     QTemporaryDir root;
-    std::shared_ptr<StreamingLogData> source;
+    std::shared_ptr<LogData> source;
+    std::unique_ptr<klogg::LiveStreamFileSink> liveSink;
     std::unique_ptr<LogFilteredData> marks;
     QWidget parent;
     ColorLabelsController labels{ &parent, {} };
     Fixture()
     {
         REQUIRE( root.isValid() );
-        source = std::make_shared<StreamingLogData>( QUuid::createUuid().toString(), root.path() );
-        source->appendUtf8( "a\nb\nc\n" );
+        source = std::make_shared<LogData>();
+        liveSink = std::make_unique<klogg::LiveStreamFileSink>(
+            QUuid::createUuid().toString( QUuid::WithoutBraces ), source, root.path() );
+        liveSink->appendUtf8( "a\nb\nc\n" );
         marks = source->getNewFilteredData();
     }
     klogg::LogRowId identity( LineNumber row ) const
@@ -184,7 +188,7 @@ TEST_CASE( "Changes during private mark preparation reject the entire staged tra
     auto expected = Status::Conflict;
     SECTION( "human mark ABA" ) { fixture.marks->addMark( 0_lnum ); fixture.marks->deleteMark( 0_lnum ); }
     SECTION( "human layout change" ) { fixture.marks->setContextLines( 1, 1 ); }
-    SECTION( "source incarnation replacement" ) { fixture.source->clearCapture(); fixture.source->appendUtf8( "replacement\n" ); }
+    SECTION( "source incarnation replacement" ) { fixture.liveSink->clear(); fixture.liveSink->appendUtf8( "replacement\n" ); }
     SECTION( "owner closes" ) { fixture.marks.reset(); expected = Status::TargetClosed; }
     SECTION( "explicit abort" ) {
         const auto pending = transaction.preparationFuture();
@@ -199,22 +203,20 @@ TEST_CASE( "Changes during private mark preparation reject the entire staged tra
     if ( fixture.marks ) CHECK( fixture.marks->getNbMarks() == 0_lcount );
 }
 
-TEST_CASE( "Mark source proofs cannot silently rebase surviving rolling identities",
+TEST_CASE( "Mark source proofs conflict after rolling rotation resets the active live file",
            "[review-transaction][review-mark-writes]" )
 {
     Fixture fixture;
-    CaptureStore::Limits limits;
-    limits.segmentTargetBytes = 2;
-    limits.maxTotalLines = 2;
-    fixture.source->clearCapture();
-    fixture.source->setCaptureLimits( limits );
-    fixture.source->appendUtf8( "a\nb\n" );
-    const auto identity = fixture.identity( 1_lnum );
+    fixture.liveSink->clear();
+    fixture.liveSink->setRollingLimits( 5, 2 );
+    fixture.liveSink->appendUtf8( "a\n" );
+    fixture.liveSink->appendUtf8( "b\n" );
+    const auto identity = fixture.identity( 0_lnum );
     ReviewTransaction transaction;
     REQUIRE( transaction.stageMarks( *fixture.marks, { Kind::Add, { identity } } ) == Status::Open );
-    fixture.source->appendUtf8( "c\n" );
-    REQUIRE( fixture.marks->resolveReviewMark( identity ) );
-    CHECK( fixture.marks->resolveReviewMark( identity )->row == 0_lnum );
+    fixture.liveSink->appendUtf8( "c\n" );
+    fixture.liveSink->appendUtf8( "d\n" );
+    CHECK_FALSE( fixture.marks->resolveReviewMark( identity ).has_value() );
     CHECK( transaction.commit() == Status::Conflict );
     CHECK( fixture.marks->getNbMarks() == 0_lcount );
 }

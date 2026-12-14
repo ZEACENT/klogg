@@ -81,6 +81,14 @@ void OperationQueue::setWorker( std::unique_ptr<LogDataWorker>&& worker )
     worker_ = std::move( worker );
 }
 
+void OperationQueue::setWorkerFileName( const QString& fileName )
+{
+    ScopedLock guard( mutex_ );
+    if ( worker_ ) {
+        worker_->attachFile( fileName );
+    }
+}
+
 void OperationQueue::interrupt()
 {
     ScopedLock guard( mutex_ );
@@ -169,11 +177,28 @@ void OperationQueue::enqueueOperation( OperationVariant&& operation )
     LOG_INFO << "Enqueue operation " << operation.index() << ", now executing "
              << executingOperation_.index();
 
-    pendingOperation_ = std::move(operation);
+    // Never let a lower-priority incremental check or partial reindex overwrite
+    // a queued AttachOperation or FullReindexOperation (e.g. reload with forced
+    // encoding). Full reindex already supersedes pending change checks.
+    const bool pendingIsFull
+        = std::holds_alternative<AttachOperation>( pendingOperation_ )
+          || std::holds_alternative<FullReindexOperation>( pendingOperation_ );
+    const bool incomingIsIncremental
+        = std::holds_alternative<PartialReindexOperation>( operation )
+          || std::holds_alternative<CheckDataChangesOperation>( operation );
+    if ( !( pendingIsFull && incomingIsIncremental ) ) {
+        pendingOperation_ = std::move( operation );
+    }
 
     if ( executingOperation_.index() == 0 ) {
         tryStartPendingOperation();
     }
+}
+
+bool OperationQueue::isBusy() const
+{
+    ScopedLock guard( mutex_ );
+    return executingOperation_.index() != 0 || pendingOperation_.index() != 0;
 }
 
 void OperationQueue::finishOperationAndStartNext()

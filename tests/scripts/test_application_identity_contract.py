@@ -177,16 +177,6 @@ def unexpected_legacy_owner_references(root: pathlib.Path = ROOT):
             f"https://github.com/{fork}" for fork in KNOWN_LEGACY_FORKS
         },
     }
-    funding_lines = {
-        f"github: {LEGACY_OWNER}",
-        f"ko_fi: {LEGACY_OWNER}",
-        f"patreon: {LEGACY_OWNER}",
-        (
-            "custom: "
-            f'["https://paypal.me/{LEGACY_OWNER}fav", '
-            f'"https://www.buymeacoffee.com/{LEGACY_OWNER}"]'
-        ),
-    }
 
     unexpected = []
     for relative, line_number, line in tracked_text_lines(root):
@@ -208,9 +198,6 @@ def unexpected_legacy_owner_references(root: pathlib.Path = ROOT):
             if line.strip() in {
                 f"GITHUB_REPOSITORY {fork}" for fork in KNOWN_LEGACY_FORKS
             }:
-                remainder = ""
-        elif relative == ".github/FUNDING.yml":
-            if line.strip().lower() in {allowed.lower() for allowed in funding_lines}:
                 remainder = ""
 
         if legacy_pattern.search(remainder) is not None:
@@ -299,6 +286,7 @@ class RepositoryInventoryFallbackTest(unittest.TestCase):
             ("README.md", f"[upstream](https://github.com/{LEGACY_OWNER}/klogg) image={LEGACY_OWNER}/klogg"),
             ("src/app/main.cpp", f"// [upstream](https://github.com/{LEGACY_OWNER}/klogg)"),
             ("docs/new-guide.md", f"[upstream](https://github.com/{LEGACY_OWNER}/klogg)"),
+            (".github/FUNDING.yml", f"github: {LEGACY_OWNER}"),
         )
         for relative, content in cases:
             with self.subTest(relative=relative, content=content):
@@ -703,8 +691,30 @@ class ApplicationIdentityContractTest(unittest.TestCase):
             failures,
             [],
             "legacy owner appears outside CHANGELOG commit links, explicit documentation "
-            "source/author links, known matching dependency forks, or FUNDING handles",
+            "source/author links, or known matching dependency forks",
         )
+
+    def test_funding_uses_canonical_github_sponsors_only(self):
+        funding_lines = [
+            line.strip()
+            for line in read(ROOT / ".github" / "FUNDING.yml").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        self.assertEqual(funding_lines, [f"github: {CANONICAL_OWNER}"])
+
+        sidebar_after = read(
+            ROOT
+            / "website"
+            / "themes"
+            / "hugo-book"
+            / "layouts"
+            / "partials"
+            / "docs"
+            / "inject"
+            / "menu-after.html"
+        )
+        for forbidden in ("paypal.com/donate", "ko-fi.com", "Support development"):
+            self.assertNotIn(forbidden, sidebar_after)
 
     def test_compatibility_identities_and_urls_remain_unchanged(self):
         project = read(PROJECT_CMAKE)

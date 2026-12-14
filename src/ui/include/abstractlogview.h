@@ -372,6 +372,7 @@ class AbstractLogView : public QAbstractScrollArea, public SearchableWidgetInter
     // (switch to the next one)
     void exitView();
 
+    void changeSearchStart( LineNumber startLine );
     void changeSearchLimits( LineNumber startLine, LineNumber endLine );
     void clearSearchLimits();
 

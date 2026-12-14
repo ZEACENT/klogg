@@ -107,11 +107,6 @@ class SearchableLogData : public AbstractLogData {
     virtual void setAnsiProcessingMode( AnsiProcessingMode mode ) = 0;
     virtual RawLines getLinesRaw( LineNumber first, LinesCount number ) const = 0;
 
-    virtual bool isLiveSource() const
-    {
-        return false;
-    }
-
   Q_SIGNALS:
     void loadingProgressed( int percent );
     void loadingFinished( LoadingStatus status );

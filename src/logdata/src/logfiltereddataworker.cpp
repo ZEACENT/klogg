@@ -223,13 +223,19 @@ PartialSearchResults filterLines( const PatternMatcher& matcher,
 SearchResults SearchData::takeCurrentResults() const
 {
     UniqueLock lock( dataMutex_ );
-    return SearchResults{ std::exchange( newMatches_, {} ), maxLength_, nbLinesProcessed_, generation_ };
+    return SearchResults{ std::exchange( newMatches_, {} ),
+                          maxLength_,
+                          nbLinesProcessed_,
+                          generation_,
+                          std::exchange( resetMatches_, false ),
+                          std::exchange( removedMatchLine_, std::nullopt ) };
 }
 
 SearchResults SearchData::copyAllResults() const
 {
     SharedLock lock( dataMutex_ );
-    return SearchResults{ matches_, maxLength_, nbLinesProcessed_, generation_ };
+    return SearchResults{ matches_, maxLength_, nbLinesProcessed_, generation_, false,
+                          std::nullopt };
 }
 
 void SearchData::beginGeneration( quint64 generation )
@@ -243,6 +249,8 @@ void SearchData::beginGeneration( quint64 generation )
     nbLinesProcessed_ = 0_lcount;
     nbMatches_ = 0_lcount;
     lastProcessedLineMatched_ = false;
+    resetMatches_ = false;
+    removedMatchLine_.reset();
 }
 
 void SearchData::addAll( LineLength length, const SearchResultArray& matches,
@@ -256,6 +264,9 @@ void SearchData::addAll( LineLength length, const SearchResultArray& matches,
         const auto lastProcessedLine = processedLines.get() > 0 ? processedLines.get() - 1 : 0;
         lastProcessedLineMatched_ = processedLines.get() > 0
             && ( matches.contains( lastProcessedLine ) || matches_.contains( lastProcessedLine ) );
+    }
+    if ( removedMatchLine_ && matches.contains( removedMatchLine_->get() ) ) {
+        removedMatchLine_.reset();
     }
     nbMatches_ += matchedLines;
     matches_ |= matches;
@@ -283,6 +294,7 @@ void SearchData::deleteMatch( LineNumber line )
         lastProcessedLineMatched_ = false;
         newMatches_.remove( line.get() );
         matches_.remove( line.get() );
+        removedMatchLine_ = line;
         if ( nbMatches_ > 0_lcount ) {
             nbMatches_ -= 1_lcount;
         }
@@ -299,6 +311,24 @@ void SearchData::clear()
     matches_ = {};
     newMatches_ = {};
     lastProcessedLineMatched_ = false;
+    resetMatches_ = true;
+    removedMatchLine_.reset();
+}
+
+void SearchData::restoreFromCompleted( const CompletedSearchResult& result )
+{
+    UniqueLock locker( dataMutex_ );
+
+    generation_ = result.generation;
+    matches_ = result.matches;
+    newMatches_ = {};
+    maxLength_ = result.maxLength;
+    nbLinesProcessed_ = result.processedLines;
+    nbMatches_ = LinesCount{ result.matches.cardinality() };
+    lastProcessedLineMatched_ = result.processedLines.get() > 0
+        && result.matches.contains( result.processedLines.get() - 1 );
+    resetMatches_ = false;
+    removedMatchLine_.reset();
 }
 
 LogFilteredDataWorker::LogFilteredDataWorker( const SearchableLogData& sourceLogData )
@@ -341,7 +371,8 @@ void LogFilteredDataWorker::connectSignalsAndRun( SearchOperation* operationRequ
                      auto completed = std::make_shared<CompletedSearchResult>(
                          CompletedSearchResult{ std::move( results.newMatches ), results.maxLength,
                              results.processedLines, request.sourceSnapshot, generation,
-                             operationId, request.requestTicket, request.compiled } );
+                             operationId, request.requestTicket, request.compiled,
+                             request.startLine } );
                      std::lock_guard<std::mutex> lock( completedMutex_ );
                      if ( generation == operationGeneration_.load()
                           && operationId == operationId_.load()
@@ -444,62 +475,41 @@ SearchableLogData::ReadSnapshot::Ptr LogFilteredDataWorker::updateSearch(
     const auto boundSnapshot = snapshot;
     const auto settings = SearchSettings::capture();
 
-    if ( sourceLogData_.isLiveSource() ) {
-        liveTargetEndLine_.store( endLine.get() );
-        {
-            std::lock_guard<std::mutex> lock( requestMutex_ );
-            if ( liveUpdateRunning_.load() ) {
-                // Keep the active execution identity: its partial progress remains valid.
-                // The ticket independently revokes readiness for the older fixed prefix.
-                followupLiveRequest_ = SearchRequest{ SearchRequest::Type::LiveUpdate, regExp,
-                    startLine, endLine, position, operationGeneration_.load(), 0,
-                    compiledExpression_, std::move( snapshot ), ticket, settings };
-                coalescedLiveUpdates_.fetch_add( 1 );
-                return boundSnapshot;
-            }
-            liveUpdateRunning_.store( true );
+    // Unified non-interrupting coalescing incremental search for both appending
+    // single files (Follow Mode / incremental refresh) and live log streams.
+    // updateSearch extends an existing search (same pattern, expanded range)
+    // and must NOT advance the generation counter.
+    {
+        std::lock_guard<std::mutex> lock( requestMutex_ );
+        if ( liveUpdateRunning_.load() ) {
+            // Keep the active execution identity: its partial progress remains valid.
+            // The ticket independently revokes readiness for the older fixed prefix.
+            followupLiveRequest_ = SearchRequest{ SearchRequest::Type::Update, regExp,
+                startLine, endLine, position, operationGeneration_.load(), 0,
+                compiledExpression_, std::move( snapshot ), ticket, settings };
+            coalescedLiveUpdates_.fetch_add( 1 );
+            return boundSnapshot;
         }
-
-        const auto generation = operationGeneration_.load();
-        const auto operationId = operationId_.fetch_add( 1 ) + 1;
-        LOG_INFO << "Live search update requested from " << position.get()
-                 << " to " << endLine.get() << " (async dispatch, gen " << generation << ")";
-
-        auto request = SearchRequest{ SearchRequest::Type::LiveUpdate, regExp, startLine, endLine,
-                                      position, generation, operationId, compiledExpression_,
-                                      std::move( snapshot ), ticket, settings };
-        const auto processedLine = searchData_.getLastProcessedLine();
-        const auto pendingLines = endLine > processedLine ? ( endLine - processedLine ).get() : 0;
-        if ( pendingLines < liveUpdateCoalesceThreshold( settings ) ) {
-            liveUpdateRunning_.store( false );
-            enqueueOrDeferLiveRequest( std::move( request ) );
-        }
-        else {
-            enqueueRequest( std::move( request ), false );
-        }
-        return boundSnapshot;
+        liveUpdateRunning_.store( true );
     }
 
-    // Signal any running search to stop at the next chunk boundary so that
-    // operationsMutex_ is released quickly.
-    interruptRequested_.set();
-
-    // updateSearch extends an existing search (same pattern, expanded range).
-    // It must NOT advance the generation counter.  In follow mode, repeated
-    // file reloads trigger updateSearch calls; if each one bumped the
-    // generation, completion signals from the in-flight search would carry
-    // a now-stale generation and be dropped by isStaleSearchGeneration(),
-    // causing matches to silently disappear from the filtered view.
-    // Only runSearch() (new criteria) and bumpGeneration() (explicit
-    // abandon-all-in-flight path in replaceCurrentSearch) advance the counter.
     const auto generation = operationGeneration_.load();
     const auto operationId = operationId_.fetch_add( 1 ) + 1;
-    LOG_INFO << "Search update requested from " << position.get()
-             << " (async dispatch, gen " << generation << ")";
+    LOG_INFO << "Incremental search update requested from " << position.get()
+             << " to " << endLine.get() << " (async dispatch, gen " << generation << ")";
 
-    enqueueRequest( SearchRequest{ SearchRequest::Type::Update, regExp, startLine, endLine, position,
-                                   generation, operationId, compiledExpression_,
-                                   std::move( snapshot ), ticket, settings } );
+    auto request = SearchRequest{ SearchRequest::Type::Update, regExp, startLine, endLine,
+                                  position, generation, operationId, compiledExpression_,
+                                  std::move( snapshot ), ticket, settings };
+    const auto processedLine = qMax( searchData_.getLastProcessedLine(), position );
+    const auto pendingLines = endLine > processedLine ? ( endLine - processedLine ).get() : 0;
+    if ( pendingLines < liveUpdateCoalesceThreshold( settings ) ) {
+        liveUpdateRunning_.store( false );
+        enqueueOrDeferLiveRequest( std::move( request ) );
+    }
+    else {
+        enqueueRequest( std::move( request ), false );
+    }
     return boundSnapshot;
 }
 
@@ -511,7 +521,7 @@ void LogFilteredDataWorker::enqueueRequest( SearchRequest request, bool interrup
     {
         std::lock_guard<std::mutex> lock( requestMutex_ );
         if ( dispatchShutdown_ ) return;
-        if ( request.type == SearchRequest::Type::LiveUpdate ) {
+        if ( request.type == SearchRequest::Type::Update ) {
             deferredLiveRequest_.reset();
         }
         pendingRequest_.emplace( std::move( request ) );
@@ -535,7 +545,7 @@ void LogFilteredDataWorker::enqueueOrDeferLiveRequest( SearchRequest request )
             coalescedLiveUpdates_.fetch_add( 1 );
         };
 
-        if ( pendingRequest_ && pendingRequest_->type == SearchRequest::Type::LiveUpdate ) {
+        if ( pendingRequest_ && pendingRequest_->type == SearchRequest::Type::Update ) {
             coalesceRequest( *pendingRequest_ );
             return;
         }
@@ -587,7 +597,7 @@ void LogFilteredDataWorker::dispatchLoop()
             }
             request = std::move( *pendingRequest_ );
             pendingRequest_.reset();
-            if ( request.type == SearchRequest::Type::LiveUpdate ) {
+            if ( request.type == SearchRequest::Type::Update ) {
                 liveUpdateRunning_.store( true );
             }
         }
@@ -600,6 +610,9 @@ void LogFilteredDataWorker::dispatchLoop()
         // operationsMutex_ for the duration of its run.
         if ( request.generation != operationGeneration_.load()
              || request.operationId != operationId_.load() ) {
+            if ( request.type == SearchRequest::Type::Update ) {
+                finishLiveUpdateAndRestartIfNeeded( request );
+            }
             continue;
         }
 
@@ -609,6 +622,9 @@ void LogFilteredDataWorker::dispatchLoop()
         if ( request.generation != operationGeneration_.load()
              || request.operationId != operationId_.load()
              || request.operationId <= cancelledThroughOperation_.load() ) {
+            if ( request.type == SearchRequest::Type::Update ) {
+                finishLiveUpdateAndRestartIfNeeded( request );
+            }
             continue;
         }
         interruptRequested_.clear();
@@ -624,6 +640,9 @@ void LogFilteredDataWorker::dispatchLoop()
                 if ( request.generation != operationGeneration_.load()
                      || request.operationId != operationId_.load()
                      || request.operationId <= cancelledThroughOperation_.load() ) {
+                    if ( request.type == SearchRequest::Type::Update ) {
+                        finishLiveUpdateAndRestartIfNeeded( request );
+                    }
                     return;
                 }
                 CompletedSearchResult::Ptr prefix;
@@ -635,17 +654,31 @@ void LogFilteredDataWorker::dispatchLoop()
                     ? prefix && prefix->source
                           && request.sourceSnapshot->isAppendOf( *prefix->source )
                     : !prefix || !prefix->source;
-                const bool incremental = request.type != SearchRequest::Type::Full
-                    && searchDataComplete_ && searchDataGeneration_ == request.generation
+                const bool canUsePrefix = request.type != SearchRequest::Type::Full
                     && compatibleSource && prefix
+                    && prefix->generation == request.generation
+                    && prefix->startLine == request.startLine
                     && prefix->processedLines.get() <= request.endLine.get();
+                LineNumber resumePosition = request.position;
+                if ( canUsePrefix
+                     && ( !searchDataComplete_ || searchDataGeneration_ != request.generation ) ) {
+                    searchData_.restoreFromCompleted( *prefix );
+                    searchDataComplete_ = true;
+                    searchDataGeneration_ = request.generation;
+                    resumePosition = LineNumber( prefix->processedLines.get() );
+                }
+                else if ( canUsePrefix ) {
+                    resumePosition
+                        = std::min( resumePosition, LineNumber( prefix->processedLines.get() ) );
+                }
+                const bool incremental = canUsePrefix
+                    && searchDataComplete_ && searchDataGeneration_ == request.generation;
                 operationStarts_.fetch_add( 1 );
                 std::unique_ptr<SearchOperation> operation;
                 if ( incremental ) {
                     operation = std::make_unique<UpdateSearchOperation>(
                         sourceLogData_, interruptRequested_, request.regExp, request.startLine,
-                        request.endLine, request.position, request.settings, request.compiled,
-                        request.type == SearchRequest::Type::LiveUpdate ? &liveTargetEndLine_ : nullptr,
+                        request.endLine, resumePosition, request.settings, request.compiled,
                         &matcherCreations_, &matcherCache_, request.sourceSnapshot );
                 }
                 else {
@@ -655,7 +688,7 @@ void LogFilteredDataWorker::dispatchLoop()
                         &matcherCache_, request.sourceSnapshot );
                 }
                 connectSignalsAndRun( operation.get(), request );
-                if ( request.type == SearchRequest::Type::LiveUpdate ) {
+                if ( request.type == SearchRequest::Type::Update ) {
                     finishLiveUpdateAndRestartIfNeeded( request );
                 }
             } );
@@ -934,7 +967,7 @@ SearchOperation::SearchOperation( const SearchableLogData* sourceLogData,
                                   const RegularExpressionPattern& regExp, LineNumber startLine,
                                   LineNumber endLine, SearchSettings settings,
                                   std::shared_ptr<RegularExpression> compiledRegExp,
-                                  std::atomic<LineNumber::UnderlyingType>* liveTargetEndLine,
+                                  bool isIncrementalUpdate,
                                   std::atomic<quint64>* matcherCreations,
                                   MatcherCache* matcherCache,
                                   SearchableLogData::ReadSnapshot::Ptr sourceSnapshot )
@@ -946,7 +979,7 @@ SearchOperation::SearchOperation( const SearchableLogData* sourceLogData,
     , startLine_( startLine )
     , endLine_( endLine )
     , compiledRegExp_( std::move( compiledRegExp ) )
-    , liveTargetEndLine_( liveTargetEndLine )
+    , isIncrementalUpdate_( isIncrementalUpdate )
     , matcherCreations_( matcherCreations )
     , matcherCache_( matcherCache )
     , sourceSnapshot_( std::move( sourceSnapshot ) )
@@ -973,12 +1006,7 @@ SearchableLogData::RawLines SearchOperation::readLines( LineNumber first, LinesC
 
 void SearchOperation::doSearch( SearchData& searchData, LineNumber initialLine )
 {
-    const auto requestedEndLine = [ this ] {
-        if ( liveTargetEndLine_ && !sourceSnapshot_ ) {
-            return LineNumber( liveTargetEndLine_->load() );
-        }
-        return endLine_;
-    };
+    const auto requestedEndLine = [ this ] { return endLine_; };
 
     LOG_INFO << "Searching from line " << initialLine << " to " << requestedEndLine();
 
@@ -994,17 +1022,16 @@ void SearchOperation::doSearch( SearchData& searchData, LineNumber initialLine )
         qMin( LineNumber( sourceLineCount().get() ), requestedEndLine() ).get()
         - initialLine.get() );
 
-    // For incremental searches, especially live-source updates, the TBB
+    // For incremental searches (appending files and live streams), the TBB
     // flow-graph path is wasteful until the pending range is large enough:
     // graph setup, per-thread matcher creation, and per-chunk mutex combining
-    // dominate the actual matching work.  Live updates arrive as many medium
-    // ranges, so keep them on the pooled single-threaded path for several
-    // chunks before paying the parallel setup cost.
+    // dominate the actual matching work. Keep medium incremental updates on
+    // the pooled single-threaded path before paying the parallel setup cost.
     const auto singleThreadedThreshold = static_cast<LinesCount::UnderlyingType>(
         static_cast<LinesCount::UnderlyingType>( configuredChunkSize )
         * static_cast<LinesCount::UnderlyingType>(
-            liveTargetEndLine_ ? matchingThreadsCount * LiveUpdateSingleThreadChunkMultiplier
-                               : 1u ) );
+            isIncrementalUpdate_ ? matchingThreadsCount * LiveUpdateSingleThreadChunkMultiplier
+                                 : 1u ) );
     const bool useSingleThreaded
         = matchingThreadsCount == 1 || searchRange <= singleThreadedThreshold;
 
@@ -1054,7 +1081,7 @@ void SearchOperation::doSearch( SearchData& searchData, LineNumber initialLine )
         while ( !interruptRequested_ ) {
             // Only re-check the dynamic end line when we've caught up to the
             // current target.  This avoids a virtual call + mutex lock per chunk
-            // for StreamingLogData when the search is still far behind.
+            // for actively growing files when the search is still far behind.
             if ( chunkStart >= endLine ) {
                 endLine = qMin( LineNumber( sourceLineCount().get() ), requestedEndLine() );
                 if ( chunkStart >= endLine ) {

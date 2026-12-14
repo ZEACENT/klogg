@@ -66,11 +66,17 @@ runs:
       env:
         KLOGG_WORKSPACE: ${{ github.workspace }}
 
+    - name: Cache verified Boost headers
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ github.workspace }}/3rdparty/boost
+        key: boost-headers-${{ runner.os }}-${{ hashFiles('ci/environments/materials.json', 'scripts/materialize_boost.py') }}
+
     - name: Install Boost
       shell: bash
       run: |
         set -euo pipefail
-        args=()
+        args=(--headers-only)
         if [ "${KLOGG_REQUIRE_PREFETCHED_BOOST:-OFF}" = "ON" ]; then
           args+=(--require-prefetched)
         fi

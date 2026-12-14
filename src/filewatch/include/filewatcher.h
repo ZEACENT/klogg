@@ -67,6 +67,9 @@ class FileWatcher : public QObject {
     FileWatcher& operator=( FileWatcher&& ) = delete;
 
     static FileWatcher& getFileWatcher();
+    // Drains queued watcher work and joins the background worker thread before
+    // process exit so native watcher tasks never race static teardown.
+    static void shutdownBackgroundWorkers();
 
 #ifdef KLOGG_TESTS
     static FileWatcher* existingInstanceForTest()
@@ -87,11 +90,15 @@ class FileWatcher : public QObject {
     void updateConfiguration();
 
 #ifdef KLOGG_TESTS
-    // Bounded synchronization and resource snapshots for lifecycle tests.
-    // Counts are safe to query after waitForIdleForTest() returns true.
-    bool waitForIdleForTest( int timeoutMs )
+    // Event-driven synchronization and resource snapshots for lifecycle tests.
+    // Counts are safe to query after waitUntilIdleForTest() returns.
+    void waitUntilIdleForTest()
     {
-        return waitForIdle( timeoutMs );
+        waitUntilIdle();
+    }
+    bool isIdleForTest() const
+    {
+        return isIdle();
     }
     std::size_t watchedFileCountForTest()
     {
@@ -108,7 +115,7 @@ class FileWatcher : public QObject {
         return hadPendingNotifications;
     }
     // Thread that executed the most recent efsw operation, valid once
-    // waitForIdleForTest() has returned true. addFile/updateConfiguration/
+    // waitUntilIdleForTest() has returned. addFile/updateConfiguration/
     // checkWatches only *dispatch* to the serial worker, so a test asserts this
     // differs from the calling thread -- the host-speed-independent form of the
     // "returns immediately without blocking the caller" contract. A wall-clock
@@ -139,7 +146,8 @@ class FileWatcher : public QObject {
     ~FileWatcher() override; // for complete EfswFileWatcher
 
     static FileWatcher* existingInstance();
-    bool waitForIdle( int timeoutMs );
+    void waitUntilIdle();
+    bool isIdle() const;
     std::size_t watchedFileCount();
     std::size_t watchedDirectoryCount();
     // Unconditional so the definition stays visible to the library

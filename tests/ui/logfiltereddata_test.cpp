@@ -35,7 +35,7 @@
 
 #include "logdata.h"
 #include "logfiltereddata.h"
-#include "streaminglogdata.h"
+#include "livestreamfilesink.h"
 
 static const qint64 SL_NB_LINES = 500LL;
 
@@ -488,19 +488,20 @@ TEST_CASE( "Live filtered models retain their own mark revisions across source a
 {
     QTemporaryDir dir;
     REQUIRE( dir.isValid() );
-    StreamingLogData source( QStringLiteral( "marks-state" ), dir.path() );
-    source.appendUtf8( QByteArray( "first\nsecond\nthird\n" ) );
-    REQUIRE( source.getNbLine() == 3_lcount );
-    auto filtered = source.getNewFilteredData();
+    auto source = std::make_shared<LogData>();
+    klogg::LiveStreamFileSink sink( QStringLiteral( "marks-state" ), source, dir.path() );
+    sink.appendUtf8( QByteArray( "first\nsecond\nthird\n" ) );
+    REQUIRE( source->getNbLine() == 3_lcount );
+    auto filtered = source->getNewFilteredData();
     filtered->addMark( 1_lnum );
     const auto before = filtered->marksSnapshot();
     REQUIRE( before.marks == QList<LineNumber>{ 1_lnum } );
     REQUIRE( before.revision == 1 );
-    source.appendUtf8( QByteArray( "fourth\nfifth\n" ) );
-    REQUIRE( source.getNbLine() == 5_lcount );
+    sink.appendUtf8( QByteArray( "fourth\nfifth\n" ) );
+    REQUIRE( source->getNbLine() == 5_lcount );
     REQUIRE( filtered->marksSnapshot().marks == before.marks );
     REQUIRE( filtered->marksSnapshot().revision == before.revision );
-    auto anotherPane = source.getNewFilteredData();
+    auto anotherPane = source->getNewFilteredData();
     REQUIRE( anotherPane->marksSnapshot().marks.isEmpty() );
     REQUIRE( anotherPane->marksSnapshot().revision == 0 );
     filtered->toggleMark( 4_lnum );

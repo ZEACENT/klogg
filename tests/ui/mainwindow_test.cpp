@@ -64,7 +64,6 @@
 #include "test_utils.h"
 
 #include "adblogcatsource.h"
-#include "capturestore.h"
 #include "crawlerwidget.h"
 #include "favoritefiles.h"
 #include "filterfavoritesmodel.h"
@@ -73,11 +72,12 @@
 #include "livelogcontroller.h"
 #include "livelogsession.h"
 #include "livesourcetransport.h"
+#include "livestreamfilesink.h"
 #include "log.h"
+#include "logdata.h"
 #include "logfiltereddata.h"
 #include "logmainview.h"
 #include "searchtoolbar.h"
-#include "streaminglogdata.h"
 #include "mainwindow.h"
 #include "persistentinfo.h"
 #include "pathline.h"
@@ -88,47 +88,44 @@
 #include "tabgroup.h"
 #include "uimessage.h"
 
-struct StreamingLogDataTimerTestAccess {
-    static void spillFault( StreamingLogData& data, qint64& now,
-                            std::optional<CaptureStore::PersistenceFailure>& failure )
+struct LogDataManagedTimerTestAccess {
+    static bool pending( const LogData& data )
     {
-        data.captureStore_.spillClockForTesting_ = [ &now ] { return now; };
-        data.captureStore_.spillFailureForTesting_ = [ &failure ] { return failure; };
+        return data.managedLoadingFinishedQueued_ && data.managedLoadingFinishedTimer_.isActive();
     }
 
-    static void failOutputForClose( StreamingLogData& data, CaptureOutputError error )
-    {
-        data.captureOutputError_ = error;
-    }
-
-    static void recoverOutputForClose( StreamingLogData& data )
-    {
-        data.captureOutputError_.reset();
-    }
-
-    static void degradeStrippedOutputBinding( StreamingLogData& data,
-                                              CaptureOutputError error )
-    {
-        data.closeDisplayOutputFile( false );
-        data.captureOutputError_ = error;
-    }
-
-    static bool pending( const StreamingLogData& data )
-    {
-        return data.loadingFinishedQueued_ && data.loadingFinishedTimer_.isActive();
-    }
-
-    static void deliver( StreamingLogData& data )
+    static void deliver( LogData& data )
     {
         REQUIRE( pending( data ) );
-        const auto timerId = data.loadingFinishedTimer_.timerId();
+        const auto timerId = data.managedLoadingFinishedTimer_.timerId();
         REQUIRE( timerId >= 0 );
         QTimerEvent event{ timerId };
-        QCoreApplication::sendEvent( &data.loadingFinishedTimer_, &event );
-        REQUIRE_FALSE( data.loadingFinishedTimer_.isActive() );
-        REQUIRE_FALSE( data.loadingFinishedQueued_ );
+        QCoreApplication::sendEvent( &data.managedLoadingFinishedTimer_, &event );
+        REQUIRE_FALSE( data.managedLoadingFinishedTimer_.isActive() );
+        REQUIRE_FALSE( data.managedLoadingFinishedQueued_ );
     }
 };
+
+namespace klogg {
+struct LiveStreamFileSinkTestAccess {
+    static void failOutputForClose( LiveStreamFileSink& sink, CaptureOutputError error )
+    {
+        sink.closeFlushErrorForTesting_ = error;
+    }
+
+    static void recoverOutputForClose( LiveStreamFileSink& sink )
+    {
+        sink.closeFlushErrorForTesting_.reset();
+        sink.lastOutputError_.reset();
+    }
+
+    static void degradeStrippedOutputBinding( LiveStreamFileSink& sink, CaptureOutputError error )
+    {
+        sink.stripMirror_.close();
+        sink.lastOutputError_ = error;
+    }
+};
+} // namespace klogg
 
 namespace klogg::livelog {
 
@@ -298,9 +295,9 @@ struct AbstractLogView::access_by<LivePresentationViewAccess> {
 struct LivePresentationCrawlerAccess;
 template <>
 struct CrawlerWidget::access_by<LivePresentationCrawlerAccess> {
-    static StreamingLogData* data( CrawlerWidget* crawler )
+    static LogData* data( CrawlerWidget* crawler )
     {
-        return dynamic_cast<StreamingLogData*>( crawler->logData_.get() );
+        return dynamic_cast<LogData*>( crawler->logData_.get() );
     }
 
     static LinesCount matches( CrawlerWidget* crawler )
@@ -2173,10 +2170,11 @@ SCENARIO( "MainWindow close preserves restored ADB capture files", "[ui][session
         = QString( "adb_capture_%1" ).arg( QUuid::createUuid().toString( QUuid::WithoutBraces ) );
     QString capturePath;
     {
-        CaptureStore captureStore( captureId );
-        captureStore.appendUtf8( QByteArray( "line\n" ) );
-        captureStore.finishInput();
-        capturePath = captureStore.capturePath();
+        auto seedLogData = std::make_shared<LogData>();
+        klogg::LiveStreamFileSink seedSink( captureId, seedLogData );
+        seedSink.appendUtf8( QByteArray( "line\n" ) );
+        seedSink.finishInput();
+        capturePath = seedSink.captureDirectory();
     }
     REQUIRE( QDir{ capturePath }.exists() );
 
@@ -2269,10 +2267,11 @@ SCENARIO( "Closing one of several windows deletes its discarded live capture",
                                .arg( QUuid::createUuid().toString( QUuid::WithoutBraces ) );
     QString capturePath;
     {
-        CaptureStore captureStore( captureId );
-        captureStore.appendUtf8( QByteArrayLiteral( "line\n" ) );
-        captureStore.finishInput();
-        capturePath = captureStore.capturePath();
+        auto seedLogData = std::make_shared<LogData>();
+        klogg::LiveStreamFileSink seedSink( captureId, seedLogData );
+        seedSink.appendUtf8( QByteArrayLiteral( "line\n" ) );
+        seedSink.finishInput();
+        capturePath = seedSink.captureDirectory();
     }
     REQUIRE( QDir{ capturePath }.exists() );
 
@@ -2622,20 +2621,22 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
         REQUIRE( otherSource != nullptr );
         REQUIRE( otherController != nullptr );
         REQUIRE( otherData != nullptr );
+        auto otherSink = otherSource->liveSink();
+        REQUIRE( otherSink != nullptr );
         REQUIRE( otherSource->reconnectSource() );
         REQUIRE( factory.created.size() == 2u );
         QPointer<MenuLiveSourceTransport> otherTransport( factory.created.back() );
         otherTransport->publishConnected();
         otherTransport->publishBytes( QByteArrayLiteral( "automatic-preserved\n" ) );
-        const auto capturePath = otherData->capturePath();
+        const auto capturePath = otherSink->captureDirectory();
         REQUIRE( QDir( capturePath ).exists() );
         QTemporaryDir documents;
         REQUIRE( documents.isValid() );
         const auto outputPath = documents.filePath( QStringLiteral( "automatic-output.log" ) );
         REQUIRE( otherSource->bindOutputFile( outputPath, LiveLogSaveAnsiMode::Preserve ) );
         if ( cancelApp || windowPriority ) {
-            StreamingLogDataTimerTestAccess::failOutputForClose( *otherData,
-                                                                 CaptureOutputError::Flush );
+            klogg::LiveStreamFileSinkTestAccess::failOutputForClose( *otherSink,
+                                                                     CaptureOutputError::Flush );
         }
         transport->deferStop = true;
         otherTransport->deferStop = !windowPriority;
@@ -2666,7 +2667,7 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
                 CHECK_FALSE( MainWindowLiveSaveTestAccess::appAttemptActive( *mainWindow ) );
                 CHECK( MainWindowLiveSaveTestAccess::pendingAppCloses( *mainWindow ) == 1 );
                 if ( !cancelApp ) {
-                    StreamingLogDataTimerTestAccess::recoverOutputForClose( *otherData );
+                    klogg::LiveStreamFileSinkTestAccess::recoverOutputForClose( *otherSink );
                 }
             }
             else {
@@ -2741,7 +2742,7 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
             CHECK( tabs->count() == ( duplicateWhileActive ? 1 : 2 ) );
             CHECK( QDir( capturePath ).exists() );
             CHECK( windowClosed.count() == 0 );
-            StreamingLogDataTimerTestAccess::recoverOutputForClose( *otherData );
+            klogg::LiveStreamFileSinkTestAccess::recoverOutputForClose( *otherSink );
             if ( !duplicateWhileActive ) {
                 transport->deferStop = false;
             }
@@ -2819,7 +2820,7 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
         CHECK( mainWindow->isVisible() );
         if ( cancelApp ) {
             config.setConfirmTabClose( false );
-            StreamingLogDataTimerTestAccess::recoverOutputForClose( *otherData );
+            klogg::LiveStreamFileSinkTestAccess::recoverOutputForClose( *otherSink );
             // Cancellation resumed a fresh transport. A later User close is a
             // distinct request, not an automatically repeated Preserve attempt.
             Q_EMIT tabs->tabCloseRequested( tabs->indexOf( otherCrawler ) );
@@ -2868,12 +2869,11 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
         using Access = CrawlerWidget::access_by<LivePresentationCrawlerAccess>;
         auto* data = Access::data( crawler );
         REQUIRE( data != nullptr );
-        if ( StreamingLogDataTimerTestAccess::pending( *data ) ) {
-            StreamingLogDataTimerTestAccess::deliver( *data );
+        auto sink = source->liveSink();
+        REQUIRE( sink != nullptr );
+        if ( LogDataManagedTimerTestAccess::pending( *data ) ) {
+            LogDataManagedTimerTestAccess::deliver( *data );
         }
-        CaptureStore::Limits segmentedLimits;
-        segmentedLimits.segmentTargetBytes = 1;
-        data->setCaptureLimits( segmentedLimits );
         Access::resetPresentationCounts( crawler );
 
         if ( background ) {
@@ -2881,7 +2881,7 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
             const auto linesBefore = data->getNbLine();
             transport->publishBytes( QByteArrayLiteral( "background-old\n" ) );
             REQUIRE( data->getNbLine() == linesBefore + 1_lcount );
-            StreamingLogDataTimerTestAccess::deliver( *data );
+            LogDataManagedTimerTestAccess::deliver( *data );
             CHECK( Access::presentationRefreshCount( crawler ) == 0 );
             CHECK( Access::viewRefreshCount( crawler ) == 0 );
 
@@ -2894,18 +2894,16 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
             Access::resetPresentationCounts( crawler );
 
             transport->publishBytes( QByteArrayLiteral( "needle-in-background\n" ) );
-            StreamingLogDataTimerTestAccess::deliver( *data );
+            LogDataManagedTimerTestAccess::deliver( *data );
             REQUIRE( waitUiState( [ & ] { return Access::matches( crawler ) == 1_lcount; } ) );
             CHECK( Access::presentationRefreshCount( crawler ) == 0 );
             CHECK( Access::viewRefreshCount( crawler ) == 0 );
 
-            CaptureStore::Limits limits;
-            limits.segmentTargetBytes = 1;
-            limits.maxTotalLines = 1;
-            data->setCaptureLimits( limits );
-            transport->publishBytes( QByteArrayLiteral( "truncated-a\ntruncated-b\n" ) );
+            sink->setRollingLimits( 16, 1 );
+            transport->publishBytes( QByteArrayLiteral( "truncated-a\n" ) );
+            transport->publishBytes( QByteArrayLiteral( "truncated-b\n" ) );
             CHECK( data->getNbLine() == 1_lcount );
-            StreamingLogDataTimerTestAccess::deliver( *data );
+            LogDataManagedTimerTestAccess::deliver( *data );
             CHECK( Access::presentationRefreshCount( crawler ) == 0 );
             CHECK( Access::viewRefreshCount( crawler ) == 0 );
 
@@ -2934,7 +2932,7 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
             const auto hiddenLinesBefore = data->getNbLine();
             transport->publishBytes( QByteArrayLiteral( "hidden-model-update\n" ) );
             REQUIRE( data->getNbLine() == hiddenLinesBefore + 1_lcount );
-            StreamingLogDataTimerTestAccess::deliver( *data );
+            LogDataManagedTimerTestAccess::deliver( *data );
             Access::queuePresentationRefresh( crawler, false );
             Access::queuePresentationRefresh( crawler, false );
             CHECK( Access::presentationRefreshCount( crawler ) == 0 );
@@ -2953,7 +2951,7 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
             const auto minimizedLinesBefore = data->getNbLine();
             transport->publishBytes( QByteArrayLiteral( "minimized-model-update\n" ) );
             REQUIRE( data->getNbLine() == minimizedLinesBefore + 1_lcount );
-            StreamingLogDataTimerTestAccess::deliver( *data );
+            LogDataManagedTimerTestAccess::deliver( *data );
             Access::queuePresentationRefresh( crawler, false );
             Access::queuePresentationRefresh( crawler, true );
             CHECK( Access::presentationRefreshCount( crawler ) == 0 );
@@ -2991,18 +2989,22 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
         secondTransport->publishConnected();
         REQUIRE( secondController->snapshot().source.status == live::SourceStatus::Streaming );
 
+        auto firstSink = source->liveSink();
+        auto secondSink = secondSource->liveSink();
+        REQUIRE( firstSink != nullptr );
+        REQUIRE( secondSink != nullptr );
         transport->publishBytes( QByteArrayLiteral( "first-must-survive-cancel\n" ) );
         secondTransport->publishBytes( QByteArrayLiteral( "second-must-survive-cancel\n" ) );
-        const auto firstCapturePath = firstData->capturePath();
-        const auto secondCapturePath = secondData->capturePath();
+        const auto firstCapturePath = firstSink->captureDirectory();
+        const auto secondCapturePath = secondSink->captureDirectory();
         REQUIRE( QDir( firstCapturePath ).exists() );
         REQUIRE( QDir( secondCapturePath ).exists() );
         QTemporaryDir outputs;
         REQUIRE( outputs.isValid() );
         const auto secondOutputPath = outputs.filePath( QStringLiteral( "second-output.log" ) );
         REQUIRE( secondSource->bindOutputFile( secondOutputPath, LiveLogSaveAnsiMode::Strip ) );
-        StreamingLogDataTimerTestAccess::failOutputForClose( *secondData,
-                                                             CaptureOutputError::Flush );
+        klogg::LiveStreamFileSinkTestAccess::failOutputForClose( *secondSink,
+                                                                 CaptureOutputError::Flush );
 
         auto& config = Configuration::get();
         const auto previousMinimizeToTray = config.minimizeToTray();
@@ -3028,7 +3030,7 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
         CHECK( QDir( firstCapturePath ).exists() );
         CHECK( QDir( secondCapturePath ).exists() );
 
-        StreamingLogDataTimerTestAccess::recoverOutputForClose( *secondData );
+        klogg::LiveStreamFileSinkTestAccess::recoverOutputForClose( *secondSink );
         mainWindow->close();
         REQUIRE( waitUiState( [ & ] { return tabs->count() == 0; } ) );
         CHECK_FALSE( QDir( firstCapturePath ).exists() );
@@ -3080,19 +3082,16 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
             using Access = CrawlerWidget::access_by<LivePresentationCrawlerAccess>;
             auto* data = Access::data( crawler );
             REQUIRE( data != nullptr );
-            if ( StreamingLogDataTimerTestAccess::pending( *data ) ) {
-                StreamingLogDataTimerTestAccess::deliver( *data );
+            auto sink = source->liveSink();
+            REQUIRE( sink != nullptr );
+            if ( LogDataManagedTimerTestAccess::pending( *data ) ) {
+                LogDataManagedTimerTestAccess::deliver( *data );
             }
-            CaptureStore::Limits limits;
-            limits.segmentTargetBytes = 8;
-            limits.memoryBudgetBytes = 4096;
-            limits.rollingMaxFileSize = 8;
-            limits.rollingBackupCount = 2;
-            data->setCaptureLimits( limits );
-            REQUIRE( source->bindOutputFile( documents.filePath( "rolling-follow.log" ),
-                                             LiveLogSaveAnsiMode::Preserve ) );
+            sink->setRollingLimits( 20, 2 );
+            const auto rollingOutputPath = documents.filePath( "rolling-follow.log" );
+            REQUIRE( source->bindOutputFile( rollingOutputPath, LiveLogSaveAnsiMode::Preserve ) );
             transport->publishBytes( QByteArrayLiteral( "old-000\nold-001\n" ) );
-            StreamingLogDataTimerTestAccess::deliver( *data );
+            LogDataManagedTimerTestAccess::deliver( *data );
             REQUIRE( data->getNbLine() == 2_lcount );
             auto* search = crawler->findChild<SearchToolbar*>();
             REQUIRE( search != nullptr );
@@ -3106,19 +3105,22 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
             follow->setChecked( true );
             REQUIRE( crawler->isFollowEnabled() );
             SafeQSignalSpy completed{ crawler, &CrawlerWidget::loadingFinished };
-            transport->publishBytes( QByteArrayLiteral( "new-002\n" ) );
+            transport->publishBytes( QByteArrayLiteral( "new-002\nnew-003\n" ) );
             REQUIRE( data->getNbLine() == 2_lcount );
-            REQUIRE( StreamingLogDataTimerTestAccess::pending( *data ) );
+            REQUIRE( LogDataManagedTimerTestAccess::pending( *data ) );
             REQUIRE( completed.count() == 0 );
-            StreamingLogDataTimerTestAccess::deliver( *data );
-            REQUIRE( waitUiState( [ & ] { return Access::matches( crawler ) == 1_lcount; } ) );
+            LogDataManagedTimerTestAccess::deliver( *data );
+            REQUIRE( waitUiState( [ & ] { return Access::matches( crawler ) == 2_lcount; } ) );
             CHECK( completed.count() == 1 );
             CHECK( crawler->isFollowEnabled() );
             CHECK( follow->isChecked() );
             INFO( "Copied main-view text: " << Access::mainText( crawler ).toStdString() );
             CHECK( Access::mainText( crawler )
                        .replace( QStringLiteral( "\r\n" ), QStringLiteral( "\n" ) )
-                   == QStringLiteral( "old-001\nnew-002" ) );
+                   == QStringLiteral( "new-002\nnew-003" ) );
+            QFile rotatedBackup( rollingOutputPath + QStringLiteral( ".0" ) );
+            REQUIRE( rotatedBackup.open( QIODevice::ReadOnly ) );
+            CHECK( rotatedBackup.readAll() == QByteArrayLiteral( "old-000\nold-001\n" ) );
             QTest::qWait( 200 ); // Retire the actual search/load completion before teardown.
             menu->removeEventFilter( &changes );
             controller->stopRequested( live::StopDisposition::DiscardPending );
@@ -3171,8 +3173,10 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
             using Access = CrawlerWidget::access_by<LivePresentationCrawlerAccess>;
             auto* data = Access::data( crawler );
             REQUIRE( data != nullptr );
+            auto sink = source->liveSink();
+            REQUIRE( sink != nullptr );
             transport->publishBytes( QByteArrayLiteral( "user-close-preserved-until-stop\n" ) );
-            const auto capturePath = data->capturePath();
+            const auto capturePath = sink->captureDirectory();
             REQUIRE( QDir( capturePath ).exists() );
             transport->deferStop = true;
             auto& config = Configuration::get();
@@ -3199,13 +3203,15 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
             using Access = CrawlerWidget::access_by<LivePresentationCrawlerAccess>;
             auto* data = Access::data( crawler );
             REQUIRE( data != nullptr );
+            auto sink = source->liveSink();
+            REQUIRE( sink != nullptr );
             const auto outputPath = documents.filePath( QStringLiteral( "discard-flush.log" ) );
             REQUIRE( source->bindOutputFile( outputPath, LiveLogSaveAnsiMode::Preserve ) );
             transport->publishBytes( QByteArrayLiteral( "must-survive-safe-decision\n" ) );
-            const auto capturePath = data->capturePath();
+            const auto capturePath = sink->captureDirectory();
             REQUIRE( QDir( capturePath ).exists() );
-            StreamingLogDataTimerTestAccess::failOutputForClose( *data,
-                                                                 CaptureOutputError::Flush );
+            klogg::LiveStreamFileSinkTestAccess::failOutputForClose( *sink,
+                                                                     CaptureOutputError::Flush );
 
             auto& config = Configuration::get();
             const auto previousConfirm = config.confirmTabClose();
@@ -3219,7 +3225,7 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
             const klogg::ui::ScopedDialogHandler dialogHandler{ [ & ]( QDialog& ) {
                 decisionMade = true;
                 if ( preservationScenario == 10 ) {
-                    StreamingLogDataTimerTestAccess::recoverOutputForClose( *data );
+                    klogg::LiveStreamFileSinkTestAccess::recoverOutputForClose( *sink );
                     return 1; // Retry
                 }
                 return preservationScenario == 9 ? 2 // Cancel
@@ -3241,7 +3247,7 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
                     return controller->snapshot().runIntent == live::RunIntent::Running
                            && factory.created.size() >= 2;
                 } ) );
-                StreamingLogDataTimerTestAccess::recoverOutputForClose( *data );
+                klogg::LiveStreamFileSinkTestAccess::recoverOutputForClose( *sink );
                 controller->stopRequested( live::StopDisposition::DiscardPending );
             }
             else {
@@ -3460,16 +3466,15 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
             } ) );
             completedStripJob.reset();
 
-            using Access = CrawlerWidget::access_by<LivePresentationCrawlerAccess>;
-            auto* data = Access::data( crawler );
-            REQUIRE( data != nullptr );
-            StreamingLogDataTimerTestAccess::degradeStrippedOutputBinding(
-                *data, CaptureOutputError::Write );
-            REQUIRE( data->captureOutputError() == CaptureOutputError::Write );
+            auto sink = source->liveSink();
+            REQUIRE( sink != nullptr );
+            klogg::LiveStreamFileSinkTestAccess::degradeStrippedOutputBinding(
+                *sink, CaptureOutputError::Write );
+            REQUIRE( sink->outputError() == CaptureOutputError::Write );
             REQUIRE_FALSE( source->hasActiveOutputBinding(
                 savedPath, LiveLogSaveAnsiMode::Strip ) );
             startExport( LiveLogSaveAnsiMode::Strip );
-            CHECK_FALSE( data->captureOutputError().has_value() );
+            CHECK_FALSE( sink->outputError().has_value() );
             REQUIRE( source->hasActiveOutputBinding(
                 savedPath, LiveLogSaveAnsiMode::Strip ) );
 
@@ -3647,7 +3652,7 @@ TEST_CASE( "Concurrent Android and iOS filtered bound-output presentation baseli
     REQUIRE( tabs->count() == SourceCount );
 
     std::vector<CrawlerWidget*> crawlers;
-    std::vector<StreamingLogData*> data;
+    std::vector<LogData*> data;
     std::vector<AdbLogcatSource*> sources;
     std::vector<klogg::livelog::LiveLogController*> controllers;
     crawlers.reserve( SourceCount );
@@ -3722,8 +3727,8 @@ TEST_CASE( "Concurrent Android and iOS filtered bound-output presentation baseli
         }
     }
     for ( auto* stream : data ) {
-        REQUIRE( StreamingLogDataTimerTestAccess::pending( *stream ) );
-        StreamingLogDataTimerTestAccess::deliver( *stream );
+        REQUIRE( LogDataManagedTimerTestAccess::pending( *stream ) );
+        LogDataManagedTimerTestAccess::deliver( *stream );
     }
     for ( auto* crawler : crawlers ) {
         if ( Access::searchDispatchPending( crawler ) ) {
@@ -3886,9 +3891,6 @@ TEST_CASE( "Concurrent window close reservations preserve the final session",
 TEST_CASE( "Window close preserves every owner when one live capture cannot persist",
            "[ui][session][live-close-owner]" )
 {
-    qint64 now = 0;
-    std::optional<CaptureStore::PersistenceFailure> persistenceFailure
-        = CaptureStore::PersistenceFailure::Write;
     MenuLiveSourceTransportFactory factory;
     auto appSession = std::make_shared<Session>( factory );
     auto& sessionInfo = SessionInfo::getSynced();
@@ -3954,11 +3956,9 @@ TEST_CASE( "Window close preserves every owner when one live capture cannot pers
     REQUIRE( factory.created.size() == 1 );
     factory.created.front()->publishConnected();
 
-    StreamingLogDataTimerTestAccess::spillFault( *data, now, persistenceFailure );
-    CaptureStore::Limits limits;
-    limits.segmentTargetBytes = 2;
-    limits.memoryBudgetBytes = 1;
-    data->setCaptureLimits( limits );
+    auto sink = source->liveSink();
+    REQUIRE( sink != nullptr );
+    klogg::LiveStreamFileSinkTestAccess::failOutputForClose( *sink, CaptureOutputError::Flush );
     factory.created.front()->publishBytes( QByteArrayLiteral( "a\nb\nc\n" ) );
     REQUIRE( data->getNbLine() > 0_lcount );
     const auto readableBeforeClose = data->getLinesRaw( 0_lnum, data->getNbLine() );
@@ -3985,8 +3985,7 @@ TEST_CASE( "Window close preserves every owner when one live capture cannot pers
     CHECK( data->getNbLine() > 0_lcount );
     CHECK_FALSE( data->getLinesRaw( 0_lnum, data->getNbLine() ).buffer.empty() );
 
-    persistenceFailure.reset();
-    now += 5000;
+    klogg::LiveStreamFileSinkTestAccess::recoverOutputForClose( *sink );
     const klogg::ui::ScopedDialogHandler closeAnywayHandler{ []( QDialog& ) {
         return 3; // Close Anyway (Possible Loss)
     } };

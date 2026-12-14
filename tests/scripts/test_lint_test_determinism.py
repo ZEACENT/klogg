@@ -569,6 +569,65 @@ class FixedProcessWaitTimeoutRuleTest(unittest.TestCase):
             )
 
 
+class FixedSyncWaitTimeoutRuleTest(unittest.TestCase):
+    def test_fixed_sync_waits_including_nested_expressions_are_flagged(self):
+        for snippet in (
+            'watcher.waitForIdleForTest( 5000 );',
+            'watcher->waitForIdle( TimeoutMs );',
+            'pool->waitForDone( 10000 );',
+            'threadPool->waitForDone( remainingTimeMs( "pool", pass ) );',
+            'pool->waitForDone(\n    5000\n);',
+        ):
+            findings = scan(snippet)
+            self.assertEqual(
+                [f.rule for f in findings],
+                ["fixed-sync-wait-timeout"],
+                snippet,
+            )
+
+    def test_event_driven_and_nonblocking_probe_waits_are_allowed(self):
+        for snippet in (
+            'watcher.waitUntilIdleForTest();',
+            'watcher.waitForIdle();',
+            'pool->waitForDone();',
+            'pool->waitForDone( -1 );',
+            'pool->waitForDone( 0 );',
+        ):
+            self.assertEqual(scan(snippet), [], snippet)
+
+    def test_reasoned_timing_marker_allows_intentional_sync_timeout(self):
+        self.assertEqual(
+            scan(
+                'threadPool->waitForDone( remainingTimeMs( "pool", pass ) ); '
+                '// lint-allow: test-timing -- teardown timeout contract'
+            ),
+            [],
+        )
+
+
+class TestMacroGuardRuleTest(unittest.TestCase):
+    def test_test_build_macro_guards_inside_tests_are_flagged(self):
+        for snippet in (
+            '#ifdef KLOGG_TESTS\nwatcher->waitUntilIdleForTest();\n#endif',
+            '#ifdef KLOGG_TESTING\nwatcher->waitUntilIdleForTest();\n#endif',
+            '#if defined( KLOGG_TESTS )\nfoo();\n#endif',
+            '#ifndef KLOGG_TESTING\nfoo();\n#endif',
+        ):
+            findings = scan(snippet)
+            self.assertEqual(
+                [f.rule for f in findings],
+                ["test-macro-guard-in-tests"],
+                snippet,
+            )
+
+    def test_unrelated_test_macros_and_production_headers_are_allowed(self):
+        self.assertEqual(scan('#ifdef KLOGG_TEST_ASAN\nfoo();\n#endif'), [])
+        self.assertEqual(
+            scan('#ifdef KLOGG_TESTS\nvoid helper();\n#endif', name="src/filewatch/include/filewatcher.h"),
+            [],
+        )
+
+
 class ScopeTest(unittest.TestCase):
     def test_non_test_files_are_not_scanned(self):
         self.assertEqual(
@@ -583,9 +642,9 @@ class ScopeTest(unittest.TestCase):
 
 class RepoScanTest(unittest.TestCase):
     def test_real_call_site_with_reason_removed_is_flagged(self):
-        path = REPO_ROOT / "tests/unit/capturestore_test.cpp"
+        path = REPO_ROOT / "tests/unit/adb_ui_transport_test.cpp"
         lines = path.read_text(encoding="utf-8").splitlines()
-        call = 'KLOGG_CHECK_PERF_BUDGET( elapsedMs < 200 );'
+        call = 'KLOGG_CHECK_PERF_BUDGET( clearTimer.elapsed() < 2000 );'
         line_index = next(
             index for index, line in enumerate(lines) if call in line
         )

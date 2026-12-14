@@ -49,8 +49,10 @@
 #include <QObject>
 #include <QString>
 #include <QTextCodec>
+#include <QTimer>
 #include <qregularexpression.h>
 #include <qtextcodec.h>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -59,6 +61,7 @@
 #include "loadingstatus.h"
 #include "logdataoperation.h"
 #include "logdataworker.h"
+#include "platform/platform_files.h"
 #include "searchablelogdata.h"
 
 class LogFilteredData;
@@ -96,6 +99,33 @@ class LogData : public SearchableLogData {
     static std::unique_ptr<LogData> fromPrepared( std::unique_ptr<PreparedFileSource>& source );
     bool completePreparedLoading();
     bool activatePrepared();
+    // Attaches LogData to a file on disk managed by an in-process appending
+    // writer (e.g. a live log stream sink). Reuses the full single-file
+    // FileBackedIndexedStorage, BoundedLinePositionStorage, EncodingDetector,
+    // reload, and FileWatcher stack.
+    bool attachManagedFile( const QString& fileName );
+    // Synchronously indexes bytes just written to the managed backing file and
+    // schedules a coalesced loadingFinished notification.
+    bool indexManagedAppend( const char* data, size_t size, qint64 expectedNewFileSize,
+                             const std::optional<klogg::platform::FileIdentity>& identity );
+    // Atomically transitions the managed file to a new path (e.g. after Save As
+    // cutover or deleted-file recovery), preserving the existing index when
+    // byte-identical.
+    bool rebindManagedFile( const QString& newFileName,
+                            const std::optional<klogg::platform::FileIdentity>& expectedIdentity
+                            = std::nullopt,
+                            bool preserveIndex = true );
+    // Resets the managed file index from offset 0 (used on clear or rolling
+    // rotation), emitting MonitoredFileStatus::Truncated.
+    bool resetManagedFile( const QString& fileName );
+    // Reconciles any deferred managed append bytes or in-flight worker work so
+    // indexedContentSnapshot() reflects all bytes flushed to disk.
+    bool syncManagedFileForSnapshot( qint64 expectedMinimumByteSize = 0 );
+    // Synchronously flushes any coalesced loadingFinished timer for managed appends.
+    void flushManagedLoadingFinished();
+    // Returns the currently attached file path.
+    QString attachedFileName() const { return indexingFileName_; }
+
     // Interrupt the loading and report a null file.
     // Does nothing if no loading in progress.
     void interruptLoading() override;
@@ -133,10 +163,13 @@ class LogData : public SearchableLogData {
     void fileChangedOnDisk( const QString& filename );
     // Called when the worker thread signals the current operation ended
     void indexingFinished( LoadingStatus status );
+    // Called when a partial index detected rotation/truncation and rebuilt from 0
+    void indexingTruncated();
     // Called when the worker thread signals the current operation ended
     void checkFileChangesFinished( MonitoredFileStatus status );
 
   private:
+    friend struct LogDataManagedTimerTestAccess;
     LogData( std::shared_ptr<IndexingData> index, const QString& preparedPath );
     void connectFileWatcher();
 
@@ -157,12 +190,17 @@ class LogData : public SearchableLogData {
 
     void reOpenFile() const;
     void finishOperation();
+    void reconcileDeferredManagedAppend();
+    void scheduleManagedLoadingFinished( int delayMs );
+    void deliverManagedLoadingFinished();
+    void syncDetectedDisplayEncoding( bool allowInterpretationSignal );
 
     klogg::vector<QString> getLinesFromFile( LineNumber first, LinesCount number,
                                            QString ( *processLine )( QString&& ) ) const;
 
   private:
-    mutable std::unique_ptr<FileHolder> attached_file_;
+    mutable std::shared_ptr<FileHolder> attached_file_;
+    std::shared_ptr<FileHolder> activeOperationHolder_;
 
     // Indexing data, read by us, written by the worker thread
     std::shared_ptr<IndexingData> indexing_data_;
@@ -170,10 +208,17 @@ class LogData : public SearchableLogData {
     OperationQueue operationQueue_;
 
     QString indexingFileName_;
+    QString watchedFilePath_;
     // mutable std::unique_ptr<QFile> attached_file_;
     // mutable FileId attached_file_id_;
 
     bool keepFileClosed_;
+    bool displayEncodingExplicit_ = false;
+    bool hasCompletedLoad_ = false;
+    bool managedFile_ = false;
+    bool managedAppendDeferred_ = false;
+    bool managedLoadingFinishedQueued_ = false;
+    QTimer managedLoadingFinishedTimer_;
     enum class PreparedPhase : uint8_t { Native, Ready, Announced };
     PreparedPhase preparedPhase_ = PreparedPhase::Native;
 
@@ -189,6 +234,7 @@ class LogData : public SearchableLogData {
     QMetaObject::Connection fileWatcherConnection_;
     QMetaObject::Connection workerIndexingProgressConnection_;
     QMetaObject::Connection workerIndexingFinishedConnection_;
+    QMetaObject::Connection workerIndexingTruncatedConnection_;
     QMetaObject::Connection workerCheckFileChangesFinishedConnection_;
     bool shuttingDown_{ false };
     bool retiring_{ false };

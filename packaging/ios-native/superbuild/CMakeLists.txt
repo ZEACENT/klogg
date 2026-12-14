@@ -105,6 +105,10 @@ ExternalProject_Add(
 
 function(klogg_ios_autotools_project target source dependency)
   set(_options ${ARGN})
+  set(_depends_arg)
+  if(dependency)
+    set(_depends_arg DEPENDS ${dependency})
+  endif()
   ExternalProject_Add(
     ${target}
     SOURCE_DIR ${KLOGG_IOS_SOURCE_ROOT}/${source}
@@ -117,12 +121,14 @@ function(klogg_ios_autotools_project target source dependency)
     BUILD_COMMAND ${_env} make -j${KLOGG_IOS_PARALLEL}
     INSTALL_COMMAND ${_env} make install
     BUILD_IN_SOURCE YES
-    DEPENDS ${dependency}
+    ${_depends_arg}
   )
 endfunction()
 
+# libplist -> libimobiledevice-glue -> libusbmuxd does not depend on OpenSSL or
+# curl, so run that chain in parallel with ios_openssl -> ios_curl.
 klogg_ios_autotools_project(
-  ios_libplist libplist ios_openssl --without-cython --without-tools
+  ios_libplist libplist "" --without-cython --without-tools
 )
 klogg_ios_autotools_project(
   ios_libtatsu libtatsu "ios_libplist;ios_curl"
@@ -134,7 +140,7 @@ klogg_ios_autotools_project(
   ios_libusbmuxd libusbmuxd ios_libimobiledevice_glue
 )
 klogg_ios_autotools_project(
-  ios_libimobiledevice libimobiledevice "ios_libusbmuxd;ios_libtatsu" --without-cython
+  ios_libimobiledevice libimobiledevice "ios_openssl;ios_libusbmuxd;ios_libtatsu" --without-cython
 )
 
 add_custom_target(klogg_ios_native_stack DEPENDS ios_libimobiledevice)

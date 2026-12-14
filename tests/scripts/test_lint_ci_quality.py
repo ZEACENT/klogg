@@ -849,9 +849,9 @@ jobs:
             "LinuxTsan": {"SaveVersion", "PrefetchCpmCache", "ReleaseQualificationPreflight"},
             "PrefetchIosNativeSources": {"DependencyModePreflight"},
             "BuildIosNativeX64": {"SaveVersion", "PrefetchIosNativeSources"},
-            "BuildIosNativeArm64": {"SaveVersion", "PrefetchIosNativeSources"},
+            "BuildIosNativeArm64": {"SaveVersion", "PrefetchIosNativeSources", "BuildAdbMacArm64"},
             "MacPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight", "BuildAdbMacX64", "BuildIosNativeX64"},
-            "MacArmPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight", "BuildAdbMacArm64", "BuildIosNativeArm64"},
+            "MacArmPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight", "BuildIosNativeArm64"},
             "MacSanitizers": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight"},
             "WindowsPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "PrefetchWindowsTools", "ReleaseQualificationPreflight"},
             "WindowsAsan": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "PrefetchWindowsTools", "ReleaseQualificationPreflight"},
@@ -878,10 +878,14 @@ jobs:
                     labels,
                 )
 
-        # Peak macOS runner demand must stay <= 5 (GitHub hosted macOS cap):
-        # x86_64 producers -> MacPackages (<= 2), arm64 producers -> MacArmPackages (<= 2),
-        # and MacSanitizers with max-parallel: 1 (<= 1).
-        self.assertIn("max-parallel: 1", "\n".join(blocks["MacSanitizers"]))
+        # Peak macOS runner demand must stay <= 5 (GitHub hosted macOS cap) while
+        # both MacSanitizers legs run in parallel:
+        # - x86_64 producers -> MacPackages (<= 2)
+        # - arm64 chain BuildAdbMacArm64 -> BuildIosNativeArm64 -> MacArmPackages (<= 1)
+        # - MacSanitizers (2 parallel Intel legs) (<= 2)
+        self.assertIn("BuildAdbMacArm64", needs["BuildIosNativeArm64"])
+        self.assertIn("BuildIosNativeArm64", needs["MacArmPackages"])
+        self.assertNotIn("max-parallel: 1", "\n".join(blocks["MacSanitizers"]))
 
     def test_static_matrix_exclude_fails_closed_for_mapping_row_fields(self):
         workflow = """\
@@ -2182,7 +2186,6 @@ jobs:
                 "PrefetchCpmCache",
                 "PrefetchBoost",
                 "ReleaseQualificationPreflight",
-                "BuildAdbMacArm64",
                 "BuildIosNativeArm64",
             },
             "WindowsPackages": {
@@ -2193,12 +2196,18 @@ jobs:
                 "ReleaseQualificationPreflight",
             },
         }
+        expected_mobile_ancestors = {
+            "LinuxPackages": {"BuildAdbLinuxX64"},
+            "MacPackages": {"BuildAdbMacX64", "BuildIosNativeX64"},
+            "MacArmPackages": {"BuildAdbMacArm64", "BuildIosNativeArm64"},
+            "WindowsPackages": set(),
+        }
         for job, expected_needs in expected_package_jobs.items():
             with self.subTest(job=job):
                 self.assertEqual(needs.get(job), expected_needs)
                 self.assertEqual(
                     MODULE.workflow_job_ancestors(needs, job) & mobile_jobs,
-                    expected_needs & mobile_jobs,
+                    expected_mobile_ancestors[job],
                 )
 
         self.assertEqual(
@@ -2476,8 +2485,8 @@ jobs:
     def test_ci_build_output_references_require_direct_needs(self):
         workflow = (ROOT / ".github" / "workflows" / "ci-build.yml").read_text()
         mutated = workflow.replace(
-            "  BuildIosNativeArm64:\n    needs: [SaveVersion, PrefetchIosNativeSources]",
-            "  BuildIosNativeArm64:\n    needs: [PrefetchIosNativeSources]",
+            "  BuildIosNativeArm64:\n    needs: [SaveVersion, PrefetchIosNativeSources, BuildAdbMacArm64]",
+            "  BuildIosNativeArm64:\n    needs: [PrefetchIosNativeSources, BuildAdbMacArm64]",
             1,
         )
         self.assertNotEqual(mutated, workflow)

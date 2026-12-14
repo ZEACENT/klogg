@@ -47,13 +47,13 @@
 #include "containers.h"
 #include "foldercrawlerwidget.h"
 #include "folderenumeration.h"
+#include "livestreamfilesink.h"
 #include "logdata.h"
 #include "preparedfilesource.h"
 #include "logfiltereddata.h"
 #include "pathutils.h"
 #include "savedsearches.h"
 #include "sessioninfo.h"
-#include "streaminglogdata.h"
 #include "viewinterface.h"
 
 namespace {
@@ -121,7 +121,6 @@ public:
     ~SessionLiveLogEffects() override
     {
         QObject::disconnect( captureConnection_ );
-        QObject::disconnect( persistenceConnection_ );
         stopAvailabilityObservation();
         source_->setControllerCallbacks( {}, {}, {} );
         source_->setStoppedCallback( {} );
@@ -156,16 +155,6 @@ public:
                     return;
                 }
                 activeController->stopCompleted( generation, discarded );
-            } );
-        persistenceConnection_ = QObject::connect(
-            source_.get(), &AdbLogcatSource::capturePersistenceChanged, source_.get(),
-            [ this ]( bool healthy, CaptureStore::PersistenceFailure error ) {
-                if ( healthy ) { controller_->captureHealthChanged( true ); return; }
-                controller_->captureHealthChanged( false, klogg::livecapture::LiveSourceError{
-                    klogg::livecapture::ErrorCategory::Capture, "capture-persistence-degraded",
-                    klogg::livecapture::ErrorScope::Capture, klogg::livecapture::RetryPolicy::Never,
-                    "Capture spool persistence is degraded; buffered data remains at risk.",
-                    std::to_string( static_cast<unsigned>( error ) ) } );
             } );
         captureConnection_ = QObject::connect(
             source_.get(), &AdbLogcatSource::captureOutputChanged, source_.get(),
@@ -494,7 +483,6 @@ private:
     klogg::livecapture::adb::AdbInfrastructureLease adbLease_;
     QMetaObject::Connection adbConnection_;
     QMetaObject::Connection captureConnection_;
-    QMetaObject::Connection persistenceConnection_;
     std::optional<klogg::livecapture::ios::IosCatalogSnapshotProvider::SubscriptionId>
         iosSubscription_;
     std::uint64_t iosObservationEpoch_{ 0 };
@@ -1062,32 +1050,33 @@ ViewInterface* Session::openAdbAlways( const AdbLogcatSessionData& sessionData,
         return nullptr;
     }
 
-    std::shared_ptr<StreamingLogData> logData;
+    std::shared_ptr<LogData> logData;
+    std::shared_ptr<klogg::LiveStreamFileSink> liveSink;
     try {
-        logData = std::make_shared<StreamingLogData>( runtimeSessionData.captureId );
+        logData = std::make_shared<LogData>();
+        liveSink = std::make_shared<klogg::LiveStreamFileSink>( runtimeSessionData.captureId,
+                                                                logData );
     } catch ( const std::exception& error ) {
         LOG_WARNING << "Failed to initialize live capture " << runtimeSessionData.captureId << ": "
                     << error.what();
         return nullptr;
     }
 
-    CaptureStore::Limits captureLimits;
-    captureLimits.rollingMaxFileSize = runtimeSessionData.captureMaxFileSize;
-    captureLimits.rollingBackupCount = runtimeSessionData.captureBackupCount;
-    logData->setCaptureLimits( captureLimits );
+    liveSink->setRollingLimits( runtimeSessionData.captureMaxFileSize,
+                                runtimeSessionData.captureBackupCount );
 
     if ( !runtimeSessionData.boundOutputFile.isEmpty()
-         && !logData->bindOutputFile( runtimeSessionData.boundOutputFile,
-                                      runtimeSessionData.outputAnsiMode,
-                                      OutputBindMode::Restore ) ) {
+         && !liveSink->bindOutputFile( runtimeSessionData.boundOutputFile,
+                                       runtimeSessionData.outputAnsiMode,
+                                       OutputBindMode::Restore ) ) {
         LOG_WARNING << "Failed to restore ADB output file binding "
                     << runtimeSessionData.boundOutputFile;
     }
     auto logFilteredData = std::shared_ptr<LogFilteredData>( logData->getNewFilteredData() );
     auto adbSource = transportFactory_ != nullptr
-                         ? std::make_shared<AdbLogcatSource>( runtimeSessionData, logData,
+                         ? std::make_shared<AdbLogcatSource>( runtimeSessionData, liveSink,
                                                               *transportFactory_ )
-                         : std::make_shared<AdbLogcatSource>( runtimeSessionData, logData );
+                         : std::make_shared<AdbLogcatSource>( runtimeSessionData, liveSink );
 
     auto liveSpec = klogg::livelog::sessionSpecFromSessionData( runtimeSessionData );
     auto liveEffects = std::make_shared<SessionLiveLogEffects>(
@@ -1095,7 +1084,7 @@ ViewInterface* Session::openAdbAlways( const AdbLogcatSessionData& sessionData,
     auto liveController = std::make_shared<klogg::livelog::LiveLogController>(
         liveSpec, controllerConfigFor( liveSpec ), *liveEffects );
     liveEffects->attach( liveController );
-    const auto restoredOutputError = logData->captureOutputError();
+    const auto restoredOutputError = liveSink->outputError();
     if ( restoredOutputError.has_value() ) {
         liveController->outputBindingChanged( klogg::livecapture::OutputBindingState::Degraded,
                                               outputBindingError( *restoredOutputError ) );
@@ -1105,6 +1094,9 @@ ViewInterface* Session::openAdbAlways( const AdbLogcatSessionData& sessionData,
     view->setData( logData, logFilteredData );
     view->setQuickFindPattern( quickFindPattern_ );
     view->setSavedSearches( savedSearches_ );
+    if ( auto* crawler = dynamic_cast<AbstractCrawlerWidget*>( view ) ) {
+        crawler->setFollowAllowedWithoutFileWatch( true );
+    }
 
     if ( !viewContext.isEmpty() ) {
         view->setViewContext( viewContext );
@@ -1131,7 +1123,7 @@ ViewInterface* Session::openAdbAlways( const AdbLogcatSessionData& sessionData,
         }
     }
 
-    auto liveExportService = std::make_shared<klogg::livelog::LiveLogExportService>( logData );
+    auto liveExportService = std::make_shared<klogg::livelog::LiveLogExportService>( liveSink );
     openFiles_.insert( { view,
                          { runtimeSessionData.documentId(), runtimeSessionData.documentId(),
                            runtimeSessionData.displayName(), runtimeSessionData.associatedPath(),

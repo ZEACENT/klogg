@@ -369,4 +369,71 @@ SCENARIO( "Attaching log data to files", "[logdata]" )
     }
 }
 
+TEST_CASE( "Partial incremental indexing preserves full max line length across split trailing line",
+           "[logdata][phase1-indexing]" )
+{
+    QTemporaryFile file{ makeTempFileTemplate( QLatin1String( "logdata_partial_len_XXXXXX" ) ) };
+    REQUIRE( file.open() );
+    REQUIRE( file.write( "0123456789" ) == 10 );
+    REQUIRE( file.flush() );
+
+    LogData logData;
+    SafeQSignalSpy finishedSpy( &logData, SIGNAL( loadingFinished( LoadingStatus ) ) );
+    logData.attachFile( QFileInfo{ file }.absoluteFilePath() );
+    REQUIRE( finishedSpy.safeWait( 10000 ) );
+    REQUIRE( logData.getNbLine() == 1_lcount );
+    REQUIRE( logData.getMaxLength() == 10_length );
+    FileWatcher::getFileWatcher().waitUntilIdleForTest();
+
+    finishedSpy.clear();
+    REQUIRE( file.write( "abcdefghij\n" ) == 11 );
+    REQUIRE( file.flush() );
+    REQUIRE( QMetaObject::invokeMethod( &FileWatcher::getFileWatcher(), "checkWatches",
+                                        Qt::DirectConnection ) );
+    REQUIRE( waitUiState( [ & ] {
+        return finishedSpy.count() > 0 && logData.getFileSize() == 21;
+    } ) );
+
+    CHECK( logData.getNbLine() == 1_lcount );
+    CHECK( logData.getLineString( 0_lnum ) == QStringLiteral( "0123456789abcdefghij" ) );
+    CHECK( logData.getMaxLength() == 20_length );
+}
+
+TEST_CASE( "Empty file auto-detects UTF-16LE encoding when content is appended later",
+           "[logdata][phase1-indexing]" )
+{
+    QTemporaryFile file{ makeTempFileTemplate( QLatin1String( "logdata_empty_utf16_XXXXXX" ) ) };
+    REQUIRE( file.open() );
+    REQUIRE( file.flush() );
+
+    LogData logData;
+    SafeQSignalSpy finishedSpy( &logData, SIGNAL( loadingFinished( LoadingStatus ) ) );
+    logData.attachFile( QFileInfo{ file }.absoluteFilePath() );
+    REQUIRE( finishedSpy.safeWait( 10000 ) );
+    REQUIRE( logData.getNbLine() == 0_lcount );
+    FileWatcher::getFileWatcher().waitUntilIdleForTest();
+
+    finishedSpy.clear();
+    QByteArray utf16Payload;
+    utf16Payload.append( '\xFF' );
+    utf16Payload.append( '\xFE' );
+    const QString text = QStringLiteral( "hello\nworld\n" );
+    for ( const QChar ch : text ) {
+        const auto code = ch.unicode();
+        utf16Payload.append( static_cast<char>( code & 0xFF ) );
+        utf16Payload.append( static_cast<char>( ( code >> 8 ) & 0xFF ) );
+    }
+    REQUIRE( file.write( utf16Payload ) == utf16Payload.size() );
+    REQUIRE( file.flush() );
+    REQUIRE( QMetaObject::invokeMethod( &FileWatcher::getFileWatcher(), "checkWatches",
+                                        Qt::DirectConnection ) );
+    REQUIRE( waitUiState( [ & ] {
+        return finishedSpy.count() > 0 && logData.getFileSize() == utf16Payload.size();
+    } ) );
+
+    CHECK( logData.getNbLine() == 2_lcount );
+    CHECK( logData.getLineString( 0_lnum ) == QStringLiteral( "hello" ) );
+    CHECK( logData.getLineString( 1_lnum ) == QStringLiteral( "world" ) );
+}
+
 #include "logdata_test.moc"

@@ -40,9 +40,9 @@
 #include <sys/resource.h>
 #endif
 
-#include <capturestore.h>
 #include <configuration.h>
 #include <filewatcher.h>
+#include <livestreamfilesink.h>
 #include <highlighterset.h>
 #include <linetypes.h>
 #include <persistentinfo.h>
@@ -152,7 +152,7 @@ namespace {
 // completion can post Qt events, and deferred deletion can enqueue FileWatcher
 // removals. Two quiet passes prevent that chain from spilling into the next test.
 //
-// CaptureStore is deliberately NOT drained here: its cleanup runs on its own
+// LiveStreamFileSink is deliberately NOT drained here: its cleanup runs on its own
 // std::thread set whose shutdown flag has no re-arm path, so it can only be
 // stopped once, at process exit (see shutdownBackgroundWorkers below).
 class ThreadDrainListener : public Catch::TestEventListenerBase {
@@ -194,14 +194,12 @@ class ThreadDrainListener : public Catch::TestEventListenerBase {
         };
 
         for ( int pass = 1;; ++pass ) {
-            if ( !threadPool->waitForDone( remainingTimeMs( "global-qthreadpool", pass ) ) ) {
+            if ( !threadPool->waitForDone( remainingTimeMs( "global-qthreadpool", pass ) ) ) { // lint-allow: test-timing -- ThreadDrainListener teardown timeout contract
                 failDrain( "global-qthreadpool", pass );
             }
 
-            if ( auto* watcher = FileWatcher::existingInstanceForTest();
-                 watcher != nullptr
-                 && !watcher->waitForIdleForTest( remainingTimeMs( "filewatcher", pass ) ) ) {
-                failDrain( "filewatcher", pass );
+            if ( auto* watcher = FileWatcher::existingInstanceForTest(); watcher != nullptr ) {
+                watcher->waitUntilIdleForTest();
             }
 
             QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
@@ -211,7 +209,7 @@ class ThreadDrainListener : public Catch::TestEventListenerBase {
             const auto watcherNotificationsFlushed
                 = watcher != nullptr && watcher->flushPendingNotificationsForTest();
             const auto threadPoolIdle = threadPool->waitForDone( 0 );
-            const auto watcherIdle = watcher == nullptr || watcher->waitForIdleForTest( 0 );
+            const auto watcherIdle = watcher == nullptr || watcher->isIdleForTest();
             quietPasses = threadPoolIdle && watcherIdle && !watcherNotificationsFlushed
                               ? quietPasses + 1
                               : 0;
@@ -309,6 +307,7 @@ int main( int argc, char* argv[] )
     TestRunner runner( argc, argv );
 
     runner.process();
-    CaptureStore::shutdownBackgroundWorkers();
+    klogg::LiveStreamFileSink::shutdownBackgroundWorkers();
+    FileWatcher::shutdownBackgroundWorkers();
     return runner.result();
 }

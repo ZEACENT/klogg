@@ -56,9 +56,9 @@
 
 #include "adblogcatsource.h"
 #include "configuration.h"
+#include "livestreamfilesink.h"
 #include "logdata.h"
 #include "logfiltereddata.h"
-#include "streaminglogdata.h"
 
 #include "crawlerwidget.h"
 #include "infoline.h"
@@ -2367,16 +2367,19 @@ SCENARIO( "Live source search auto-refresh is throttled", "[ui][live]" )
     AdbLogcatSessionData adbSession;
     adbSession.captureId = QUuid::createUuid().toString( QUuid::WithoutBraces );
 
-    // Create CrawlerWidget backed by StreamingLogData (startConnected=false, no real ADB)
+    // Create CrawlerWidget backed by LogData + LiveStreamFileSink (startConnected=false, no real ADB)
     CrawlerWidgetVisitor visitor;
     visitor.crawler.reset( static_cast<CrawlerWidget*>(
         session.openAdbLogcat( adbSession, []() { return new CrawlerWidget(); }, false ) ) );
 
     waitUiState( [ & ]() { return visitor.isLoadingFinished(); } );
 
-    auto* logData = dynamic_cast<StreamingLogData*>( visitor.rawLogData() );
+    auto* logData = dynamic_cast<LogData*>( visitor.rawLogData() );
     REQUIRE( logData != nullptr );
-    REQUIRE( logData->isLiveSource() );
+    auto* adbSource = session.getAdbLogcatSource( visitor.crawler.get() );
+    REQUIRE( adbSource != nullptr );
+    auto liveSink = adbSource->liveSink();
+    REQUIRE( liveSink != nullptr );
 
     // Seed initial data so the search has a meaningful index
     QByteArray seedData;
@@ -2384,7 +2387,7 @@ SCENARIO( "Live source search auto-refresh is throttled", "[ui][live]" )
         seedData.append(
             QStringLiteral( "seed log line %1\n" ).arg( i, 6, 10, QChar( '0' ) ).toUtf8() );
     }
-    logData->appendUtf8( seedData );
+    liveSink->appendUtf8( seedData );
     QTest::qWait( 200 );
 
     // Start a search with auto-refresh
@@ -2412,7 +2415,7 @@ SCENARIO( "Live source search auto-refresh is throttled", "[ui][live]" )
                                   .arg( j )
                                   .toUtf8() );
             }
-            logData->appendUtf8( batch );
+            liveSink->appendUtf8( batch );
             batchCount++;
             QTest::qWait( 5 );
         }
@@ -4641,10 +4644,14 @@ TEST_CASE( "Live crawler match selection is a snapshot and clear retires it",
     REQUIRE( visitor.crawler != nullptr );
     REQUIRE( waitUiState( [ & ] { return visitor.isLoadingFinished(); } ) );
     visitor.crawler->show();
-    auto* const source = dynamic_cast<StreamingLogData*>( visitor.rawLogData() );
+    auto* const source = dynamic_cast<LogData*>( visitor.rawLogData() );
     REQUIRE( source != nullptr );
+    auto* const adbSource = session.getAdbLogcatSource( visitor.crawler.get() );
+    REQUIRE( adbSource != nullptr );
+    auto liveSink = adbSource->liveSink();
+    REQUIRE( liveSink != nullptr );
     SafeQSignalSpy loaded( source, &SearchableLogData::loadingFinished );
-    source->appendUtf8( "ERROR first\ncontext\nERROR second\n" );
+    liveSink->appendUtf8( "ERROR first\ncontext\nERROR second\n" );
     REQUIRE( loaded.safeWait( 5000 ) );
     visitor.replaceSearch( QStringLiteral( "ERROR" ) );
     REQUIRE( waitUiState( [ & ] { return visitor.crawler->canSelectAllMatches(); } ) );
@@ -4667,10 +4674,10 @@ TEST_CASE( "Live crawler match selection is a snapshot and clear retires it",
     REQUIRE( QString{ snapshot }.replace( "\r\n", "\n" ) == QStringLiteral( "ERROR\nERROR" ) );
 
     SafeQSignalSpy appended( source, &SearchableLogData::loadingFinished );
-    source->appendUtf8( "ERROR later\n" );
+    liveSink->appendUtf8( "ERROR later\n" );
     REQUIRE( appended.safeWait( 5000 ) );
     REQUIRE( visitor.filteredViewSelectedText() == snapshot );
-    source->clearCapture();
+    liveSink->clear();
     REQUIRE( visitor.filteredViewSelectedText().isEmpty() );
     REQUIRE_FALSE( visitor.crawler->canSelectAllMatches() );
 }
@@ -5156,4 +5163,221 @@ TEST_CASE( "Inactive CrawlerWidget keeps marks authoritative and defers their pr
     visitor.setPresentationActive( true );
     visitor.flushPresentationCatchUp();
     CHECK( visitor.filteredUpdateCount() == 1 );
+}
+
+TEST_CASE( "Follow mode restores onto both views and propagates to kept filtered panes",
+           "[ui][phase2-follow]" )
+{
+    QTemporaryFile file{ "crawler_phase2_follow_sync_XXXXXX" };
+    REQUIRE( generateDataFiles( file ) );
+
+    auto& config = Configuration::get();
+    const bool prevNative = config.nativeFileWatchEnabled();
+    const bool prevPoll = config.pollingEnabled();
+    struct RestoreWatch {
+        bool native;
+        bool poll;
+        ~RestoreWatch()
+        {
+            Configuration::get().setNativeFileWatchEnabled( native );
+            Configuration::get().setPollingEnabled( poll );
+        }
+    } restoreWatch{ prevNative, prevPoll };
+    config.setNativeFileWatchEnabled( true );
+    config.setPollingEnabled( true );
+
+    Session session;
+    CrawlerWidgetVisitor visitor;
+    visitor.crawler.reset( static_cast<CrawlerWidget*>(
+        session.open( file.fileName(), [] { return new CrawlerWidget(); } ) ) );
+    REQUIRE( waitUiState( [ & ] { return visitor.isLoadingFinished(); } ) );
+
+    // Enable follow via view context restore (doSetViewContext).
+    Q_EMIT visitor.crawler->followSet( true );
+    REQUIRE( visitor.isFollowModeEnabled() );
+    REQUIRE( visitor.isFilteredFollowModeEnabled() );
+    const auto savedContext = visitor.crawler->context();
+
+    // Open a fresh widget and apply the saved view context: both views must restore follow.
+    CrawlerWidgetVisitor restored;
+    restored.crawler.reset( static_cast<CrawlerWidget*>(
+        session.open( file.fileName(), [] { return new CrawlerWidget(); } ) ) );
+    REQUIRE( waitUiState( [ & ] { return restored.isLoadingFinished(); } ) );
+    restored.crawler->setViewContext( savedContext->toString() );
+    CHECK( restored.isFollowModeEnabled() );
+    CHECK( restored.isFilteredFollowModeEnabled() );
+
+    // Create a kept filtered view while follow mode is active: new pane must inherit follow.
+    restored.createAdditionalFilteredView();
+    CHECK( restored.isFilteredFollowModeEnabled() );
+}
+
+TEST_CASE( "Clicking in main view disables follow mode locally and across sibling views",
+           "[ui][phase2-follow]" )
+{
+    QTemporaryFile file{ "crawler_phase2_click_follow_XXXXXX" };
+    REQUIRE( generateDataFiles( file ) );
+
+    Session session;
+    CrawlerWidgetVisitor visitor;
+    visitor.crawler.reset( static_cast<CrawlerWidget*>(
+        session.open( file.fileName(), [] { return new CrawlerWidget(); } ) ) );
+    REQUIRE( waitUiState( [ & ] { return visitor.isLoadingFinished(); } ) );
+    visitor.crawler->resize( 640, 480 );
+    visitor.crawler->show();
+    QCoreApplication::processEvents();
+
+    Q_EMIT visitor.crawler->followSet( true );
+    REQUIRE( visitor.isFollowModeEnabled() );
+    REQUIRE( visitor.isFilteredFollowModeEnabled() );
+
+    // Click inside main view text area (to the right of bullet margin) without MainWindow mux.
+    auto* mainView = visitor.crawler->findChild<LogMainView*>();
+    REQUIRE( mainView != nullptr );
+    const QPoint clickPos{ mainView->viewport()->width() / 2, 10 };
+    QTest::mousePress( mainView->viewport(), Qt::LeftButton, Qt::NoModifier, clickPos );
+    QTest::mouseRelease( mainView->viewport(), Qt::LeftButton, Qt::NoModifier, clickPos );
+    QCoreApplication::processEvents();
+
+    CHECK_FALSE( visitor.isFollowModeEnabled() );
+    CHECK_FALSE( visitor.isFilteredFollowModeEnabled() );
+}
+
+TEST_CASE( "Incremental append preserves explicit search limits and suppresses NEW_DATA in follow mode",
+           "[ui][phase2-follow]" )
+{
+    QTemporaryFile file{ "crawler_phase2_limits_XXXXXX" };
+    REQUIRE( generateDataFiles( file ) );
+
+    Session session;
+    CrawlerWidgetVisitor visitor;
+    visitor.crawler.reset( static_cast<CrawlerWidget*>(
+        session.open( file.fileName(), [] { return new CrawlerWidget(); } ) ) );
+    REQUIRE( waitUiState( [ & ] { return visitor.isLoadingFinished(); } ) );
+
+    // Set explicit search limits and enable follow mode.
+    visitor.setSearchLimitsForTest( 5_lnum, 50_lnum );
+    Q_EMIT visitor.crawler->followSet( true );
+    REQUIRE( visitor.isFollowModeEnabled() );
+
+    QSignalSpy statusSpy{ visitor.crawler.get(), &CrawlerWidget::dataStatusChanged };
+    REQUIRE( statusSpy.isValid() );
+    QSignalSpy loadedSpy{ visitor.crawler.get(), &CrawlerWidget::loadingFinished };
+    REQUIRE( loadedSpy.isValid() );
+
+    // Append new lines on disk and trigger incremental refresh.
+    {
+        QFile appendFile{ file.fileName() };
+        REQUIRE( appendFile.open( QIODevice::WriteOnly | QIODevice::Append ) );
+        REQUIRE( appendFile.write( "appended line 1\nappended line 2\n" ) > 0 );
+        REQUIRE( appendFile.flush() );
+    }
+    REQUIRE( QMetaObject::invokeMethod( &FileWatcher::getFileWatcher(), "checkWatches",
+                                        Qt::DirectConnection ) );
+    REQUIRE( waitUiState( [ & ] {
+        return loadedSpy.count() > 0 && visitor.getLogNbLines().get() == SL_NB_LINES + 2;
+    } ) );
+
+    // Explicit search limits must NOT be clobbered by incremental append.
+    CHECK( visitor.filteredSearchEnd() == 50_lnum );
+
+    // In active follow mode, incremental append must not mark the tab as NEW_DATA.
+    bool sawNewData = false;
+    for ( const auto& args : statusSpy ) {
+        if ( args.at( 0 ).value<DataStatus>() == DataStatus::NEW_DATA ) {
+            sawNewData = true;
+        }
+    }
+    CHECK_FALSE( sawNewData );
+}
+
+TEST_CASE( "Truncation clears all kept filtered views, not only the active pane",
+           "[ui][phase2-follow]" )
+{
+    QTemporaryFile file{ "crawler_phase2_kept_trunc_XXXXXX" };
+    REQUIRE( generateDataFiles( file ) );
+
+    Session session;
+    CrawlerWidgetVisitor visitor;
+    visitor.crawler.reset( static_cast<CrawlerWidget*>(
+        session.open( file.fileName(), [] { return new CrawlerWidget(); } ) ) );
+    REQUIRE( waitUiState( [ & ] { return visitor.isLoadingFinished(); } ) );
+
+    // Run a search on the first filtered pane and mark a line.
+    auto* firstData = visitor.rawFilteredData();
+    REQUIRE( firstData != nullptr );
+    firstData->addMark( 1_lnum );
+    firstData->runSearch( RegularExpressionPattern{ QStringLiteral( "line" ) } );
+    REQUIRE( waitUiState( [ & ] { return firstData->isSearchComplete(); } ) );
+    REQUIRE( firstData->getNbMatches() > 0_lcount );
+    REQUIRE( firstData->getNbMarks() == 1_lcount );
+
+    // Create a second (kept) filtered pane, making the second pane active.
+    visitor.createAdditionalFilteredView();
+    auto* secondData = visitor.rawFilteredData();
+    REQUIRE( secondData != firstData );
+
+    // Truncate file on disk and trigger watcher refresh.
+    FileWatcher::getFileWatcher().waitUntilIdleForTest();
+    {
+        QFile truncFile{ file.fileName() };
+        REQUIRE( truncFile.open( QIODevice::WriteOnly | QIODevice::Truncate ) );
+        REQUIRE( truncFile.flush() );
+    }
+    REQUIRE( QMetaObject::invokeMethod( &FileWatcher::getFileWatcher(), "checkWatches",
+                                        Qt::DirectConnection ) );
+    REQUIRE( waitUiState( [ & ] { return visitor.getLogNbLines() == 0_lcount; } ) );
+
+    // Both the active pane and the inactive kept pane must have cleared marks & matches.
+    CHECK( firstData->getNbMatches() == 0_lcount );
+    CHECK( firstData->getNbMarks() == 0_lcount );
+    CHECK( secondData->getNbMatches() == 0_lcount );
+}
+
+TEST_CASE( "Live log tab reuses LogData with single-file reload and encoding parity",
+           "[ui][phase4-live-parity]" )
+{
+    Session session;
+    AdbLogcatSessionData liveSession;
+    liveSession.captureId = QUuid::createUuid().toString( QUuid::WithoutBraces );
+
+    CrawlerWidgetVisitor visitor;
+    visitor.crawler.reset( static_cast<CrawlerWidget*>(
+        session.openAdbLogcat( liveSession, [] { return new CrawlerWidget(); }, false ) ) );
+    REQUIRE( visitor.crawler != nullptr );
+    REQUIRE( waitUiState( [ & ] { return visitor.isLoadingFinished(); } ) );
+
+    auto* logData = dynamic_cast<LogData*>( visitor.rawLogData() );
+    REQUIRE( logData != nullptr );
+    auto* adbSource = session.getAdbLogcatSource( visitor.crawler.get() );
+    REQUIRE( adbSource != nullptr );
+    auto sink = adbSource->liveSink();
+    REQUIRE( sink != nullptr );
+
+    // Append raw UTF-8 + non-ASCII bytes and verify immediate indexing.
+    SafeQSignalSpy appendedSpy( logData, &SearchableLogData::loadingFinished );
+    sink->appendUtf8( QByteArrayLiteral( "alpha line\ncaf\xC3\xA9 line\n" ) );
+    REQUIRE( appendedSpy.safeWait( 5000 ) );
+    REQUIRE( logData->getNbLine() == 2_lcount );
+    CHECK( logData->getLineString( 0_lnum ) == QStringLiteral( "alpha line" ) );
+    CHECK( logData->getLineString( 1_lnum ) == QString::fromUtf8( "caf\xC3\xA9 line" ) );
+
+    // Single-file parity: explicit encoding switch (ISO-8859-1) + revert to Auto-detect.
+    visitor.crawler->setEncoding( 4 ); // ISO-8859-1
+    CHECK( logData->getLineString( 1_lnum ) != QString::fromUtf8( "caf\xC3\xA9 line" ) );
+    visitor.crawler->setEncoding( std::nullopt ); // Auto-detect
+    CHECK( logData->getLineString( 1_lnum ) == QString::fromUtf8( "caf\xC3\xA9 line" ) );
+
+    // Single-file parity: F5 reload() reindexes the live backing file without losing content.
+    SafeQSignalSpy reloadSpy( logData, &SearchableLogData::loadingFinished );
+    logData->reload();
+    REQUIRE( reloadSpy.safeWait( 5000 ) );
+    REQUIRE( logData->getNbLine() == 2_lcount );
+    CHECK( logData->getLineString( 0_lnum ) == QStringLiteral( "alpha line" ) );
+    CHECK( logData->getLineString( 1_lnum ) == QString::fromUtf8( "caf\xC3\xA9 line" ) );
+
+    // Single-file parity: retire() completes cleanly.
+    auto retired = logData->retire();
+    retired.waitForFinished();
+    CHECK( retired.isFinished() );
 }

@@ -303,7 +303,11 @@ class AnalysisWorkflowNamespaceTest(unittest.TestCase):
         spec.loader.exec_module(cls.quality)
 
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="analysis-namespace-", dir=str(ROOT / "tests/scripts"))
+        # Use /tmp (POSIX-only test class) so temporary fixtures never pollute
+        # tests/scripts/ while parallel lint/contract shards scan that tree,
+        # while still staying under a canonical shell-safe workspace path.
+        temp_base = "/tmp" if pathlib.Path("/tmp").is_dir() else None
+        self.temporary = tempfile.TemporaryDirectory(prefix="analysis-namespace-", dir=temp_base)
         self.addCleanup(self.temporary.cleanup)
         self.root = pathlib.Path(self.temporary.name).resolve()
         # Profile environment rendering deliberately accepts only canonical

@@ -209,6 +209,63 @@ class MaterializeBoostTests(unittest.TestCase):
         self.assertFalse((self.root / "escape").exists())
         self.assertFalse(self.destination.exists())
 
+    def test_headers_only_extracts_boost_headers_and_reuses_verified_cache(self):
+        archive = archive_bytes(
+            extra=(
+                (f"{SOURCE_ROOT}/boost/config.hpp", b"// config\n"),
+                (f"{SOURCE_ROOT}/libs/example/readme.txt", b"ignored doc\n"),
+            )
+        )
+        self.archive.write_bytes(archive)
+        self.manifest.write_text(json.dumps({"schema_version": 1, "assets": {
+            "boost1860": {"url": "https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.bz2",
+                          "sha256": hashlib.sha256(archive).hexdigest()}
+        }}))
+        boost.materialize(
+            self.archive, self.destination, self.manifest,
+            require_prefetched=True, headers_only=True,
+        )
+        self.assertEqual((self.destination / "boost/version.hpp").read_bytes(), VERSION)
+        self.assertEqual((self.destination / "boost/config.hpp").read_bytes(), b"// config\n")
+        self.assertFalse((self.destination / "libs").exists())
+        self.assertTrue((self.destination / boost.RECEIPT_NAME).is_file())
+
+        # Second call with intact archive + matching receipt skips extraction.
+        with mock.patch.object(
+            boost, "_extract_headers_only",
+            side_effect=AssertionError("cached Boost headers should not be re-extracted"),
+        ):
+            boost.materialize(
+                self.archive, self.destination, self.manifest,
+                require_prefetched=True, headers_only=True,
+            )
+
+        # Tampered receipt triggers fresh extraction.
+        (self.destination / boost.RECEIPT_NAME).write_text("{}", encoding="utf-8")
+        with mock.patch.object(
+            boost, "_extract_headers_only", wraps=boost._extract_headers_only
+        ) as extract:
+            boost.materialize(
+                self.archive, self.destination, self.manifest,
+                require_prefetched=True, headers_only=True,
+            )
+        extract.assert_called_once()
+
+    def test_headers_only_still_rejects_traversal_outside_boost_dir(self):
+        bad = archive_bytes(extra=(("../escape", b"payload"),))
+        self.archive.write_bytes(bad)
+        self.manifest.write_text(json.dumps({"schema_version": 1, "assets": {
+            "boost1860": {"url": "https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.bz2",
+                          "sha256": hashlib.sha256(bad).hexdigest()}
+        }}))
+        with self.assertRaises(RuntimeError):
+            boost.materialize(
+                self.archive, self.destination, self.manifest,
+                require_prefetched=True, headers_only=True,
+            )
+        self.assertFalse((self.root / "escape").exists())
+        self.assertFalse(self.destination.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

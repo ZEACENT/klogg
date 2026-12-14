@@ -2,8 +2,8 @@
 
 #include <QJsonDocument>
 
-#include "capturestore.h"
 #include "livelogsession.h"
+#include "livestreamfilesink.h"
 
 namespace {
 
@@ -55,7 +55,7 @@ QString AdbLogcatSessionData::persistedSourceType() const
 
 bool AdbLogcatSessionData::isValid() const
 {
-    return CaptureStore::isValidCaptureId( captureId );
+    return klogg::LiveStreamFileSink::isValidCaptureId( captureId );
 }
 
 QString AdbLogcatSessionData::persistedSourceType( LiveLogSourceType sourceType )

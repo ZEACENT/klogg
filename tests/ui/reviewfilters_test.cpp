@@ -321,7 +321,7 @@ TEST_CASE( "Control filter preparation cannot overwrite human edits or publish c
     }
     SECTION( "disable/reset" ) {
         fixture.adapter.reset();
-        REQUIRE( QThreadPool::globalInstance()->waitForDone( 10000 ) );
+        QThreadPool::globalInstance()->waitForDone();
         QCoreApplication::processEvents();
         QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
         CHECK( fixture.draft().value( "text" ).toString().isEmpty() );
@@ -344,7 +344,7 @@ TEST_CASE( "Filter preparation bounds pending deliveries without publishing reje
     for ( const auto& pending : { first, second } ) {
         fixture.call( "operation.cancel", { { "operation_id", pending.value( "operation_id" ) } } );
     }
-    REQUIRE( QThreadPool::globalInstance()->waitForDone( 10000 ) );
+    QThreadPool::globalInstance()->waitForDone();
     QCoreApplication::processEvents();
     QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
     CHECK( fixture.await( first ).value( "status" ) == "cancelled" );
@@ -363,7 +363,7 @@ TEST_CASE( "Expired filter work cannot publish even without operation polling",
     const auto pending = filterResult( adapter.dispatch( {
         "expiry", "filter.apply", fixture.params( "ERROR" ) } ) );
     clock = 5 * 60000 + 1;
-    REQUIRE( QThreadPool::globalInstance()->waitForDone( 10000 ) );
+    QThreadPool::globalInstance()->waitForDone();
     QCoreApplication::processEvents();
     QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
     CHECK( fixture.draft() == before );

@@ -117,6 +117,7 @@ class OperationQueue {
     explicit OperationQueue( std::function<void()> beforeOperationStart );
 
     void setWorker( std::unique_ptr<LogDataWorker>&& worker );
+    void setWorkerFileName( const QString& fileName );
 
     void interrupt();
     // Stop admission and request interruption without joining the worker. Returns
@@ -124,6 +125,7 @@ class OperationQueue {
     bool beginRetirement();
     void shutdown();
     void waitForWorkerDone();
+    bool isBusy() const;
 
     template <typename Op, typename... Args>
     void enqueueOperation( Args&&... args )

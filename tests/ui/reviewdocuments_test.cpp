@@ -165,7 +165,7 @@ TEST_CASE( "Disabling document control discards unpublished work without joining
     DocumentControlFixture fixture;
     fixture.open( fixture.path );
     fixture.adapter.reset();
-    REQUIRE( QThreadPool::globalInstance()->waitForDone( 10000 ) );
+    QThreadPool::globalInstance()->waitForDone();
     QCoreApplication::processEvents();
     QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
     CHECK( fixture.window.inventorySnapshot().tabs.empty() );
@@ -185,7 +185,7 @@ TEST_CASE( "Expired document work cannot publish after its worker finishes",
         { "operation_id", pending.value( "operation_id" ) } } } );
     REQUIRE( std::holds_alternative<klogg::control::RpcError>( expired ) );
     CHECK( std::get<klogg::control::RpcError>( expired ).data.toObject().value( "code" ) == "OPERATION_NOT_FOUND" );
-    REQUIRE( QThreadPool::globalInstance()->waitForDone( 10000 ) );
+    QThreadPool::globalInstance()->waitForDone();
     QCoreApplication::processEvents();
     QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
     CHECK( fixture.window.inventorySnapshot().tabs.empty() );

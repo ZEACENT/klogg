@@ -147,7 +147,7 @@ void kloggUncaughtNSExceptionHandler( NSException* exception )
 
 #include "adblogcatsource.h"
 #include "configuration.h"
-#include "capturestore.h"
+#include "livestreamfilesink.h"
 #include "logger.h"
 
 #include <QJsonDocument>
@@ -314,7 +314,8 @@ int main( int argc, char* argv[] )
               || ( !parameters.new_session
                    && ( previousRunCrashed
                         || ( parameters.filenames.empty() && config.loadLastSession() ) ) );
-        CaptureStore::cleanupUnusedCapturesAsync( retainedAdbCaptureIds( sessionInfo ) );
+        klogg::LiveStreamFileSink::cleanupUnusedCapturesAsync(
+            retainedAdbCaptureIds( sessionInfo ) );
 
         // Apply theme based on theme mode
         StyleManager::applyStyle( config.style() );
@@ -354,6 +355,6 @@ int main( int argc, char* argv[] )
         sessionInfo.save();
     }
 
-    CaptureStore::shutdownBackgroundWorkers();
+    klogg::LiveStreamFileSink::shutdownBackgroundWorkers();
     return exitCode;
 }

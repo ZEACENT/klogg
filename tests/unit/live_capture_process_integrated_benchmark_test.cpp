@@ -433,8 +433,8 @@ TEST_CASE( "Process and integrated arms consume the identical fixture through th
                  == integrated.segmentTransitions.at( index ).nextSegment );
     }
 
-    // runSyntheticArm must destroy/delete its StreamingLogData-owned
-    // CaptureStore artifacts before returning. The caller-owned root remains.
+    // runSyntheticArm must destroy/delete its LiveStreamFileSink-owned
+    // capture artifacts before returning. The caller-owned root remains.
     REQUIRE( std::filesystem::is_empty( processRoot.path() ) );
     REQUIRE( std::filesystem::is_empty( integratedRoot.path() ) );
 

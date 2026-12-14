@@ -20,7 +20,7 @@
 #include <QObject>
 #include <QString>
 
-#include "streaminglogdata.h"
+#include "livestreamfilesink.h"
 
 class QTimer;
 
@@ -68,8 +68,8 @@ private:
     friend class LiveLogExportService;
     friend struct LiveLogExportServiceTestAccess;
 
-    LiveLogExportJob( std::shared_ptr<StreamingLogData> data,
-                      StreamingLogData::OutputExportCandidate candidate,
+    LiveLogExportJob( std::shared_ptr<klogg::LiveStreamFileSink> data,
+                      klogg::LiveStreamFileSink::ExportCandidate candidate,
                       QString outputPath, std::function<void()> beforeSnapshotWrite,
                       std::function<void()> beforePublication,
                       std::function<void()> afterPublish );
@@ -80,8 +80,8 @@ private:
     void complete( LiveLogExportResult result );
     void cancelCandidate();
     bool invokeOnDataThread( const std::function<void()>& operation );
-    StreamingLogData::OutputExportTail takeCandidateTail();
-    static LiveLogExportResult mapFailure( StreamingLogData::OutputExportFailure failure );
+    klogg::LiveStreamFileSink::ExportTail takeCandidateTail();
+    static LiveLogExportResult mapFailure( klogg::LiveStreamFileSink::ExportFailure failure );
 
     enum class PublicationDecision : std::uint8_t {
         Writing,
@@ -89,8 +89,8 @@ private:
         Publishing,
     };
 
-    std::shared_ptr<StreamingLogData> data_;
-    StreamingLogData::OutputExportCandidate candidate_;
+    std::shared_ptr<klogg::LiveStreamFileSink> data_;
+    klogg::LiveStreamFileSink::ExportCandidate candidate_;
     QString outputPath_;
     std::thread worker_;
     std::function<void()> beforeSnapshotWrite_;
@@ -105,6 +105,7 @@ private:
     QTimer* progressTimer_ = nullptr;
     struct OwnerCall;
     std::mutex ownerCallsMutex_;
+    std::condition_variable ownerCallsCv_;
     std::deque<std::shared_ptr<OwnerCall>> ownerCalls_;
     mutable std::mutex stateMutex_;
     std::condition_variable finishedCondition_;
@@ -115,7 +116,7 @@ private:
 
 class LiveLogExportService final {
 public:
-    explicit LiveLogExportService( std::shared_ptr<StreamingLogData> data );
+    explicit LiveLogExportService( std::shared_ptr<klogg::LiveStreamFileSink> data );
     ~LiveLogExportService();
 
     std::shared_ptr<LiveLogExportJob>
@@ -126,7 +127,7 @@ public:
 
 private:
     friend struct LiveLogExportServiceTestAccess;
-    std::shared_ptr<StreamingLogData> data_;
+    std::shared_ptr<klogg::LiveStreamFileSink> data_;
     mutable std::mutex mutex_;
     std::shared_ptr<LiveLogExportJob> activeJob_;
     std::function<void()> beforeSnapshotWriteForTesting_;
