@@ -2804,7 +2804,7 @@ class ConsolidatedReleasePublicationContractTest(unittest.TestCase):
             upload_start = workflow.rfind("\n      - ", 0, name_position)
             upload_end = workflow.find("\n      - ", name_position)
             upload = workflow[upload_start : upload_end if upload_end >= 0 else len(workflow)]
-            self.assertRegex(upload, r"^\n      - uses: (?:actions/upload-artifact@|\./\.github/actions/upload-release-artifact\n)")
+            self.assertRegex(upload, r"^\n      - (?:&[A-Za-z0-9_]+\n        )?uses: (?:actions/upload-artifact@|\./\.github/actions/upload-release-artifact\n)")
             self.assertIn("github.event_name == 'push'", upload)
             self.assertIn("inputs.qualification-mode == 'release'", upload)
             self.assertIn("compression-level: 0", upload)
@@ -2825,7 +2825,7 @@ class ConsolidatedReleasePublicationContractTest(unittest.TestCase):
                 upload_start = job.rfind("\n      - ", 0, name_position)
                 upload_end = job.find("\n      - ", name_position)
                 upload = job[upload_start : upload_end if upload_end >= 0 else len(job)]
-                self.assertRegex(upload, r"^\n      - uses: (?:actions/upload-artifact@|\./\.github/actions/upload-release-artifact\n)")
+                self.assertRegex(upload, r"^\n      - (?:&[A-Za-z0-9_]+\n        )?uses: (?:actions/upload-artifact@|\./\.github/actions/upload-release-artifact\n)")
                 self.assertIn("github.event_name == 'push'", upload)
                 self.assertIn("inputs.qualification-mode == 'release'", upload)
                 self.assertIn("retention-days: 7", upload)

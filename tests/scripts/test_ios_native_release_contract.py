@@ -67,26 +67,27 @@ IOS_ARCHIVE_ROOT = "${{ github.workspace }}/ios-native-sources"
 IOS_STARTUP_COMMAND = (
     'python3 "${{ github.workspace }}/tests/scripts/test_libimobiledevice_ostrace_startup.py"'
 )
-IOS_NATIVE_JOBS = (
-    "BuildIosNativeX64",
-    "BuildIosNativeArm64",
-)
+IOS_NATIVE_JOB_GUARDS = {
+    "BuildIosNativeX64": (
+        "${{ ((github.event_name != 'workflow_dispatch' || "
+        "(inputs.environment-mode == 'off' && inputs.dependency-mode == 'off')) || "
+        "(github.event_name == 'workflow_dispatch' && "
+        "(inputs.dependency-mode == 'qualify' || inputs.dependency-mode == 'publish'))) "
+        "&& !contains(github.event.head_commit.message, '[skip ci]') }}"
+    ),
+    "BuildNativeMacArm64": CI_MODULE.CI_BUILD_NATIVE_ONLY_IF,
+    "MacArmPackages": CI_MODULE.CI_BUILD_ORDINARY_IF,
+}
 
 # Native jobs run on ordinary events and isolated dependency dispatches, but
 # never become environment producer work or replace the ordinary application gate.
-NATIVE_JOB_GUARD = (
-    "${{ ((github.event_name != 'workflow_dispatch' || "
-    "(inputs.environment-mode == 'off' && inputs.dependency-mode == 'off')) || "
-    "(github.event_name == 'workflow_dispatch' && "
-    "(inputs.dependency-mode == 'qualify' || inputs.dependency-mode == 'publish'))) "
-    "&& !contains(github.event.head_commit.message, '[skip ci]') }}"
-)
+NATIVE_JOB_GUARD = IOS_NATIVE_JOB_GUARDS["BuildIosNativeX64"]
 
 
 def ios_startup_ci_issues(text: str) -> list[str]:
-    """Require the small, unconditional C gate in both native source consumers.
+    """Require the small, unconditional C gate in all iOS native source consumers.
 
-    Deliberately accept only the existing job condition and shared-step shape:
+    Deliberately accept only the existing job conditions and resolved steps:
     unknown conditions must not silently narrow event coverage. Concrete-leg
     identity is enforced by the workflow-shape contract, not duplicated here.
     Shell bodies are checked as complete commands, not script-name substrings.
@@ -97,27 +98,23 @@ def ios_startup_ci_issues(text: str) -> list[str]:
         return ["malformed workflow triggers/jobs"]
     if not {"pull_request", "push", "workflow_dispatch"} <= triggers.keys():
         return ["missing native CI event coverage"]
+    try:
+        resolved_steps = CI_MODULE.workflow_job_steps(text)
+    except ValueError as error:
+        return [str(error)]
     issues = []
-    for name in IOS_NATIVE_JOBS:
+    for name, expected_guard in IOS_NATIVE_JOB_GUARDS.items():
         job = jobs.get(name, (None, []))[1]
         direct = CI_MODULE.workflow_mapping_block(job, name, 2)
         if direct is None:
             issues.append(f"{name}: missing or malformed native job")
             continue
         if (
-            direct.get("if", (None,))[0] != NATIVE_JOB_GUARD
+            direct.get("if", (None,))[0] != expected_guard
             or "continue-on-error" in direct
         ):
             issues.append(f"{name}: native event gate changed")
-        steps_value = direct.get("steps", (None,))[0]
-        if name == "BuildIosNativeArm64":
-            if steps_value != "*ios_native_steps":
-                issues.append(f"{name}: must inherit the checked native steps")
-                continue
-            job = jobs.get("BuildIosNativeX64", (None, []))[1]
-        elif steps_value != "&ios_native_steps":
-            issues.append(f"{name}: missing native steps anchor")
-        steps = CI_MODULE.workflow_step_blocks(job)
+        steps = resolved_steps.get(name, [])
         parsed = [CI_MODULE.workflow_step_fields(step) for step in steps]
         matches = [i for i, (fields, _) in enumerate(parsed)
                    if fields.get("name") == IOS_STARTUP_STEP]
@@ -279,14 +276,16 @@ def cpm_packages(path: pathlib.Path) -> dict[str, list[str]]:
 
 class IosStartupCiContractTest(unittest.TestCase):
     download = (
-        "      - uses: actions/download-artifact@"
+        "      - &ios_download_source_cache\n"
+        "        uses: actions/download-artifact@"
         + CI_MODULE.REVIEWED_ACTION_REVISIONS["actions/download-artifact"]
         + "\n        with:\n"
         "          name: ios-native-source-cache\n"
         "          path: ${{ github.workspace }}/ios-native-sources\n"
     )
     startup = (
-        f"      - name: {IOS_STARTUP_STEP}\n"
+        "      - &ios_execute_pinned_os_trace_startup_c_contract\n"
+        f"        name: {IOS_STARTUP_STEP}\n"
         "        shell: bash\n"
         "        env:\n"
         "          KLOGG_IOS_NATIVE_ARCHIVE_ROOT: ${{ github.workspace }}/ios-native-sources\n"
@@ -302,12 +301,20 @@ class IosStartupCiContractTest(unittest.TestCase):
             "  BuildIosNativeX64:\n"
             f'    if: {NATIVE_JOB_GUARD}\n'
             "    runs-on: macos-26-intel\n"
-            "    steps: &ios_native_steps\n"
+            "    steps:\n"
             + (self.download + self.startup if steps is None else steps)
-            + "  BuildIosNativeArm64:\n"
-            f'    if: {NATIVE_JOB_GUARD}\n'
+            + "  BuildNativeMacArm64:\n"
+            f'    if: {CI_MODULE.CI_BUILD_NATIVE_ONLY_IF}\n'
             "    runs-on: macos-26\n"
-            "    steps: *ios_native_steps\n"
+            "    steps:\n"
+            "      - *ios_download_source_cache\n"
+            "      - *ios_execute_pinned_os_trace_startup_c_contract\n"
+            + "  MacArmPackages:\n"
+            f'    if: {CI_MODULE.CI_BUILD_ORDINARY_IF}\n'
+            "    runs-on: macos-26\n"
+            "    steps:\n"
+            "      - *ios_download_source_cache\n"
+            "      - *ios_execute_pinned_os_trace_startup_c_contract\n"
         )
 
     def test_real_workflow_requires_actual_c_after_download_on_both_native_legs(self):
@@ -332,7 +339,12 @@ class IosStartupCiContractTest(unittest.TestCase):
             "missing": self.download,
             "before-download": self.startup + self.download,
             "after-other-step": self.download + "      - run: true\n" + self.startup,
-            "duplicated": self.download + self.startup + self.startup,
+            "duplicated": self.download + self.startup + self.startup.replace(
+                "      - &ios_execute_pinned_os_trace_startup_c_contract\n        name:",
+                "      - name:",
+                1,
+            ),
+            "duplicated-anchor": self.download + self.startup + self.startup,
             "step-if": self.download + self.startup.replace("        shell:", "        if: false\n        shell:"),
             "continue": self.download + self.startup.replace("        shell:", "        continue-on-error: true\n        shell:"),
             "secret-gate": self.download + self.startup.replace("        shell:", "        if: ${{ env.RELEASE_SECRET != '' }}\n        shell:"),
@@ -358,7 +370,9 @@ class IosStartupCiContractTest(unittest.TestCase):
             "duplicate-root": good.replace("        run: |", "          KLOGG_IOS_NATIVE_ARCHIVE_ROOT: /missing\n        run: |"),
             "malformed-env": good.replace("        env:", "        env: ["),
             "malformed-jobs": good.replace("jobs:", "jobs: ["),
-            "unknown-alias": good.replace("*ios_native_steps", "*missing"),
+            "unknown-alias": good.replace("*ios_execute_pinned_os_trace_startup_c_contract", "*missing", 1),
+            "missing-arm64-native-step": good.replace("      - *ios_execute_pinned_os_trace_startup_c_contract\n", "", 1),
+            "missing-mac-arm-package-step": good[:good.rfind("      - *ios_execute_pinned_os_trace_startup_c_contract\n")],
             "unknown-condition": good.replace("!contains(github.event.head_commit.message, '[skip ci]')", "fromJSON(inputs.native)"),
             "job-soft-failure": good.replace(
                 "    runs-on: macos-26-intel\n",
@@ -415,8 +429,9 @@ class IosStartupCiContractTest(unittest.TestCase):
                     if mode:
                         guard += f" && inputs.qualification-mode == '{mode}'"
                     guard += " }}\n"
-                    marker = f"      - name: {IOS_STARTUP_STEP}\n"
+                    marker = f"        name: {IOS_STARTUP_STEP}\n"
                     narrowed = fixture.replace(marker, marker + guard, 1)
+                    self.assertNotEqual(narrowed, fixture)
                     self.assertTrue(ios_startup_ci_issues(narrowed))
 
 
@@ -2419,8 +2434,17 @@ for name in ("../victim", "..\\\\victim", "/tmp/victim", "patches/../../victim")
         self.assertIn("/Applications/Xcode_26.6.app/Contents/Developer", select)
         self.assertIn("17F113", select)
         self.assertIn("$GITHUB_ENV", select)
-        arm = CI_MODULE.workflow_job_blocks(workflow)["BuildIosNativeArm64"]
-        self.assertTrue(any("steps: *ios_native_steps" in line for line in arm))
+        self.assertNotIn("BuildIosNativeArm64", jobs)
+        shared_ios = jobs["BuildIosNativeX64"][1:]
+        for arm_job in ("BuildNativeMacArm64", "MacArmPackages"):
+            arm_steps = jobs[arm_job]
+            self.assertTrue(
+                any(
+                    arm_steps[index : index + len(shared_ios)] == shared_ios
+                    for index in range(len(arm_steps) - len(shared_ios) + 1)
+                ),
+                f"{arm_job} must compose the exact shared iOS producer steps",
+            )
 
     def test_ios_native_host_tools_use_cached_hash_pinned_installer_without_homebrew(self):
         workflow = required_text(CI_BUILD_WORKFLOW)
@@ -2473,15 +2497,17 @@ for name in ("../victim", "..\\\\victim", "/tmp/victim", "patches/../../victim")
         workflow = required_text(CI_BUILD_WORKFLOW)
         blocks = CI_MODULE.workflow_job_blocks(workflow)
         self.assertTrue(
-            {"BuildIosNativeX64", "BuildIosNativeArm64"} <= set(blocks),
+            {"BuildIosNativeX64", "BuildNativeMacArm64", "MacArmPackages"} <= set(blocks),
             sorted(blocks),
         )
+        self.assertNotIn("BuildIosNativeArm64", blocks)
         needs = CI_MODULE.workflow_job_needs(workflow)
-        # Stage macOS package jobs behind their architecture's native producers
-        # so peak macOS runner demand stays within GitHub's 5-job cap while
-        # keeping authenticated same-run artifact ID binding intact.
+        # Stage macOS Intel packaging behind its x86_64 producer, while arm64 folds
+        # native production into MacArmPackages (ordinary) and BuildNativeMacArm64
+        # (dependency mode) so peak macOS runner demand stays within GitHub's cap.
         self.assertIn("BuildIosNativeX64", needs.get("MacPackages", set()))
-        self.assertIn("BuildIosNativeArm64", needs.get("MacArmPackages", set()))
+        self.assertIn("PrefetchIosNativeSources", needs.get("MacArmPackages", set()))
+        self.assertIn("PrefetchIosNativeSources", needs.get("BuildNativeMacArm64", set()))
         for token in (
             "prefetch_ios_native_sources.py",
             "build_ios_native_stack.py",
@@ -2506,7 +2532,8 @@ for name in ("../victim", "..\\\\victim", "/tmp/victim", "patches/../../victim")
                 "x86_64",
                 "ios-native-x86_64",
             ),
-            ("BuildIosNativeArm64", "macos-26", "arm64", "ios-native-arm64"),
+            ("BuildNativeMacArm64", "macos-26", "arm64", "ios-native-arm64"),
+            ("MacArmPackages", "macos-26", "arm64", "ios-native-arm64"),
         ):
             with self.subTest(job=job):
                 job_block = blocks[job]

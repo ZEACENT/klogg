@@ -72,7 +72,7 @@ class NativeCacheActionTest(unittest.TestCase):
                     "(github.event_name != 'workflow_dispatch' || "
                     "(inputs.environment-mode == 'off' && inputs.dependency-mode == 'off')) }}")
         for job in ("BuildAdbLinuxX64", "BuildAdbLinuxArm64", "BuildAdbWindowsX64",
-                    "BuildAdbMacX64", "BuildAdbMacArm64"):
+                    "BuildAdbMacX64", "BuildNativeMacArm64", "MacArmPackages"):
             with self.subTest(job=job):
                 action = next(children["with"] for fields, children in
                               (quality.workflow_step_fields(step) for step in jobs[job])
@@ -81,7 +81,7 @@ class NativeCacheActionTest(unittest.TestCase):
 
     def assert_ios_cache_contract(self, text):
         jobs = quality.workflow_job_steps(text)
-        for job in ("BuildIosNativeX64", "BuildIosNativeArm64"):
+        for job in ("BuildIosNativeX64", "BuildNativeMacArm64", "MacArmPackages"):
             steps = [quality.workflow_step_fields(step) for step in jobs[job]]
             fields = {field["id"]: (field, children) for field, children in steps if field.get("id")}
             names = [field.get("name") for field, _ in steps]

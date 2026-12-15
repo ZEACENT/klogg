@@ -14,6 +14,11 @@ import time
 
 
 POLL_SECONDS = 30
+# Producer marker for artifacts built earlier in the job running the rendezvous.
+# Capacity-constrained macOS arm64 runners build ADB + iOS + package in one job.
+CURRENT_JOB = "(current job)"
+IN_JOB_ARTIFACT_ENV = {"adb-helper-": "KLOGG_IN_JOB_ADB_ARTIFACT_ID",
+                       "ios-native-": "KLOGG_IN_JOB_IOS_ARTIFACT_ID"}
 
 
 def identity(environment=None):
@@ -61,12 +66,55 @@ def positive_id(value):
     return type(value) is int and value > 0
 
 
-def evaluate(expected, run, jobs, artifacts, producers):
+def current_job_artifacts(expected, jobs, artifacts, artifact_names, in_job, runner_name):
+    """Bind exact in-job upload IDs to the running job on this runner.
+
+    The step outputs name the uploads; the API listing proves they belong to this
+    run and were created after the current (in-progress) execution started.
+    """
+    if not isinstance(runner_name, str) or not runner_name:
+        raise ValueError("current runner name is required for in-job native producers")
+    current = [job for job in jobs
+               if job.get("runner_name") == runner_name and job.get("status") == "in_progress"]
+    if len(current) != 1:
+        raise ValueError("current native producer job is not uniquely identified")
+    job = current[0]
+    if (job.get("run_id") != expected["run_id"] or job.get("head_sha") != expected["head_sha"]
+            or not positive_id(job.get("id")) or job.get("run_attempt") != expected["run_attempt"]
+            or not isinstance(job.get("name"), str) or not job["name"]):
+        raise ValueError("current native producer identity mismatch")
+    start = timestamp(job.get("started_at"))
+    ready = {}
+    for artifact_name in artifact_names:
+        identifier = (in_job or {}).get(artifact_name)
+        if not positive_id(identifier):
+            raise ValueError("missing in-job native artifact ID: " + artifact_name)
+        matches = [artifact for artifact in artifacts if artifact.get("id") == identifier]
+        if len(matches) != 1:
+            return None
+        artifact = matches[0]
+        ancestry = artifact.get("workflow_run")
+        if (artifact.get("name") != artifact_name or not isinstance(ancestry, dict)
+                or ancestry.get("id") != expected["run_id"]
+                or ancestry.get("head_sha") != expected["head_sha"]):
+            raise ValueError("in-job native artifact identity mismatch: " + artifact_name)
+        if timestamp(artifact.get("created_at")) < start:
+            raise ValueError("in-job native artifact predates the current job: " + artifact_name)
+        if artifact.get("expired") is not False:
+            raise ValueError("native artifact expiry mismatch: " + artifact_name)
+        ready[artifact_name] = {"artifact_id": identifier, "producer_id": job["id"],
+                                "producer_attempt": expected["run_attempt"],
+                                "producer_name": job["name"], "in_job": True}
+    return ready
+
+
+def evaluate(expected, run, jobs, artifacts, producers, *, in_job=None, runner_name=None):
     """Return artifact IDs only after the latest producer execution succeeded.
 
     A partial rerun can reuse an older successful job. A newer failed or pending
     execution always supersedes it. Artifact timestamps bind an upload to that
     execution because the artifacts API does not expose an uploading job ID.
+    Artifacts produced by CURRENT_JOB are bound by their exact upload IDs instead.
     """
     check_run(expected, run)
     if not isinstance(jobs, list) or not isinstance(artifacts, list):
@@ -76,6 +124,13 @@ def evaluate(expected, run, jobs, artifacts, producers):
     ready = {}
     waiting = False
     for name, artifact_names in producers.items():
+        if name == CURRENT_JOB:
+            own = current_job_artifacts(expected, jobs, artifacts, artifact_names, in_job, runner_name)
+            if own is None:
+                waiting = True
+            else:
+                ready.update(own)
+            continue
         candidates = [job for job in jobs if job.get("name") == name]
         if not candidates:
             waiting = True
@@ -136,6 +191,10 @@ def profile(platform, architecture):
         raise ValueError("unsupported native overlap platform/architecture")
     artifacts.update({"adb-helper-" + target: "Source-built ADB helper " + target,
                       "adb-helper-package-support": "Build ADB helper legal assets"})
+    if platform == "macOS" and architecture == "arm64":
+        # One macos-26 allocation (MacArmPackages) builds both arm64 producers.
+        for name in ("adb-helper-" + target, "ios-native-" + architecture):
+            artifacts[name] = CURRENT_JOB
     return {"platform": platform, "architecture": architecture, "target": target,
             "gates": gates, "artifacts": artifacts}
 
@@ -150,7 +209,10 @@ def validate_receipt(receipt, expected, architecture, *, platform="macOS"):
         raise ValueError("native rendezvous receipt artifact names mismatch")
     for name, producer in names.items():
         item = artifacts[name]
-        if (not isinstance(item, dict) or item.get("producer_name") != producer
+        in_job = producer == CURRENT_JOB
+        if (not isinstance(item, dict) or item.get("in_job", False) is not in_job
+                or not isinstance(item.get("producer_name"), str) or not item["producer_name"]
+                or (not in_job and item.get("producer_name") != producer)
                 or not positive_id(item.get("artifact_id")) or not positive_id(item.get("producer_id"))
                 or not positive_id(item.get("producer_attempt"))
                 or item["producer_attempt"] > expected["run_attempt"]):
@@ -178,7 +240,8 @@ def github_api(path):
     return pages[0]
 
 
-def wait(expected, producers, *, api=github_api, timeout=1800, clock=time.monotonic, sleep=time.sleep):
+def wait(expected, producers, *, api=github_api, timeout=1800, clock=time.monotonic, sleep=time.sleep,
+         in_job=None, runner_name=None):
     if not 1 <= timeout <= 3600:
         raise ValueError("native rendezvous timeout must be 1..3600 seconds")
     prefix = f"repos/{expected['repository']}/actions/runs/{expected['run_id']}"
@@ -192,7 +255,8 @@ def wait(expected, producers, *, api=github_api, timeout=1800, clock=time.monoto
             # attempt grows with reruns and can repeatedly fail server-side.
             jobs = api(prefix + f"/attempts/{expected['run_attempt']}/jobs?per_page=100")["jobs"]
             artifacts = api(prefix + "/artifacts?per_page=100")["artifacts"]
-            ready = evaluate(expected, run, jobs, artifacts, producers)
+            ready = evaluate(expected, run, jobs, artifacts, producers,
+                             in_job=in_job, runner_name=runner_name)
             if ready is not None:
                 # Reject a newly started attempt between job and artifact snapshots.
                 check_run(expected, api(prefix))
@@ -218,8 +282,18 @@ def main(argv=None):
         expected = identity()
         contract = profile(args.platform, args.architecture)
         target = contract["target"]
-        producers = {producer: [name] for name, producer in contract["artifacts"].items()}
-        ready = wait(expected, producers, timeout=args.timeout)
+        producers = {}
+        for name, producer in contract["artifacts"].items():
+            producers.setdefault(producer, []).append(name)
+        in_job = {}
+        for name in producers.get(CURRENT_JOB, []):
+            variable = next(value for prefix, value in IN_JOB_ARTIFACT_ENV.items() if name.startswith(prefix))
+            raw = os.environ.get(variable, "")
+            if not re.fullmatch(r"[1-9][0-9]*", raw):
+                raise ValueError(f"{variable} must name the exact in-job upload")
+            in_job[name] = int(raw)
+        ready = wait(expected, producers, timeout=args.timeout, in_job=in_job,
+                     runner_name=os.environ.get("RUNNER_NAME"))
         receipt = {"schema_version": 1, "identity": expected, "artifacts": ready}
         args.receipt.parent.mkdir(parents=True, exist_ok=True)
         with args.receipt.open("x", encoding="utf-8") as stream:

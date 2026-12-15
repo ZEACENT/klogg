@@ -246,7 +246,7 @@ jobs:
 
   DependencyGate:
     name: "Native dependency qualification gate"
-    needs: [DependencyModePreflight, BuildAdbHelperLegalAssets, BuildAdbLinuxX64, BuildAdbLinuxArm64, BuildAdbWindowsX64, BuildAdbMacX64, BuildAdbMacArm64, BuildIosNativeX64, BuildIosNativeArm64]
+    needs: [DependencyModePreflight, BuildAdbHelperLegalAssets, BuildAdbLinuxX64, BuildAdbLinuxArm64, BuildAdbWindowsX64, BuildAdbMacX64, BuildIosNativeX64, BuildNativeMacArm64]
     if: ${{ github.event_name == 'workflow_dispatch' && (inputs.dependency-mode == 'qualify' || inputs.dependency-mode == 'publish') }}
     permissions:
       contents: read
@@ -689,11 +689,13 @@ jobs:
       KLOGG_ADB_HELPER_TARGET: linux-x86_64
       KLOGG_ADB_CONTAINER_IMAGE: quay.io/pypa/manylinux2014_x86_64@sha256:95440e0e72dd3a81dc8d2cf59a84d57af661456620f5bc821ff92048d0e54ff9
     steps: &adb_helper_steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &adb_checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Select native Windows Python for dependency contracts
+      - &adb_select_windows_contract_python
+        name: Select native Windows Python for dependency contracts
         id: windows-contract-python
         if: ${{ env.KLOGG_ADB_HELPER_TARGET == 'windows-x86_64' }}
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -702,7 +704,8 @@ jobs:
           architecture: x64
           update-environment: false
 
-      - name: Run native Windows dependency filesystem contracts
+      - &adb_run_native_windows_dependency_filesystem_contracts
+        name: Run native Windows dependency filesystem contracts
         if: ${{ env.KLOGG_ADB_HELPER_TARGET == 'windows-x86_64' }}
         shell: pwsh
         working-directory: tests/scripts
@@ -720,7 +723,8 @@ jobs:
           & $env:KLOGG_NATIVE_PYTHON -c $source
           exit $LASTEXITCODE
 
-      - name: Select verified Xcode 26.6
+      - &adb_select_verified_xcode_26_6
+        name: Select verified Xcode 26.6
         if: ${{ startsWith(env.KLOGG_ADB_HELPER_TARGET, 'macos-') }}
         shell: bash
         run: |
@@ -734,20 +738,23 @@ jobs:
           fi
           printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
-      - name: Install locked native CMake toolchain
+      - &adb_install_locked_native_cmake_toolchain
+        name: Install locked native CMake toolchain
         if: ${{ !startsWith(env.KLOGG_ADB_HELPER_TARGET, 'linux-') }}
         uses: lukka/get-cmake@fffaaafeea488556c2c12dad60690008bc1caacb
         with:
           cmakeVersion: 3.31.6
           ninjaVersion: 1.12.1
 
-      - name: Prepare MSVC for source-built AdbWinApi DLLs
+      - &adb_prepare_msvc_for_source_built_adbwinapi_dlls
+        name: Prepare MSVC for source-built AdbWinApi DLLs
         if: ${{ env.KLOGG_ADB_HELPER_TARGET == 'windows-x86_64' }}
         uses: ./.github/actions/setup-msvc
         with:
           arch: x64
 
-      - name: Prepare pinned MinGW compiler for the MSYS2 source patch series
+      - &adb_prepare_pinned_mingw_compiler
+        name: Prepare pinned MinGW compiler for the MSYS2 source patch series
         if: ${{ env.KLOGG_ADB_HELPER_TARGET == 'windows-x86_64' }}
         uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
         with:
@@ -757,17 +764,20 @@ jobs:
           install: >-
             mingw-w64-ucrt-x86_64-pkgconf
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - &adb_download_source_cache
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: adb-helper-source-cache
           path: ${{ runner.temp }}/adb-helper-prefetch
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - &adb_download_package_core
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: adb-helper-package-core
           path: ${{ runner.temp }}/adb-helper-package-core
 
-      - name: Extract verified source cache while disconnected
+      - &adb_extract_verified_source_cache_while_disconnected
+        name: Extract verified source cache while disconnected
         shell: bash
         run: |
           set -euo pipefail
@@ -778,7 +788,8 @@ jobs:
             --extract-root "$RUNNER_TEMP/adb-helper-sources" \
             --offline
 
-      - name: Install hash-locked MinGW compiler closure offline
+      - &adb_install_hash_locked_mingw_compiler_closure_offline
+        name: Install hash-locked MinGW compiler closure offline
         if: ${{ env.KLOGG_ADB_HELPER_TARGET == 'windows-x86_64' }}
         shell: msys2 {0}
         run: |
@@ -802,7 +813,8 @@ jobs:
                   )
           PY
 
-      - name: Build and verify native ADB helper
+      - &adb_build_and_verify_native_adb_helper
+        name: Build and verify native ADB helper
         uses: ./.github/actions/build-adb-helper
         with:
           target: ${{ env.KLOGG_ADB_HELPER_TARGET }}
@@ -814,7 +826,8 @@ jobs:
           container-image: ${{ env.KLOGG_ADB_CONTAINER_IMAGE }}
           object-cache-enabled: ${{ startsWith(env.KLOGG_ADB_HELPER_TARGET, 'macos-') && (github.event_name != 'workflow_dispatch' || (inputs.environment-mode == 'off' && inputs.dependency-mode == 'off')) }}
 
-      - name: Package ADB helper without losing file modes
+      - &adb_package_adb_helper_without_losing_file_modes
+        name: Package ADB helper without losing file modes
         shell: bash
         run: |
           set -euo pipefail
@@ -826,26 +839,30 @@ jobs:
           fi
           tar -czf "$archive" -C "$artifact_root" .
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - &adb_upload_full_adb_helper
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         id: upload_full
         with:
           name: adb-helper-${{ env.KLOGG_ADB_HELPER_TARGET }}
           path: ${{ runner.temp }}/adb-helper-${{ env.KLOGG_ADB_HELPER_TARGET }}.tar.gz
           if-no-files-found: error
 
-      - name: Attest target-bound ADB helper build provenance
+      - &adb_attest_target_bound_adb_helper_build_provenance
+        name: Attest target-bound ADB helper build provenance
         if: ${{ github.event_name != 'pull_request' }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/adb-helper-artifact/SHA256SUMS
 
-      - name: Attest exact full native tar provenance
+      - &adb_attest_exact_full_native_tar_provenance
+        name: Attest exact full native tar provenance
         if: ${{ github.event_name != 'pull_request' }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/adb-helper-${{ env.KLOGG_ADB_HELPER_TARGET }}.tar.gz
 
-      - name: Produce offline native-core candidate
+      - &adb_produce_offline_native_core_candidate
+        name: Produce offline native-core candidate
         id: candidate
         if: ${{ github.event_name == 'workflow_dispatch' && (inputs.dependency-mode == 'qualify' || inputs.dependency-mode == 'publish') }}
         shell: bash
@@ -870,7 +887,8 @@ jobs:
           print(f"candidate-sha256={hashlib.sha256(receipt.read_bytes()).hexdigest()}")
           PY
 
-      - name: Upload immutable native-core candidate
+      - &adb_upload_immutable_native_core_candidate
+        name: Upload immutable native-core candidate
         id: upload_candidate
         if: ${{ github.event_name == 'workflow_dispatch' && (inputs.dependency-mode == 'qualify' || inputs.dependency-mode == 'publish') }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -927,22 +945,6 @@ jobs:
       full_artifact_id: ${{ steps.upload_full.outputs.artifact-id }}
     env:
       KLOGG_ADB_HELPER_TARGET: macos-x86_64
-      KLOGG_ADB_CONTAINER_IMAGE: ""
-    steps: *adb_helper_steps
-
-  BuildAdbMacArm64:
-    needs: [BuildAdbHelperLegalAssets]
-    permissions: *artifact_attestation_permissions
-    if: ${{ ((github.event_name != 'workflow_dispatch' || (inputs.environment-mode == 'off' && inputs.dependency-mode == 'off')) || (github.event_name == 'workflow_dispatch' && (inputs.dependency-mode == 'qualify' || inputs.dependency-mode == 'publish'))) && !contains(github.event.head_commit.message, '[skip ci]') }}
-    name: "${{ github.event_name == 'workflow_dispatch' && inputs.environment-mode != 'off' && '[producer-mode skipped] ' || '' }}Source-built ADB helper macos-arm64"
-    runs-on: macos-26
-    outputs:
-      artifact_id: ${{ steps.upload_candidate.outputs.artifact-id }}
-      candidate_sha256: ${{ steps.candidate.outputs.candidate-sha256 }}
-      archive_sha256: ${{ steps.candidate.outputs.archive-sha256 }}
-      full_artifact_id: ${{ steps.upload_full.outputs.artifact-id }}
-    env:
-      KLOGG_ADB_HELPER_TARGET: macos-arm64
       KLOGG_ADB_CONTAINER_IMAGE: ""
     steps: *adb_helper_steps
 
@@ -1580,21 +1582,22 @@ jobs:
     name: "${{ github.event_name == 'workflow_dispatch' && inputs.environment-mode != 'off' && '[producer-mode skipped] ' || '' }}iOS native stack x86_64"
     runs-on: macos-26-intel
     outputs:
-      artifact_id: ${{ steps.upload_candidate.outputs.artifact-id }}
-      candidate_sha256: ${{ steps.candidate.outputs.candidate-sha256 }}
-      archive_sha256: ${{ steps.candidate.outputs.archive-sha256 }}
+      artifact_id: ${{ steps.ios_upload_candidate.outputs.artifact-id }}
+      candidate_sha256: ${{ steps.ios_candidate.outputs.candidate-sha256 }}
+      archive_sha256: ${{ steps.ios_candidate.outputs.archive-sha256 }}
       full_artifact_id: ${{ steps.resolve_full_artifact.outputs.artifact-id }}
     env:
       KLOGG_VERSION: ${{ needs.SaveVersion.outputs.klogg_version }}
       KLOGG_IOS_ARCHITECTURE: x86_64
       KLOGG_IOS_ARTIFACT: ios-native-x86_64
     timeout-minutes: 60
-    steps: &ios_native_steps
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Select verified Xcode 26.6
+      - &ios_select_verified_xcode_26_6
+        name: Select verified Xcode 26.6
         shell: bash
         run: |
           set -euo pipefail
@@ -1607,32 +1610,37 @@ jobs:
           fi
           printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
-      - name: Cache pinned iOS host build tools
+      - &ios_cache_pinned_ios_host_build_tools
+        name: Cache pinned iOS host build tools
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.klogg-ios-host-tools/v1
           key: ios-host-tools-${{ env.KLOGG_IOS_ARCHITECTURE }}-${{ hashFiles('ci/tools/ios-host-tools.json', 'scripts/install_macos_ios_host_tools.py') }}
 
-      - name: Install iOS native source-build tools
+      - &ios_install_ios_native_source_build_tools
+        name: Install iOS native source-build tools
         shell: bash
         run: |
           set -euo pipefail
           python3 scripts/install_macos_ios_host_tools.py --github-path "$GITHUB_PATH"
 
-      - name: Install pinned CMake and Ninja
+      - &ios_install_pinned_cmake_and_ninja
+        name: Install pinned CMake and Ninja
         uses: lukka/get-cmake@fffaaafeea488556c2c12dad60690008bc1caacb # v4.4.2
         with:
           cmakeVersion: 3.31.6
           ninjaVersion: 1.12.1
 
-      - name: Verify pinned iOS producer toolchain
+      - &ios_verify_pinned_ios_producer_toolchain
+        name: Verify pinned iOS producer toolchain
         shell: bash
         run: |
           set -euo pipefail
           python3 scripts/ci_dependency_toolchain.py \
             --target-id "ios-${KLOGG_IOS_ARCHITECTURE}"
 
-      - name: Observe unreviewed iOS host tool inputs
+      - &ios_observe_unreviewed_ios_host_tool_inputs
+        name: Observe unreviewed iOS host tool inputs
         if: ${{ github.event_name == 'workflow_dispatch' && (inputs.dependency-mode == 'qualify' || inputs.dependency-mode == 'publish') }}
         shell: bash
         run: |
@@ -1641,12 +1649,14 @@ jobs:
             --target-id "ios-${KLOGG_IOS_ARCHITECTURE}" \
             --probe-unreviewed-host-tools
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - &ios_download_source_cache
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: ios-native-source-cache
           path: ${{ github.workspace }}/ios-native-sources
 
-      - name: Execute pinned os_trace startup C contract
+      - &ios_execute_pinned_os_trace_startup_c_contract
+        name: Execute pinned os_trace startup C contract
         shell: bash
         env:
           KLOGG_IOS_NATIVE_ARCHIVE_ROOT: ${{ github.workspace }}/ios-native-sources
@@ -1654,24 +1664,28 @@ jobs:
           set -euo pipefail
           python3 "${{ github.workspace }}/tests/scripts/test_libimobiledevice_ostrace_startup.py"
 
-      - name: Select ordinary iOS compiler cache scope
+      - &ios_select_ordinary_ios_compiler_cache_scope
+        name: Select ordinary iOS compiler cache scope
         id: ios-cache-eligibility
         if: ${{ github.event_name != 'workflow_dispatch' || (inputs.environment-mode == 'off' && inputs.dependency-mode == 'off') }}
         shell: bash
         run: python3 scripts/ci_native_object_cache.py eligible --component ios-native --target "$KLOGG_IOS_ARCHITECTURE"
 
-      - name: Install ordinary iOS compiler cache
+      - &ios_install_ordinary_ios_compiler_cache
+        name: Install ordinary iOS compiler cache
         if: ${{ steps.ios-cache-eligibility.outputs.eligible == 'true' }}
         shell: bash
         run: python3 scripts/install_macos_ccache.py --github-path "$GITHUB_PATH"
 
-      - name: Prepare ordinary iOS compiler objects
+      - &ios_prepare_ordinary_ios_compiler_objects
+        name: Prepare ordinary iOS compiler objects
         id: ios-cache
         if: ${{ steps.ios-cache-eligibility.outputs.eligible == 'true' }}
         shell: bash
         run: python3 scripts/ci_native_object_cache.py prepare --component ios-native --target "$KLOGG_IOS_ARCHITECTURE"
 
-      - name: Restore scoped iOS compiler objects
+      - &ios_restore_scoped_ios_compiler_objects
+        name: Restore scoped iOS compiler objects
         id: ios-cache-primary
         if: ${{ steps.ios-cache.outputs.enabled == 'true' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -1680,7 +1694,8 @@ jobs:
           key: ${{ steps.ios-cache.outputs.primary-key }}
           restore-keys: ${{ steps.ios-cache.outputs.primary-prefix }}
 
-      - name: Restore master iOS objects on own-PR miss
+      - &ios_restore_master_ios_objects_on_own_pr_miss
+        name: Restore master iOS objects on own-PR miss
         id: ios-cache-master
         if: ${{ steps.ios-cache.outputs.own-pr == 'true' && steps.ios-cache-primary.outputs.cache-matched-key == '' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -1689,7 +1704,8 @@ jobs:
           key: ${{ steps.ios-cache.outputs.master-key }}
           restore-keys: ${{ steps.ios-cache.outputs.master-prefix }}
 
-      - name: Describe shared iOS compiler objects
+      - &ios_describe_shared_ios_compiler_objects
+        name: Describe shared iOS compiler objects
         id: ios-cache-descriptor
         if: ${{ steps.ios-cache.outputs.enabled == 'true' }}
         shell: bash
@@ -1706,7 +1722,8 @@ jobs:
             --export-step "Export shared iOS compiler objects" \
             --output "$RUNNER_TEMP/native-ios-descriptor-$KLOGG_IOS_ARCHITECTURE.json"
 
-      - name: Restore shared iOS compiler objects
+      - &ios_restore_shared_ios_compiler_objects
+        name: Restore shared iOS compiler objects
         id: ios-cache-shared
         if: ${{ steps.ios-cache-descriptor.outputs.eligible == 'true' }}
         uses: ./.github/actions/restore-compiler-object-artifact
@@ -1714,7 +1731,8 @@ jobs:
           descriptor: ${{ steps.ios-cache-descriptor.outputs.descriptor }}
           path: ${{ steps.ios-cache.outputs.path }}
 
-      - name: Start current-build iOS cache observation
+      - &ios_start_current_build_ios_cache_observation
+        name: Start current-build iOS cache observation
         if: ${{ steps.ios-cache.outputs.enabled == 'true' }}
         shell: bash
         env:
@@ -1723,7 +1741,8 @@ jobs:
           KLOGG_NATIVE_MASTER_MATCH: ${{ steps.ios-cache-master.outputs.cache-matched-key }}
         run: python3 scripts/ci_native_object_cache.py start --state "$KLOGG_NATIVE_CACHE_STATE"
 
-      - name: Build disconnected thin iOS native stack
+      - &ios_build_disconnected_thin_ios_native_stack
+        name: Build disconnected thin iOS native stack
         shell: bash
         env:
           KLOGG_IOS_CACHE_STATE: ${{ steps.ios-cache.outputs.state }}
@@ -1782,7 +1801,8 @@ jobs:
           cp "$stack_root/ios-native-build-receipt.json" \
             "$stack_root/ios-native-${{ env.KLOGG_IOS_ARCHITECTURE }}-build-receipt.json"
 
-      - name: Bind iOS native artifact with SHA256SUMS
+      - &ios_bind_ios_native_artifact_with_sha256sums
+        name: Bind iOS native artifact with SHA256SUMS
         shell: bash
         run: |
           set -euo pipefail
@@ -1804,7 +1824,8 @@ jobs:
           tar -czf "${{ runner.temp }}/${{ env.KLOGG_IOS_ARTIFACT }}.tar.gz" \
             -C "${{ runner.temp }}/ios-native-stack" .
 
-      - name: Measure and bound verified iOS compiler objects
+      - &ios_measure_and_bound_verified_ios_compiler_objects
+        name: Measure and bound verified iOS compiler objects
         id: ios-cache-finish
         if: ${{ success() && steps.ios-cache.outputs.enabled == 'true' }}
         shell: bash
@@ -1812,7 +1833,8 @@ jobs:
           KLOGG_NATIVE_CACHE_STATE: ${{ steps.ios-cache.outputs.state }}
         run: python3 scripts/ci_native_object_cache.py finish --state "$KLOGG_NATIVE_CACHE_STATE"
 
-      - name: Save verified scoped iOS compiler objects
+      - &ios_save_verified_scoped_ios_compiler_objects
+        name: Save verified scoped iOS compiler objects
         if: ${{ success() && steps.ios-cache-finish.outputs.validated == 'true' && steps.ios-cache.outputs.save-key != '' }}
         uses: ./.github/actions/save-verified-compiler-cache
         with:
@@ -1820,7 +1842,8 @@ jobs:
           key: ${{ steps.ios-cache.outputs.save-key }}
           descriptor: ${{ steps.ios-cache-descriptor.outputs.descriptor }}
 
-      - name: Export shared iOS compiler objects
+      - &ios_export_shared_ios_compiler_objects
+        name: Export shared iOS compiler objects
         if: ${{ success() && steps.ios-cache-finish.outputs.validated == 'true' && steps.ios-cache-descriptor.outputs.eligible == 'true' }}
         uses: ./.github/actions/export-compiler-object-artifact
         with:
@@ -1828,7 +1851,8 @@ jobs:
           path: ${{ steps.ios-cache.outputs.path }}
           export-needed: ${{ steps.ios-cache-shared.outputs.export-needed }}
 
-      - name: Retain iOS compiler cache measurement
+      - &ios_retain_ios_compiler_cache_measurement
+        name: Retain iOS compiler cache measurement
         if: ${{ always() && steps.ios-cache-finish.outputs.validated == 'true' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -1839,7 +1863,8 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: Upload iOS native stack
+      - &ios_upload_ios_native_stack
+        name: Upload iOS native stack
         id: upload_ios_stack
         continue-on-error: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -1848,7 +1873,8 @@ jobs:
           path: ${{ runner.temp }}/${{ env.KLOGG_IOS_ARTIFACT }}.tar.gz
           if-no-files-found: error
 
-      - name: Retry iOS native stack upload after artifact-service failure
+      - &ios_retry_ios_native_stack_upload
+        name: Retry iOS native stack upload after artifact-service failure
         id: retry_ios_stack
         if: ${{ steps.upload_ios_stack.outcome == 'failure' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -1858,7 +1884,8 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-      - name: Resolve effective full iOS artifact ID
+      - &ios_resolve_effective_full_ios_artifact_id
+        name: Resolve effective full iOS artifact ID
         id: resolve_full_artifact
         if: ${{ always() && (steps.upload_ios_stack.outcome == 'success' || steps.upload_ios_stack.outcome == 'failure') }}
         shell: bash
@@ -1883,7 +1910,8 @@ jobs:
           fi
           printf 'artifact-id=%s\n' "$artifact_id" >> "$GITHUB_OUTPUT"
 
-      - name: Upload architecture-independent iOS source set
+      - &ios_upload_architecture_independent_ios_source_set
+        name: Upload architecture-independent iOS source set
         if: ${{ env.KLOGG_IOS_ARCHITECTURE == 'arm64' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -1898,25 +1926,28 @@ jobs:
             ${{ runner.temp }}/ios-native-stack/licenses
           if-no-files-found: error
 
-      - name: Attest target-bound iOS native stack provenance
+      - &ios_attest_target_bound_ios_native_stack_provenance
+        name: Attest target-bound iOS native stack provenance
         if: ${{ github.event_name != 'pull_request' }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/ios-native-stack/SHA256SUMS
 
-      - name: Attest exact full native tar provenance
+      - &ios_attest_exact_full_ios_native_tar_provenance
+        name: Attest exact full iOS native tar provenance
         if: ${{ github.event_name != 'pull_request' }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/${{ env.KLOGG_IOS_ARTIFACT }}.tar.gz
 
-      - name: Produce offline native-core candidate
-        id: candidate
+      - &ios_produce_offline_native_core_candidate
+        name: Produce offline native-core candidate
+        id: ios_candidate
         if: ${{ github.event_name == 'workflow_dispatch' && (inputs.dependency-mode == 'qualify' || inputs.dependency-mode == 'publish') }}
         shell: bash
         run: |
           set -euo pipefail
-          candidate_dir="$RUNNER_TEMP/native-core-candidate"
+          candidate_dir="$RUNNER_TEMP/native-core-candidate-ios"
           mkdir -p "$candidate_dir"
           archive="$candidate_dir/ios-native-${KLOGG_IOS_ARCHITECTURE}.tar.gz"
           receipt="$candidate_dir/candidate.json"
@@ -1935,38 +1966,94 @@ jobs:
           print(f"candidate-sha256={hashlib.sha256(receipt.read_bytes()).hexdigest()}")
           PY
 
-      - name: Upload immutable native-core candidate
-        id: upload_candidate
+      - &ios_upload_immutable_native_core_candidate
+        name: Upload immutable native-core candidate
+        id: ios_upload_candidate
         if: ${{ github.event_name == 'workflow_dispatch' && (inputs.dependency-mode == 'qualify' || inputs.dependency-mode == 'publish') }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: native-core-candidate-ios-${{ env.KLOGG_IOS_ARCHITECTURE }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/native-core-candidate/ios-native-${{ env.KLOGG_IOS_ARCHITECTURE }}.tar.gz
-            ${{ runner.temp }}/native-core-candidate/candidate.json
+            ${{ runner.temp }}/native-core-candidate-ios/ios-native-${{ env.KLOGG_IOS_ARCHITECTURE }}.tar.gz
+            ${{ runner.temp }}/native-core-candidate-ios/candidate.json
           if-no-files-found: error
           compression-level: 0
 
-  # Serialize arm64 native producers (BuildAdbMacArm64 -> BuildIosNativeArm64 ->
-  # MacArmPackages) so peak arm64 demand stays <= 1 while both MacSanitizers legs
-  # run in parallel and total macOS concurrency never exceeds GitHub's 5-job cap.
-  BuildIosNativeArm64:
-    needs: [SaveVersion, PrefetchIosNativeSources, BuildAdbMacArm64]
+  # macOS arm64 hosted runners are capacity constrained: every separately queued
+  # job is another chance for GitHub to drop it unacquired. Dependency qualification
+  # therefore builds both arm64 native producers on ONE runner from the exact
+  # shared ADB/iOS step anchors; ordinary runs fold them into MacArmPackages.
+  BuildNativeMacArm64:
+    needs: [BuildAdbHelperLegalAssets, SaveVersion, PrefetchIosNativeSources]
     permissions: *artifact_attestation_permissions
-    if: ${{ ((github.event_name != 'workflow_dispatch' || (inputs.environment-mode == 'off' && inputs.dependency-mode == 'off')) || (github.event_name == 'workflow_dispatch' && (inputs.dependency-mode == 'qualify' || inputs.dependency-mode == 'publish'))) && !contains(github.event.head_commit.message, '[skip ci]') }}
-    name: "${{ github.event_name == 'workflow_dispatch' && inputs.environment-mode != 'off' && '[producer-mode skipped] ' || '' }}iOS native stack arm64"
+    if: ${{ (github.event_name == 'workflow_dispatch' && (inputs.dependency-mode == 'qualify' || inputs.dependency-mode == 'publish')) && !contains(github.event.head_commit.message, '[skip ci]') }}
+    name: "${{ github.event_name == 'workflow_dispatch' && inputs.environment-mode != 'off' && '[producer-mode skipped] ' || '' }}Source-built native stack macos-arm64 (ADB helper + iOS)"
     runs-on: macos-26
     outputs:
-      artifact_id: ${{ steps.upload_candidate.outputs.artifact-id }}
-      candidate_sha256: ${{ steps.candidate.outputs.candidate-sha256 }}
-      archive_sha256: ${{ steps.candidate.outputs.archive-sha256 }}
-      full_artifact_id: ${{ steps.resolve_full_artifact.outputs.artifact-id }}
+      adb_artifact_id: ${{ steps.upload_candidate.outputs.artifact-id }}
+      adb_candidate_sha256: ${{ steps.candidate.outputs.candidate-sha256 }}
+      adb_archive_sha256: ${{ steps.candidate.outputs.archive-sha256 }}
+      adb_full_artifact_id: ${{ steps.upload_full.outputs.artifact-id }}
+      ios_artifact_id: ${{ steps.ios_upload_candidate.outputs.artifact-id }}
+      ios_candidate_sha256: ${{ steps.ios_candidate.outputs.candidate-sha256 }}
+      ios_archive_sha256: ${{ steps.ios_candidate.outputs.archive-sha256 }}
+      ios_full_artifact_id: ${{ steps.resolve_full_artifact.outputs.artifact-id }}
     env:
+      KLOGG_ADB_HELPER_TARGET: macos-arm64
+      KLOGG_ADB_CONTAINER_IMAGE: ""
       KLOGG_VERSION: ${{ needs.SaveVersion.outputs.klogg_version }}
       KLOGG_IOS_ARCHITECTURE: arm64
       KLOGG_IOS_ARTIFACT: ios-native-arm64
-    timeout-minutes: 60
-    steps: *ios_native_steps
+    timeout-minutes: 90
+    steps:
+      - *adb_checkout
+      - *adb_select_windows_contract_python
+      - *adb_run_native_windows_dependency_filesystem_contracts
+      - *adb_select_verified_xcode_26_6
+      - *adb_install_locked_native_cmake_toolchain
+      - *adb_prepare_msvc_for_source_built_adbwinapi_dlls
+      - *adb_prepare_pinned_mingw_compiler
+      - *adb_download_source_cache
+      - *adb_download_package_core
+      - *adb_extract_verified_source_cache_while_disconnected
+      - *adb_install_hash_locked_mingw_compiler_closure_offline
+      - *adb_build_and_verify_native_adb_helper
+      - *adb_package_adb_helper_without_losing_file_modes
+      - *adb_upload_full_adb_helper
+      - *adb_attest_target_bound_adb_helper_build_provenance
+      - *adb_attest_exact_full_native_tar_provenance
+      - *adb_produce_offline_native_core_candidate
+      - *adb_upload_immutable_native_core_candidate
+      - *ios_select_verified_xcode_26_6
+      - *ios_cache_pinned_ios_host_build_tools
+      - *ios_install_ios_native_source_build_tools
+      - *ios_install_pinned_cmake_and_ninja
+      - *ios_verify_pinned_ios_producer_toolchain
+      - *ios_observe_unreviewed_ios_host_tool_inputs
+      - *ios_download_source_cache
+      - *ios_execute_pinned_os_trace_startup_c_contract
+      - *ios_select_ordinary_ios_compiler_cache_scope
+      - *ios_install_ordinary_ios_compiler_cache
+      - *ios_prepare_ordinary_ios_compiler_objects
+      - *ios_restore_scoped_ios_compiler_objects
+      - *ios_restore_master_ios_objects_on_own_pr_miss
+      - *ios_describe_shared_ios_compiler_objects
+      - *ios_restore_shared_ios_compiler_objects
+      - *ios_start_current_build_ios_cache_observation
+      - *ios_build_disconnected_thin_ios_native_stack
+      - *ios_bind_ios_native_artifact_with_sha256sums
+      - *ios_measure_and_bound_verified_ios_compiler_objects
+      - *ios_save_verified_scoped_ios_compiler_objects
+      - *ios_export_shared_ios_compiler_objects
+      - *ios_retain_ios_compiler_cache_measurement
+      - *ios_upload_ios_native_stack
+      - *ios_retry_ios_native_stack_upload
+      - *ios_resolve_effective_full_ios_artifact_id
+      - *ios_upload_architecture_independent_ios_source_set
+      - *ios_attest_target_bound_ios_native_stack_provenance
+      - *ios_attest_exact_full_ios_native_tar_provenance
+      - *ios_produce_offline_native_core_candidate
+      - *ios_upload_immutable_native_core_candidate
 
   MacPackages:
     # Stage behind x86_64 native producers so peak macOS concurrency stays <= 5
@@ -1996,11 +2083,13 @@ jobs:
     runs-on: macos-26-intel
     timeout-minutes: 90
     steps: &mac_steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &mac_checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Select verified Xcode 26.6
+      - &mac_select_verified_xcode_26_6
+        name: Select verified Xcode 26.6
         shell: bash
         run: |
           set -euo pipefail
@@ -2014,14 +2103,16 @@ jobs:
           printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
 #Install build deps
-      - name: Set brew env
+      - &mac_set_brew_env
+        name: Set brew env
         shell: sh
         run: |
           echo "HOMEBREW_NO_ANALYTICS=1" >> $GITHUB_ENV
           echo "HOMEBREW_NO_AUTO_UPDATE=1" >> $GITHUB_ENV
           echo "HOMEBREW_NO_INSTALL_CLEANUP=1" >> $GITHUB_ENV
 
-      - name: Brew deps
+      - &mac_brew_deps
+        name: Brew deps
         run: |
           # Install ccache from the hash-pinned universal macOS release archive
           # instead of Homebrew: macos-26-intel runners may lack bottles for
@@ -2037,7 +2128,8 @@ jobs:
             brew install ragel
           fi
 
-      - name: Compute bounded ccache generation
+      - &mac_compute_bounded_ccache_generation
+        name: Compute bounded ccache generation
         id: ccache-generation
         shell: bash
         run: |
@@ -2047,7 +2139,8 @@ jobs:
           print(f"current={today.isoformat()}")
           PY
 
-      - name: Restore own-PR ccache for the macOS build
+      - &mac_restore_own_pr_ccache_for_the_macos_build
+        name: Restore own-PR ccache for the macOS build
         id: restore-pr-ccache
         if: ${{ github.event_name == 'pull_request' && github.repository == 'ZEACENT/klogg' && github.event.pull_request.head.repo.full_name == github.repository && toJSON(github.event.pull_request.head.repo.id) == github.repository_id && github.event.pull_request.number > 0 }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -2060,7 +2153,8 @@ jobs:
             ${{ env.KLOGG_LABEL }}-ccache-content-pr-v1-${{ github.event.pull_request.number }}-
             ${{ env.KLOGG_LABEL }}-ccache-pr-v1-${{ github.event.pull_request.number }}-
 
-      - name: Restore ccache for the macOS build
+      - &mac_restore_ccache_for_the_macos_build
+        name: Restore ccache for the macOS build
         id: restore-ccache
         if: ${{ steps.restore-pr-ccache.outputs.cache-matched-key == '' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -2073,36 +2167,43 @@ jobs:
             ${{ env.KLOGG_LABEL }}-ccache-content-v1-
             ${{ env.KLOGG_LABEL }}-ccache-v2-
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - &mac_download_boost_root
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: boost-root
           path: ${{ github.workspace }}/prefetch_artifacts
 
-      - name: Require prefetched dependency artifacts
+      - &mac_require_prefetched_dependency_artifacts
+        name: Require prefetched dependency artifacts
         shell: sh
         run: |
           echo "KLOGG_REQUIRE_PREFETCHED_BOOST=ON" >> $GITHUB_ENV
           echo "KLOGG_REQUIRE_PREFETCHED_CPM=ON" >> $GITHUB_ENV
 
-      - uses: ./.github/actions/agent-setup
+      - &mac_agent_setup
+        uses: ./.github/actions/agent-setup
         with:
           qt-version: ${{ env.KLOGG_QT_VERSION }}
           qt-arch: ${{ env.KLOGG_QT_ARCH }}
           qt-modules: ${{ env.KLOGG_QT_MODULES }}
           qt-archives: ${{ env.KLOGG_QT_ARCHIVES }}
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - &mac_download_cpm_cache
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: cpm-cache
           path: ${{ github.workspace }}
-      - uses: ./.github/actions/restore-cpm-cache
-      - uses: ./.github/actions/prepare-workspace-env
+      - &mac_restore_cpm_cache
+        uses: ./.github/actions/restore-cpm-cache
+      - &mac_prepare_workspace_env
+        uses: ./.github/actions/prepare-workspace-env
         with:
           arch: ${{ env.KLOGG_CONFIG_ARCH }}
           package-tag: ${{ env.KLOGG_CONFIG_PACKAGE_TAG }}
           cmake-options: ${{ env.KLOGG_CONFIG_CMAKE_OPTS }}
           qt-version: ${{ env.KLOGG_QT_VERSION }}
 
-      - name: Disable Sentry on macOS
+      - &mac_disable_sentry_on_macos
+        name: Disable Sentry on macOS
         shell: sh
         run: |
           # Disable Sentry on macOS due to Crashpad incompatibility with newer Xcode SDKs
@@ -2115,7 +2216,8 @@ jobs:
           fi
           echo "KLOGG_CMAKE_OPTS=-G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DKLOGG_GENERIC_CPU=OFF -DKLOGG_USE_SENTRY=OFF -DCMAKE_INSTALL_PREFIX=/usr -DFETCHCONTENT_FULLY_DISCONNECTED=ON $PACKAGE_CMAKE_OPTS ${{ env.KLOGG_CONFIG_CMAKE_OPTS }}" >> $GITHUB_ENV
 
-      - name: Select Intel macOS TSan optimization profile
+      - &mac_select_intel_macos_tsan_optimization_profile
+        name: Select Intel macOS TSan optimization profile
         if: ${{ runner.os == 'macOS' && env.KLOGG_SANITIZER == 'thread' }}
         shell: sh
         run: |
@@ -2124,11 +2226,13 @@ jobs:
           test -f "$KLOGG_WORKSPACE/cmake/CiMacosTsanProfile.cmake"
           printf '%s\n' "KLOGG_CMAKE_OPTS=$KLOGG_CMAKE_OPTS -DCMAKE_PROJECT_INCLUDE=$KLOGG_WORKSPACE/cmake/CiMacosTsanProfile.cmake" >> "$GITHUB_ENV"
 
-      - name: Configure effective ccache budget
+      - &mac_configure_effective_ccache_budget
+        name: Configure effective ccache budget
         shell: bash
         run: python3 scripts/ci_ccache.py prepare --label "$KLOGG_LABEL" --github-env "$GITHUB_ENV"
 
-      - name: Describe shared application compiler objects
+      - &mac_describe_shared_application_compiler_objects
+        name: Describe shared application compiler objects
         id: shared-cache-descriptor
         shell: bash
         run: |
@@ -2143,7 +2247,8 @@ jobs:
             --export-step "Export shared application compiler objects" \
             --output "$RUNNER_TEMP/shared-compiler-descriptor.json" "${args[@]}"
 
-      - name: Restore compatible cross-run compiler objects
+      - &mac_restore_compatible_cross_run_compiler_objects
+        name: Restore compatible cross-run compiler objects
         id: restore-shared-compiler-cache
         if: ${{ steps.shared-cache-descriptor.outputs.eligible == 'true' }}
         uses: ./.github/actions/restore-compiler-object-artifact
@@ -2151,7 +2256,8 @@ jobs:
           descriptor: ${{ steps.shared-cache-descriptor.outputs.descriptor }}
           path: ${{ github.workspace }}/.ccache
 
-      - name: Enable ccache compiler launcher
+      - &mac_enable_ccache_compiler_launcher
+        name: Enable ccache compiler launcher
         shell: sh
         run: |
           # Normalize workspace-relative paths; compiler content (not runner
@@ -2160,7 +2266,8 @@ jobs:
           echo "CCACHE_DIR=${{ github.workspace }}/.ccache" >> $GITHUB_ENV
           echo "CCACHE_BASEDIR=${{ github.workspace }}" >> $GITHUB_ENV
       
-      - name: Set sanitizer env
+      - &mac_set_sanitizer_env
+        name: Set sanitizer env
         if: ${{ env.KLOGG_SANITIZER }}
         shell: sh
         run: |
@@ -2170,7 +2277,8 @@ jobs:
           echo "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1" >> $GITHUB_ENV
           echo "TSAN_OPTIONS=halt_on_error=1" >> $GITHUB_ENV
 
-      - name: Compile macOS objects while native producers run
+      - &mac_compile_macos_objects_while_native_producers_run
+        name: Compile macOS objects while native producers run
         if: ${{ env.KLOGG_PACKAGE_ENABLED == 'true' }}
         uses: ./.github/actions/agent-build
         with:
@@ -2179,7 +2287,8 @@ jobs:
           KLOGG_CI_CACHE_ARTIFACT_ID: ${{ steps.restore-shared-compiler-cache.outputs.artifact-id }}
           KLOGG_CI_CACHE_RESTORE_KEY: ${{ steps.restore-pr-ccache.outputs.cache-matched-key || steps.restore-ccache.outputs.cache-matched-key }}
 
-      - name: Require successful same-run native producers
+      - &mac_require_successful_same_run_native_producers
+        name: Require successful same-run native producers
         id: native-ready
         if: ${{ env.KLOGG_PACKAGE_ENABLED == 'true' }}
         shell: bash
@@ -2190,14 +2299,16 @@ jobs:
           --architecture "$KLOGG_IOS_ARCHITECTURE"
           --receipt "$RUNNER_TEMP/native-ready.json"
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - &mac_download_adb_helper_artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         if: ${{ env.KLOGG_PACKAGE_ENABLED == 'true' }}
         with:
           artifact-ids: ${{ steps.native-ready.outputs.adb-artifact-id }}
           merge-multiple: true
           path: ${{ github.workspace }}/prefetch_artifacts/adb-helper-archive
 
-      - name: Extract mode-preserving ADB helper artifact
+      - &mac_extract_mode_preserving_adb_helper_artifact
+        name: Extract mode-preserving ADB helper artifact
         if: ${{ env.KLOGG_PACKAGE_ENABLED == 'true' }}
         shell: bash
         run: |
@@ -2210,21 +2321,24 @@ jobs:
             --archive "$archive" \
             --destination "$artifact_root"
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - &mac_download_adb_helper_package_support
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         if: ${{ env.KLOGG_PACKAGE_ENABLED == 'true' }}
         with:
           artifact-ids: ${{ steps.native-ready.outputs.support-artifact-id }}
           merge-multiple: true
           path: ${{ github.workspace }}/prefetch_artifacts/adb-helper/release
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - &mac_download_ios_native_artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         if: ${{ env.KLOGG_PACKAGE_ENABLED == 'true' }}
         with:
           artifact-ids: ${{ steps.native-ready.outputs.ios-artifact-id }}
           merge-multiple: true
           path: ${{ github.workspace }}/prefetch_artifacts/ios-native-archive
 
-      - name: Extract symlink-preserving iOS native stack
+      - &mac_extract_symlink_preserving_ios_native_stack
+        name: Extract symlink-preserving iOS native stack
         if: ${{ env.KLOGG_PACKAGE_ENABLED == 'true' }}
         shell: bash
         run: |
@@ -2238,7 +2352,8 @@ jobs:
             --archive "$archive" \
             --destination "$stack_root"
 
-      - name: Verify target-bound iOS native checksum envelope and Mach-O closure
+      - &mac_verify_ios_native_envelope
+        name: Verify target-bound iOS native checksum envelope and Mach-O closure
         if: ${{ env.KLOGG_PACKAGE_ENABLED == 'true' }}
         shell: bash
         env:
@@ -2273,7 +2388,8 @@ jobs:
           fi
           echo "KLOGG_IOS_NATIVE_STACK_ROOT=$stack_root" >> "$GITHUB_ENV"
 
-      - name: Verify target-bound ADB helper checksum envelope and provenance
+      - &mac_verify_adb_helper_envelope
+        name: Verify target-bound ADB helper checksum envelope and provenance
         if: ${{ env.KLOGG_PACKAGE_ENABLED == 'true' }}
         shell: bash
         env:
@@ -2290,7 +2406,8 @@ jobs:
               --repo "$GITHUB_REPOSITORY"
           fi
 
-      - name: Finalize verified macOS build
+      - &mac_finalize_verified_macos_build
+        name: Finalize verified macOS build
         uses: ./.github/actions/agent-build
         with:
           phase: ${{ env.KLOGG_PACKAGE_ENABLED == 'true' && 'finalize' || 'full' }}
@@ -2299,7 +2416,8 @@ jobs:
           KLOGG_CI_CACHE_ARTIFACT_ID: ${{ steps.restore-shared-compiler-cache.outputs.artifact-id }}
           KLOGG_CI_CACHE_RESTORE_KEY: ${{ steps.restore-pr-ccache.outputs.cache-matched-key || steps.restore-ccache.outputs.cache-matched-key }}
 
-      - name: Upload current-run build metrics
+      - &mac_upload_current_run_build_metrics
+        name: Upload current-run build metrics
         if: ${{ hashFiles(format('{0}/ci-build-metrics-{1}-{2}.json', env.KLOGG_BUILD_ROOT, github.run_id, github.run_attempt)) != '' }}
         continue-on-error: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -2310,7 +2428,8 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-      - name: Upload macOS phased-build evidence
+      - &mac_upload_macos_phased_build_evidence
+        name: Upload macOS phased-build evidence
         if: ${{ always() && env.KLOGG_PACKAGE_ENABLED == 'true' && hashFiles(format('{0}/ci-build-phase-{1}-{2}-*.json', env.KLOGG_BUILD_ROOT, github.run_id, github.run_attempt)) != '' }}
         continue-on-error: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -2325,7 +2444,8 @@ jobs:
 
       # Best-effort partial evidence only; never a qualified cache or build report.
       # Periodic log records survive even if job cancellation prevents this upload.
-      - name: Upload macOS TSan execution diagnostics
+      - &mac_upload_macos_tsan_execution_diagnostics
+        name: Upload macOS TSan execution diagnostics
         if: ${{ always() && env.KLOGG_SANITIZER == 'thread' && hashFiles(format('{0}/ci-build-diagnostics.jsonl', env.KLOGG_BUILD_ROOT)) != '' }}
         continue-on-error: true
         timeout-minutes: 2
@@ -2339,11 +2459,13 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-      - name: Show ccache statistics
+      - &mac_show_ccache_statistics
+        name: Show ccache statistics
         shell: sh
         run: ccache -s 2>&1 || echo "ccache stats unavailable"
 
-      - name: Verify ASan/UBSan-instrumented test binaries
+      - &mac_verify_asan_ubsan_instrumented_test_binaries
+        name: Verify ASan/UBSan-instrumented test binaries
         if: ${{ env.KLOGG_SANITIZER == 'address-undefined' }}
         shell: bash
         run: |
@@ -2362,11 +2484,13 @@ jobs:
           done
           echo "ASan+UBSan instrumentation verified in klogg_tests and klogg_itests"
 
-      - name: Verify macOS tests
+      - &mac_verify_macos_tests
+        name: Verify macOS tests
         uses: ./.github/actions/agent-run-tests
         id: macos_tests
 
-      - name: Upload macOS test diagnostics
+      - &mac_upload_macos_test_diagnostics
+        name: Upload macOS test diagnostics
         if: ${{ failure() && steps.macos_tests.outcome == 'failure' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -2377,7 +2501,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Qualify macOS package
+      - &mac_qualify_macos_package
+        name: Qualify macOS package
         uses: ./.github/actions/agent-package-mac
         if: ${{ env.KLOGG_PACKAGE_ENABLED == 'true' }}
         with:
@@ -2391,12 +2516,14 @@ jobs:
           notarization-team: ${{ secrets.NOTARIZATION_TEAM }}
           notarization-password: ${{ secrets.NOTARIZATION_PASSWORD }}
 
-      - name: Bound macOS ccache before save
+      - &mac_bound_macos_ccache_before_save
+        name: Bound macOS ccache before save
         if: ${{ success() && (github.event_name == 'push' || steps.restore-pr-ccache.outcome == 'success') }}
         shell: sh
         run: python3 scripts/ci_ccache.py trim --label "$KLOGG_LABEL"
 
-      - name: Save ccache for the macOS build
+      - &mac_save_ccache_for_the_macos_build
+        name: Save ccache for the macOS build
         if: ${{ success() && github.event_name == 'push' }}
         uses: ./.github/actions/save-verified-compiler-cache
         with:
@@ -2405,7 +2532,8 @@ jobs:
           # Validate and bound before saving; publication transport runs later.
           key: ${{ env.KLOGG_LABEL }}-ccache-content-v1-${{ steps.ccache-generation.outputs.current }}
 
-      - name: Save own-PR ccache for the macOS build
+      - &mac_save_own_pr_ccache_for_the_macos_build
+        name: Save own-PR ccache for the macOS build
         # A successful guarded restore (including a miss) authorizes only this
         # PR's namespace. Skipped fork/missing-metadata restores cannot save.
         if: ${{ success() && github.event_name == 'pull_request' && steps.restore-pr-ccache.outcome == 'success' }}
@@ -2415,7 +2543,8 @@ jobs:
           path: ${{ github.workspace }}/.ccache
           key: ${{ env.KLOGG_LABEL }}-ccache-content-pr-v1-${{ github.event.pull_request.number }}-${{ steps.ccache-generation.outputs.current }}
 
-      - name: Export shared application compiler objects
+      - &mac_export_shared_application_compiler_objects
+        name: Export shared application compiler objects
         id: export-shared-compiler-cache
         if: ${{ success() && steps.shared-cache-descriptor.outputs.eligible == 'true' }}
         uses: ./.github/actions/export-compiler-object-artifact
@@ -2424,7 +2553,8 @@ jobs:
           path: ${{ github.workspace }}/.ccache
           export-needed: ${{ steps.restore-shared-compiler-cache.outputs.export-needed }}
 
-      - name: Upload shared compiler cache evidence
+      - &mac_upload_shared_compiler_cache_evidence
+        name: Upload shared compiler cache evidence
         if: ${{ always() && steps.restore-shared-compiler-cache.outputs.report != '' }}
         continue-on-error: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -2435,7 +2565,8 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-      - uses: ./.github/actions/upload-release-artifact
+      - &mac_upload_release_artifact_packages
+        uses: ./.github/actions/upload-release-artifact
         if: ${{ env.KLOGG_PACKAGE_ENABLED == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualification-mode == 'release')) }}
         with:
           name: packages-${{ env.KLOGG_ARTIFACTS_ID }}-${{ env.KLOGG_CONFIG_PACKAGE_TAG }}
@@ -2443,7 +2574,8 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-      - uses: ./.github/actions/upload-release-artifact
+      - &mac_upload_release_artifact_symbols
+        uses: ./.github/actions/upload-release-artifact
         if: ${{ env.KLOGG_PACKAGE_ENABLED == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualification-mode == 'release')) }}
         with:
           name: symbols-${{ env.KLOGG_ARTIFACTS_ID }}-${{ env.KLOGG_CONFIG_PACKAGE_TAG }}
@@ -2452,10 +2584,11 @@ jobs:
           compression-level: 0
 
   MacArmPackages:
-    # BuildAdbMacArm64 is sequenced before BuildIosNativeArm64, keeping the entire
-    # arm64 chain at <= 1 concurrent macos-26 runner and total macOS demand <= 5.
-    needs: [SaveVersion, PrefetchCpmCache, PrefetchBoost, ReleaseQualificationPreflight, BuildIosNativeArm64]
-    permissions: *artifact_verification_permissions
+    # One macos-26 allocation builds the ADB helper, the iOS native stack and the
+    # package from the exact shared step anchors. Separate arm64 producer jobs each
+    # risked "not acquired by Runner of type hosted" under arm64 capacity limits.
+    needs: [SaveVersion, PrefetchCpmCache, PrefetchBoost, ReleaseQualificationPreflight, BuildAdbHelperLegalAssets, PrefetchIosNativeSources]
+    permissions: *artifact_attestation_permissions
     if: ${{ (github.event_name != 'workflow_dispatch' || (inputs.environment-mode == 'off' && inputs.dependency-mode == 'off')) && !contains(github.event.head_commit.message, '[skip ci]') }}
     name: "${{ github.event_name == 'workflow_dispatch' && (inputs.environment-mode != 'off' || inputs.dependency-mode != 'off') && '[producer-mode skipped] ' || '' }}macOS arm64-qt6 [vs-arm64]"
     env:
@@ -2470,14 +2603,131 @@ jobs:
       KLOGG_CONFIG_PACKAGE_TAG: vs-arm64
       KLOGG_ARTIFACTS_ID: macos-arm-qt6
       KLOGG_ADB_HELPER_TARGET: macos-arm64
+      KLOGG_ADB_CONTAINER_IMAGE: ""
       KLOGG_IOS_NATIVE_ARTIFACT: ios-native-arm64
+      KLOGG_IOS_ARTIFACT: ios-native-arm64
       KLOGG_IOS_ARCHITECTURE: arm64
       KLOGG_CONFIG_CMAKE_OPTS: -DKLOGG_OSX_DEPLOYMENT_TARGET=14.0
       KLOGG_PACKAGE_ENABLED: true
       KLOGG_SANITIZER: ""
     runs-on: macos-26
-    timeout-minutes: 90
-    steps: *mac_steps
+    timeout-minutes: 120
+    steps:
+      - *mac_checkout
+      - *adb_select_windows_contract_python
+      - *adb_run_native_windows_dependency_filesystem_contracts
+      - *adb_select_verified_xcode_26_6
+      - *adb_install_locked_native_cmake_toolchain
+      - *adb_prepare_msvc_for_source_built_adbwinapi_dlls
+      - *adb_prepare_pinned_mingw_compiler
+      - *adb_download_source_cache
+      - *adb_download_package_core
+      - *adb_extract_verified_source_cache_while_disconnected
+      - *adb_install_hash_locked_mingw_compiler_closure_offline
+      - *adb_build_and_verify_native_adb_helper
+      - *adb_package_adb_helper_without_losing_file_modes
+      - *adb_upload_full_adb_helper
+      - *adb_attest_target_bound_adb_helper_build_provenance
+      - *adb_attest_exact_full_native_tar_provenance
+      - *adb_produce_offline_native_core_candidate
+      - *adb_upload_immutable_native_core_candidate
+      - *ios_select_verified_xcode_26_6
+      - *ios_cache_pinned_ios_host_build_tools
+      - *ios_install_ios_native_source_build_tools
+      - *ios_install_pinned_cmake_and_ninja
+      - *ios_verify_pinned_ios_producer_toolchain
+      - *ios_observe_unreviewed_ios_host_tool_inputs
+      - *ios_download_source_cache
+      - *ios_execute_pinned_os_trace_startup_c_contract
+      - *ios_select_ordinary_ios_compiler_cache_scope
+      - *ios_install_ordinary_ios_compiler_cache
+      - *ios_prepare_ordinary_ios_compiler_objects
+      - *ios_restore_scoped_ios_compiler_objects
+      - *ios_restore_master_ios_objects_on_own_pr_miss
+      - *ios_describe_shared_ios_compiler_objects
+      - *ios_restore_shared_ios_compiler_objects
+      - *ios_start_current_build_ios_cache_observation
+      - *ios_build_disconnected_thin_ios_native_stack
+      - *ios_bind_ios_native_artifact_with_sha256sums
+      - *ios_measure_and_bound_verified_ios_compiler_objects
+      - *ios_save_verified_scoped_ios_compiler_objects
+      - *ios_export_shared_ios_compiler_objects
+      - *ios_retain_ios_compiler_cache_measurement
+      - *ios_upload_ios_native_stack
+      - *ios_retry_ios_native_stack_upload
+      - *ios_resolve_effective_full_ios_artifact_id
+      - *ios_upload_architecture_independent_ios_source_set
+      - *ios_attest_target_bound_ios_native_stack_provenance
+      - *ios_attest_exact_full_ios_native_tar_provenance
+      - *ios_produce_offline_native_core_candidate
+      - *ios_upload_immutable_native_core_candidate
+      - name: Hand off in-job native artifacts and release scratch space
+        shell: bash
+        env:
+          KLOGG_ADB_FULL_ARTIFACT_ID: ${{ steps.upload_full.outputs.artifact-id }}
+          KLOGG_IOS_FULL_ARTIFACT_ID: ${{ steps.resolve_full_artifact.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          for artifact_id in "$KLOGG_ADB_FULL_ARTIFACT_ID" "$KLOGG_IOS_FULL_ARTIFACT_ID"; do
+            if [[ ! "$artifact_id" =~ ^[1-9][0-9]*$ ]]; then
+              echo '::error::In-job native artifact ID must be a positive decimal number'
+              exit 1
+            fi
+          done
+          # The rendezvous binds these exact uploads to the current job execution.
+          printf 'KLOGG_IN_JOB_ADB_ARTIFACT_ID=%s\nKLOGG_IN_JOB_IOS_ARTIFACT_ID=%s\n' \
+            "$KLOGG_ADB_FULL_ARTIFACT_ID" "$KLOGG_IOS_FULL_ARTIFACT_ID" >> "$GITHUB_ENV"
+          # Native artifacts are uploaded and re-verified by ID below; drop their
+          # source and build trees before the application build fills the disk.
+          rm -rf "$RUNNER_TEMP/adb-helper-prefetch" "$RUNNER_TEMP/adb-helper-sources" \
+            "$RUNNER_TEMP/klogg-adb-$KLOGG_ADB_HELPER_TARGET" \
+            "$RUNNER_TEMP/ios-native-work" "$RUNNER_TEMP/ios-native-original" \
+            "$GITHUB_WORKSPACE/ios-native-sources"
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+      - *mac_select_verified_xcode_26_6
+      - *mac_set_brew_env
+      - *mac_brew_deps
+      - *mac_compute_bounded_ccache_generation
+      - *mac_restore_own_pr_ccache_for_the_macos_build
+      - *mac_restore_ccache_for_the_macos_build
+      - *mac_download_boost_root
+      - *mac_require_prefetched_dependency_artifacts
+      - *mac_agent_setup
+      - *mac_download_cpm_cache
+      - *mac_restore_cpm_cache
+      - *mac_prepare_workspace_env
+      - *mac_disable_sentry_on_macos
+      - *mac_select_intel_macos_tsan_optimization_profile
+      - *mac_configure_effective_ccache_budget
+      - *mac_describe_shared_application_compiler_objects
+      - *mac_restore_compatible_cross_run_compiler_objects
+      - *mac_enable_ccache_compiler_launcher
+      - *mac_set_sanitizer_env
+      - *mac_compile_macos_objects_while_native_producers_run
+      - *mac_require_successful_same_run_native_producers
+      - *mac_download_adb_helper_artifact
+      - *mac_extract_mode_preserving_adb_helper_artifact
+      - *mac_download_adb_helper_package_support
+      - *mac_download_ios_native_artifact
+      - *mac_extract_symlink_preserving_ios_native_stack
+      - *mac_verify_ios_native_envelope
+      - *mac_verify_adb_helper_envelope
+      - *mac_finalize_verified_macos_build
+      - *mac_upload_current_run_build_metrics
+      - *mac_upload_macos_phased_build_evidence
+      - *mac_upload_macos_tsan_execution_diagnostics
+      - *mac_show_ccache_statistics
+      - *mac_verify_asan_ubsan_instrumented_test_binaries
+      - *mac_verify_macos_tests
+      - *mac_upload_macos_test_diagnostics
+      - *mac_qualify_macos_package
+      - *mac_bound_macos_ccache_before_save
+      - *mac_save_ccache_for_the_macos_build
+      - *mac_save_own_pr_ccache_for_the_macos_build
+      - *mac_export_shared_application_compiler_objects
+      - *mac_upload_shared_compiler_cache_evidence
+      - *mac_upload_release_artifact_packages
+      - *mac_upload_release_artifact_symbols
 
   MacSanitizers:
     needs: [SaveVersion, PrefetchCpmCache, PrefetchBoost, ReleaseQualificationPreflight]

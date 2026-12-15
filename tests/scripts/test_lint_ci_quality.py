@@ -809,8 +809,11 @@ jobs:
 
         self.assertTrue("BuildAdbLinuxX64" in blocks, sorted(blocks))
         self.assertTrue("BuildAdbHelpers" not in blocks, sorted(blocks))
+        self.assertTrue("BuildAdbMacArm64" not in blocks, sorted(blocks))
         self.assertTrue("BuildIosNativeX64" in blocks, sorted(blocks))
+        self.assertTrue("BuildIosNativeArm64" not in blocks, sorted(blocks))
         self.assertTrue("BuildIosNativeStacks" not in blocks, sorted(blocks))
+        self.assertTrue("BuildNativeMacArm64" in blocks, sorted(blocks))
 
         missing_names = [
             job
@@ -830,7 +833,7 @@ jobs:
             "EnvironmentProducer": {"EnvironmentModePreflight"},
             "DependencyGate": {"DependencyModePreflight", "BuildAdbHelperLegalAssets", "BuildAdbLinuxX64",
                                "BuildAdbLinuxArm64", "BuildAdbWindowsX64", "BuildAdbMacX64",
-                               "BuildAdbMacArm64", "BuildIosNativeX64", "BuildIosNativeArm64"},
+                               "BuildIosNativeX64", "BuildNativeMacArm64"},
             "ReleaseQualificationPreflight": set(),
             "SaveVersion": {"DependencyModePreflight"},
             "PrefetchCpmCache": set(),
@@ -843,15 +846,14 @@ jobs:
             "BuildAdbLinuxArm64": {"BuildAdbHelperLegalAssets"},
             "BuildAdbWindowsX64": {"BuildAdbHelperLegalAssets"},
             "BuildAdbMacX64": {"BuildAdbHelperLegalAssets"},
-            "BuildAdbMacArm64": {"BuildAdbHelperLegalAssets"},
             "LinuxPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchLinuxDeployQt", "BuildAdbLinuxX64", "ReleaseQualificationPreflight"},
             "LinuxSanitizers": {"SaveVersion", "PrefetchCpmCache", "ReleaseQualificationPreflight"},
             "LinuxTsan": {"SaveVersion", "PrefetchCpmCache", "ReleaseQualificationPreflight"},
             "PrefetchIosNativeSources": {"DependencyModePreflight"},
             "BuildIosNativeX64": {"SaveVersion", "PrefetchIosNativeSources"},
-            "BuildIosNativeArm64": {"SaveVersion", "PrefetchIosNativeSources", "BuildAdbMacArm64"},
+            "BuildNativeMacArm64": {"BuildAdbHelperLegalAssets", "SaveVersion", "PrefetchIosNativeSources"},
             "MacPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight", "BuildAdbMacX64", "BuildIosNativeX64"},
-            "MacArmPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight", "BuildIosNativeArm64"},
+            "MacArmPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight", "BuildAdbHelperLegalAssets", "PrefetchIosNativeSources"},
             "MacSanitizers": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "ReleaseQualificationPreflight"},
             "WindowsPackages": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "PrefetchWindowsTools", "ReleaseQualificationPreflight"},
             "WindowsAsan": {"SaveVersion", "PrefetchCpmCache", "PrefetchBoost", "PrefetchWindowsTools", "ReleaseQualificationPreflight"},
@@ -881,10 +883,16 @@ jobs:
         # Peak macOS runner demand must stay <= 5 (GitHub hosted macOS cap) while
         # both MacSanitizers legs run in parallel:
         # - x86_64 producers -> MacPackages (<= 2)
-        # - arm64 chain BuildAdbMacArm64 -> BuildIosNativeArm64 -> MacArmPackages (<= 1)
+        # - arm64 folded into one macos-26 runner: MacArmPackages in ordinary mode (<= 1),
+        #   BuildNativeMacArm64 in dependency dispatch mode only
         # - MacSanitizers (2 parallel Intel legs) (<= 2)
-        self.assertIn("BuildAdbMacArm64", needs["BuildIosNativeArm64"])
-        self.assertIn("BuildIosNativeArm64", needs["MacArmPackages"])
+        self.assertEqual(
+            MODULE.workflow_job_direct_value(blocks["BuildNativeMacArm64"], "if"),
+            MODULE.CI_BUILD_NATIVE_ONLY_IF,
+        )
+        self.assertTrue(
+            {"BuildAdbHelperLegalAssets", "PrefetchIosNativeSources"} <= needs["MacArmPackages"]
+        )
         self.assertNotIn("max-parallel: 1", "\n".join(blocks["MacSanitizers"]))
 
     def test_static_matrix_exclude_fails_closed_for_mapping_row_fields(self):
@@ -1973,6 +1981,9 @@ jobs:
         self.assertEqual(MODULE.ci_build_workflow_issues(workflow), [])
         self.assertIn("DependencyModePreflight", blocks)
         self.assertEqual(MODULE.workflow_job_needs(workflow)["DependencyModePreflight"], set())
+        self.assertIn(MODULE.CI_BUILD_ARM64_NATIVE_JOB, MODULE.CI_BUILD_PRODUCER_JOBS)
+        self.assertNotIn(MODULE.CI_BUILD_ARM64_NATIVE_JOB, MODULE.CI_BUILD_REQUIRED_JOBS)
+        evaluated_jobs = (MODULE.CI_BUILD_REQUIRED_JOBS | MODULE.CI_BUILD_NATIVE_JOBS) - {"DispatchContinuous"}
         for event, environment, dependency, qualification, expected in (
             ("pull_request", "off", "off", "validation", MODULE.CI_BUILD_REQUIRED_JOBS - {"DispatchContinuous"}),
             ("push", "off", "off", "validation", MODULE.CI_BUILD_REQUIRED_JOBS),
@@ -1985,7 +1996,7 @@ jobs:
         ):
             with self.subTest(event=event, environment=environment, dependency=dependency):
                 available = set()
-                for job in MODULE.CI_BUILD_REQUIRED_JOBS - {"DispatchContinuous"}:
+                for job in evaluated_jobs:
                     condition = MODULE.workflow_job_direct_value(blocks[job], "if")
                     if condition is None:
                         continue
@@ -2154,9 +2165,8 @@ jobs:
             "BuildAdbLinuxArm64",
             "BuildAdbWindowsX64",
             "BuildAdbMacX64",
-            "BuildAdbMacArm64",
             "BuildIosNativeX64",
-            "BuildIosNativeArm64",
+            "BuildNativeMacArm64",
         }
         for job, expected_needs in expected_package_free.items():
             with self.subTest(job=job):
@@ -2186,7 +2196,8 @@ jobs:
                 "PrefetchCpmCache",
                 "PrefetchBoost",
                 "ReleaseQualificationPreflight",
-                "BuildIosNativeArm64",
+                "BuildAdbHelperLegalAssets",
+                "PrefetchIosNativeSources",
             },
             "WindowsPackages": {
                 "SaveVersion",
@@ -2199,7 +2210,7 @@ jobs:
         expected_mobile_ancestors = {
             "LinuxPackages": {"BuildAdbLinuxX64"},
             "MacPackages": {"BuildAdbMacX64", "BuildIosNativeX64"},
-            "MacArmPackages": {"BuildAdbMacArm64", "BuildIosNativeArm64"},
+            "MacArmPackages": set(),
             "WindowsPackages": set(),
         }
         for job, expected_needs in expected_package_jobs.items():
@@ -2282,6 +2293,136 @@ jobs:
                 "Sanitizer": {"uploads": set(), "downloads": {"locked-sources"}},
             },
         )
+
+    def test_workflow_job_steps_resolves_per_step_anchors_aliases_and_whole_list_aliases(self):
+        workflow = """\
+jobs:
+  BaseList:
+    steps: &shared_steps
+      - &step_checkout
+        uses: actions/checkout@0000000000000000000000000000000000000000
+        with:
+          persist-credentials: false
+      - &step_build
+        # comment before first key
+        name: Build shared component
+        run: echo build
+  WholeListConsumer:
+    steps: *shared_steps
+  ComposedConsumer:
+    steps:
+      - *step_checkout
+      - *step_build
+      - name: Local step
+        run: echo local
+"""
+        steps = MODULE.workflow_job_steps(workflow)
+        self.assertEqual(len(steps["BaseList"]), 2)
+        self.assertEqual(
+            steps["BaseList"][0][0],
+            "      - uses: actions/checkout@0000000000000000000000000000000000000000",
+        )
+        self.assertEqual(
+            steps["BaseList"][1][0],
+            "      - name: Build shared component",
+        )
+        self.assertEqual(steps["WholeListConsumer"], steps["BaseList"])
+        self.assertEqual(steps["ComposedConsumer"][:2], steps["BaseList"])
+        self.assertEqual(
+            MODULE.workflow_step_fields(steps["ComposedConsumer"][0])[0]["uses"],
+            "actions/checkout@0000000000000000000000000000000000000000",
+        )
+        self.assertEqual(
+            MODULE.workflow_step_fields(steps["ComposedConsumer"][1])[0]["name"],
+            "Build shared component",
+        )
+        self.assertEqual(
+            MODULE.workflow_step_fields(steps["ComposedConsumer"][2])[0]["name"],
+            "Local step",
+        )
+
+        unknown_alias = workflow.replace("- *step_build", "- *step_missing", 1)
+        with self.assertRaisesRegex(ValueError, "unknown step alias step_missing"):
+            MODULE.workflow_job_steps(unknown_alias)
+
+        duplicate_anchor = workflow + """\
+  DuplicateAnchor:
+    steps:
+      - &step_build
+        name: Colliding anchor
+        run: echo dup
+"""
+        with self.assertRaisesRegex(ValueError, "step anchor is duplicated: step_build"):
+            MODULE.workflow_job_steps(duplicate_anchor)
+
+        empty_anchor = """\
+jobs:
+  Broken:
+    steps:
+      - &step_empty
+      - name: Next
+        run: echo next
+"""
+        with self.assertRaisesRegex(ValueError, "step anchor has no step body: step_empty"):
+            MODULE.workflow_job_steps(empty_anchor)
+
+    def test_ci_build_arm64_fold_issues_enforces_exact_shared_steps_runner_and_handoff(self):
+        workflow = (ROOT / ".github" / "workflows" / "ci-build.yml").read_text()
+        self.assertEqual(MODULE.ci_build_arm64_fold_issues(workflow), [])
+
+        blocks = MODULE.workflow_job_blocks(workflow)
+        mac_arm_block = "\n".join(blocks["MacArmPackages"])
+        native_arm_block = "\n".join(blocks[MODULE.CI_BUILD_ARM64_NATIVE_JOB])
+
+        def mutate_job(block: str, old: str, new: str) -> str:
+            replaced = block.replace(old, new, 1)
+            self.assertNotEqual(replaced, block)
+            mutated = workflow.replace(block, replaced, 1)
+            self.assertNotEqual(mutated, workflow)
+            return mutated
+
+        handoff_step = next(
+            step
+            for step in MODULE.workflow_step_blocks(blocks["MacArmPackages"])
+            if MODULE.workflow_step_fields(step)[0].get("name") == MODULE.CI_BUILD_ARM64_HANDOFF_STEP
+        )
+        handoff_text = "\n".join(handoff_step)
+
+        cases = (
+            (
+                "missing alias in MacArmPackages",
+                mutate_job(mac_arm_block, "      - *ios_verify_pinned_ios_producer_toolchain\n", ""),
+                "CI MacArmPackages must fold the exact shared ADB and iOS producer steps before packaging",
+            ),
+            (
+                "missing alias in BuildNativeMacArm64",
+                mutate_job(native_arm_block, "      - *ios_verify_pinned_ios_producer_toolchain\n", ""),
+                "CI dependency-mode arm64 producers must run the exact shared ADB and iOS steps on one macos-26 runner",
+            ),
+            (
+                "changed BuildNativeMacArm64 runs-on",
+                mutate_job(native_arm_block, "    runs-on: macos-26\n", "    runs-on: macos-26-intel\n"),
+                "CI dependency-mode arm64 producers must run the exact shared ADB and iOS steps on one macos-26 runner",
+            ),
+            (
+                "removed handoff step",
+                mutate_job(mac_arm_block, handoff_text + "\n", ""),
+                "CI MacArmPackages must fold the exact shared ADB and iOS producer steps before packaging",
+            ),
+            (
+                "renamed handoff step",
+                mutate_job(
+                    mac_arm_block,
+                    f"      - name: {MODULE.CI_BUILD_ARM64_HANDOFF_STEP}\n",
+                    "      - name: Renamed arm64 handoff step\n",
+                ),
+                "CI MacArmPackages must fold the exact shared ADB and iOS producer steps before packaging",
+            ),
+        )
+        for label, mutated, expected_issue in cases:
+            with self.subTest(case=label):
+                issues = MODULE.ci_build_arm64_fold_issues(mutated)
+                self.assertIn(expected_issue, issues)
 
     def test_windows_test_diagnostics_contract_resolves_shared_steps(self):
         workflow = (ROOT / ".github" / "workflows" / "ci-build.yml").read_text()
@@ -2485,13 +2626,13 @@ jobs:
     def test_ci_build_output_references_require_direct_needs(self):
         workflow = (ROOT / ".github" / "workflows" / "ci-build.yml").read_text()
         mutated = workflow.replace(
-            "  BuildIosNativeArm64:\n    needs: [SaveVersion, PrefetchIosNativeSources, BuildAdbMacArm64]",
-            "  BuildIosNativeArm64:\n    needs: [PrefetchIosNativeSources, BuildAdbMacArm64]",
+            "  BuildNativeMacArm64:\n    needs: [BuildAdbHelperLegalAssets, SaveVersion, PrefetchIosNativeSources]",
+            "  BuildNativeMacArm64:\n    needs: [BuildAdbHelperLegalAssets, PrefetchIosNativeSources]",
             1,
         )
         self.assertNotEqual(mutated, workflow)
         self.assertIn(
-            "CI build job BuildIosNativeArm64 references outputs from SaveVersion without a direct need",
+            "CI build job BuildNativeMacArm64 references outputs from SaveVersion without a direct need",
             MODULE.ci_build_workflow_issues(mutated),
         )
 
@@ -2534,7 +2675,7 @@ jobs:
         self.assertEqual(MODULE.ci_build_workflow_issues(workflow), [])
         self.assertEqual(MODULE.CI_BUILD_REQUIRED_ARTIFACT_CONSUMERS["adb-helper-package-core"], {
             "BuildAdbLinuxX64", "BuildAdbLinuxArm64", "BuildAdbWindowsX64",
-            "BuildAdbMacX64", "BuildAdbMacArm64",
+            "BuildAdbMacX64", "BuildNativeMacArm64", "MacArmPackages",
         })
         self.assertEqual(MODULE.CI_BUILD_REQUIRED_ARTIFACT_CONSUMERS["adb-helper-package-support"], {
             "LinuxPackages", "MacPackages", "MacArmPackages", "WindowsPackages",
@@ -2655,11 +2796,15 @@ jobs:
 
     def test_ci_build_rejects_duplicate_ios_source_prefetch(self):
         workflow = (ROOT / ".github" / "workflows" / "ci-build.yml").read_text()
+        target = (
+            "      - &ios_install_ios_native_source_build_tools\n"
+            "        name: Install iOS native source-build tools\n"
+        )
         mutated = workflow.replace(
-            "      - name: Install iOS native source-build tools\n",
+            target,
             "      # scripts/prefetch_ios_native_sources.py in a comment is ignored\n"
             "      - run: python3 scripts/prefetch_ios_native_sources.py --lock duplicate --output duplicate\n\n"
-            "      - name: Install iOS native source-build tools\n",
+            + target,
             1,
         )
         self.assertNotEqual(mutated, workflow)

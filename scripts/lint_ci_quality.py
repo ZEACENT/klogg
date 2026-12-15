@@ -65,9 +65,7 @@ CI_BUILD_REQUIRED_JOBS = {
     "BuildAdbLinuxArm64",
     "BuildAdbWindowsX64",
     "BuildAdbMacX64",
-    "BuildAdbMacArm64",
     "BuildIosNativeX64",
-    "BuildIosNativeArm64",
     "LinuxPackages",
     "LinuxSanitizers",
     "LinuxTsan",
@@ -81,12 +79,18 @@ CI_BUILD_REQUIRED_JOBS = {
 }
 
 CI_BUILD_POST_GATE_JOBS = {"DispatchContinuous"}
-CI_BUILD_PRODUCER_JOBS = {"EnvironmentModePreflight", "EnvironmentProducer", "DependencyModePreflight", "DependencyGate", "IosHostEvidence"}
+# Dependency qualification builds both capacity-constrained macOS arm64
+# producers on one runner; ordinary runs fold them into MacArmPackages instead.
+CI_BUILD_ARM64_NATIVE_JOB = "BuildNativeMacArm64"
+CI_BUILD_ARM64_NATIVE_NAME = "Source-built native stack macos-arm64 (ADB helper + iOS)"
+CI_BUILD_ARM64_HANDOFF_STEP = "Hand off in-job native artifacts and release scratch space"
+CI_BUILD_PRODUCER_JOBS = {"EnvironmentModePreflight", "EnvironmentProducer", "DependencyModePreflight", "DependencyGate", "IosHostEvidence",
+                          CI_BUILD_ARM64_NATIVE_JOB}
 CI_BUILD_NATIVE_ROOT_JOBS = {"SaveVersion", "PrefetchAdbHelperSources", "PrefetchIosNativeSources"}
 CI_BUILD_NATIVE_JOBS = CI_BUILD_NATIVE_ROOT_JOBS | {
     "BuildAdbHelperLegalAssets", "BuildAdbLinuxX64", "BuildAdbLinuxArm64",
-    "BuildAdbWindowsX64", "BuildAdbMacX64", "BuildAdbMacArm64",
-    "BuildIosNativeX64", "BuildIosNativeArm64",
+    "BuildAdbWindowsX64", "BuildAdbMacX64", "BuildIosNativeX64",
+    CI_BUILD_ARM64_NATIVE_JOB,
 }
 CI_BUILD_NATIVE_NAMES = {
     "SaveVersion": "Resolve build version",
@@ -97,13 +101,13 @@ CI_BUILD_NATIVE_NAMES = {
     "BuildAdbLinuxArm64": "Source-built ADB helper linux-arm64",
     "BuildAdbWindowsX64": "Source-built ADB helper windows-x86_64",
     "BuildAdbMacX64": "Source-built ADB helper macos-x86_64",
-    "BuildAdbMacArm64": "Source-built ADB helper macos-arm64",
     "BuildIosNativeX64": "iOS native stack x86_64",
-    "BuildIosNativeArm64": "iOS native stack arm64",
+    CI_BUILD_ARM64_NATIVE_JOB: CI_BUILD_ARM64_NATIVE_NAME,
 }
 CI_BUILD_ORDINARY_EVENT = "(github.event_name != 'workflow_dispatch' || (inputs.environment-mode == 'off' && inputs.dependency-mode == 'off'))"
 CI_BUILD_NATIVE_EVENT = "(github.event_name == 'workflow_dispatch' && (inputs.dependency-mode == 'qualify' || inputs.dependency-mode == 'publish'))"
 CI_BUILD_NATIVE_IF = "${{ (" + CI_BUILD_ORDINARY_EVENT + " || " + CI_BUILD_NATIVE_EVENT + ") && !contains(github.event.head_commit.message, '[skip ci]') }}"
+CI_BUILD_NATIVE_ONLY_IF = "${{ " + CI_BUILD_NATIVE_EVENT + " && !contains(github.event.head_commit.message, '[skip ci]') }}"
 CI_BUILD_NATIVE_ROOT_IF = "${{ !cancelled() && (" + CI_BUILD_ORDINARY_EVENT + " || (" + CI_BUILD_NATIVE_EVENT[1:-1] + " && needs.DependencyModePreflight.result == 'success')) && !contains(github.event.head_commit.message, '[skip ci]') }}"
 CI_BUILD_ORDINARY_IF = "${{ " + CI_BUILD_ORDINARY_EVENT + " && !contains(github.event.head_commit.message, '[skip ci]') }}"
 CI_BUILD_ORDINARY_GATE_IF = "${{ always() && " + CI_BUILD_ORDINARY_EVENT + " }}"
@@ -150,8 +154,10 @@ CI_BUILD_ARTIFACT_PRODUCERS = {
     "adb-helper-package-support": "BuildAdbHelperLegalAssets",
     "adb-helper-legal-assets": "BuildAdbHelperLegalAssets",
     "ios-native-source-cache": "PrefetchIosNativeSources",
-    "ios-native-source-assets": "BuildIosNativeArm64",
+    "ios-native-source-assets": "MacArmPackages",
 }
+# Mode-exclusive alternate uploaders of the same logical artifact.
+CI_BUILD_ALTERNATE_ARTIFACT_PRODUCERS = {"ios-native-source-assets": {CI_BUILD_ARM64_NATIVE_JOB}}
 
 CI_BUILD_REQUIRED_ARTIFACT_CONSUMERS = {
     "cpm-cache": {
@@ -179,14 +185,16 @@ CI_BUILD_REQUIRED_ARTIFACT_CONSUMERS = {
         "BuildAdbLinuxArm64",
         "BuildAdbWindowsX64",
         "BuildAdbMacX64",
-        "BuildAdbMacArm64",
+        CI_BUILD_ARM64_NATIVE_JOB,
+        "MacArmPackages",
     },
     "adb-helper-package-core": {
         "BuildAdbLinuxX64",
         "BuildAdbLinuxArm64",
         "BuildAdbWindowsX64",
         "BuildAdbMacX64",
-        "BuildAdbMacArm64",
+        CI_BUILD_ARM64_NATIVE_JOB,
+        "MacArmPackages",
     },
     "adb-helper-package-support": {
         "LinuxPackages",
@@ -195,19 +203,20 @@ CI_BUILD_REQUIRED_ARTIFACT_CONSUMERS = {
         "WindowsPackages",
     },
     "adb-helper-legal-assets": set(),
-    "ios-native-source-cache": {"BuildIosNativeX64", "BuildIosNativeArm64"},
+    "ios-native-source-cache": {"BuildIosNativeX64", CI_BUILD_ARM64_NATIVE_JOB, "MacArmPackages"},
 }
 
 CI_BUILD_REQUIRED_MOBILE_ANCESTORS = {
     "LinuxPackages": {"BuildAdbLinuxX64"},
     "MacPackages": {"BuildAdbMacX64", "BuildIosNativeX64"},
-    "MacArmPackages": {"BuildAdbMacArm64", "BuildIosNativeArm64"},
     "WindowsPackages": {"BuildAdbWindowsX64"},
 }
 
 
 CI_BUILD_ARTIFACT_CONDITIONS = {
-    ("BuildIosNativeArm64", "uploads", "ios-native-source-assets"):
+    ("MacArmPackages", "uploads", "ios-native-source-assets"):
+        "${{ env.klogg_ios_architecture == 'arm64' }}",
+    (CI_BUILD_ARM64_NATIVE_JOB, "uploads", "ios-native-source-assets"):
         "${{ env.klogg_ios_architecture == 'arm64' }}",
     ("LinuxPackages", "downloads", "linuxdeployqt"):
         "${{ env.klogg_config_os == 'ubuntu_appimage' }}",
@@ -817,7 +826,73 @@ def workflow_job_steps(
             raise ValueError(f"workflow job {job} uses unknown steps alias {alias}")
         direct_steps[job] = anchors[alias]
 
-    return direct_steps
+    return resolve_workflow_step_aliases(direct_steps)
+
+
+STEP_ANCHOR_RE = re.compile(r"^(?P<indent>\s*)-\s+&(?P<name>[A-Za-z0-9_-]+)\s*$")
+STEP_ALIAS_RE = re.compile(r"^(?P<indent>\s*)-\s+\*(?P<name>[A-Za-z0-9_-]+)\s*$")
+
+
+def workflow_step_anchor(step: list[str]) -> str | None:
+    match = STEP_ANCHOR_RE.match(step[0]) if step else None
+    return match.group("name") if match else None
+
+
+def workflow_step_alias(step: list[str]) -> str | None:
+    if not step or any(strip_yaml_comment(line) for line in step[1:]):
+        return None
+    match = STEP_ALIAS_RE.match(step[0])
+    return match.group("name") if match else None
+
+
+def resolve_workflow_step_aliases(
+    job_steps: dict[str, list[list[str]]],
+) -> dict[str, list[list[str]]]:
+    """Expand per-step `- &name` anchors and `- *name` aliases.
+
+    An anchored step `- &name` + `  key: value` is normalized to `- key: value`
+    so every consumer parses it exactly like an ordinary step. Aliases resolve
+    to that normalized step, letting one job compose steps from several shared
+    step lists without duplicating their bodies.
+    """
+    anchored: dict[str, list[str]] = {}
+    origins: dict[str, int] = {}
+    normalized: dict[str, list[list[str]]] = {}
+    for job, steps in job_steps.items():
+        result: list[list[str]] = []
+        for step in steps:
+            name = workflow_step_anchor(step)
+            if name is None:
+                result.append(step)
+                continue
+            if name in anchored:
+                # A whole-list alias (`steps: *list`) shares the anchored step objects.
+                if origins[name] != id(step):
+                    raise ValueError(f"workflow step anchor is duplicated: {name}")
+                result.append(anchored[name])
+                continue
+            origins[name] = id(step)
+            indent = STEP_ANCHOR_RE.match(step[0]).group("indent")
+            body = [line for line in step[1:]]
+            first = next((index for index, line in enumerate(body) if strip_yaml_comment(line)), None)
+            if first is None:
+                raise ValueError(f"workflow step anchor has no step body: {name}")
+            merged = [f"{indent}- {body[first].lstrip()}"] + body[:first] + body[first + 1:]
+            anchored[name] = merged
+            result.append(merged)
+        normalized[job] = result
+    for job, steps in normalized.items():
+        resolved: list[list[str]] = []
+        for step in steps:
+            name = workflow_step_alias(step)
+            if name is None:
+                resolved.append(step)
+            elif name not in anchored:
+                raise ValueError(f"workflow job {job} uses unknown step alias {name}")
+            else:
+                resolved.append(anchored[name])
+        normalized[job] = resolved
+    return normalized
 
 
 WINDOWS_TEST_JOBS = ("WindowsPackages", "WindowsAsan")
@@ -1818,7 +1893,7 @@ def ci_build_environment_mode_issues(text: str) -> list[str]:
             }
             or any(workflow_job_direct_value(gate, field) is not None
                    for field in ("secrets", "runs-on", "steps", "environment", "continue-on-error"))):
-        issues.append("CI dependency caller must require exact nine producer results and read-only local Gate")
+        issues.append("CI dependency caller must require exact eight producer results and read-only local Gate")
     observer = blocks.get("IosHostEvidence", [])
     observer_permissions = workflow_mapping_block(observer, "permissions", 4)
     observer_inputs = workflow_mapping_block(observer, "with", 4)
@@ -2005,16 +2080,82 @@ def native_overlap_workflow_issues(text: str, job: str, *, platform: str = "macO
                 return [message]
         elif "continue-on-error" in rows[tests[0]][0]:
             return [message]
+        native_phase_end = -1
+        if job == "MacArmPackages":
+            # The folded arm64 producers (checked by ci_build_arm64_fold_issues)
+            # save their own verified native caches before the app build starts.
+            handoffs = [i for i, (fields, _) in enumerate(rows) if fields.get("name") == CI_BUILD_ARM64_HANDOFF_STEP]
+            if len(handoffs) != 1 or not handoffs[0] < prepare:
+                return [message]
+            native_phase_end = handoffs[0]
         for i, (fields, children) in enumerate(rows):
             uses = fields.get("uses", "")
             if (uses in {"./.github/actions/save-verified-compiler-cache", "./.github/actions/export-compiler-object-artifact",
-                         "./.github/actions/upload-release-artifact"} and i <= package[0]):
+                         "./.github/actions/upload-release-artifact"} and native_phase_end < i <= package[0]):
                 return [message]
             if prepare < i < finalize and uses.startswith("actions/upload-artifact@"):
                 return [message]
     except (KeyError, TypeError, ValueError):
         return [message]
     return []
+
+
+def ci_build_arm64_fold_issues(text: str) -> list[str]:
+    """Keep the folded macOS arm64 producers byte-identical to the shared anchors.
+
+    GitHub frequently fails to acquire capacity-constrained macos-26 runners, so
+    arm64 builds ADB + iOS (+ package in ordinary runs) in a single job. Both
+    arm64 jobs must compose exactly the reviewed x86_64 producer and package
+    steps, so no step can drift or be silently omitted.
+    """
+    issues: list[str] = []
+    blocks = workflow_job_blocks(text)
+    try:
+        steps = workflow_job_steps(text)
+    except ValueError as error:
+        return [str(error)]
+    adb = steps.get("BuildAdbMacX64", [])
+    ios = steps.get("BuildIosNativeX64", [])
+    mac = steps.get("MacPackages", [])
+    if not adb or not ios or not mac:
+        return ["CI arm64 fold requires the reviewed x86_64 ADB, iOS and package step lists"]
+    native = blocks.get(CI_BUILD_ARM64_NATIVE_JOB, [])
+    needs = workflow_job_needs(text)
+    outputs = workflow_mapping_block(native, "outputs", 4)
+    expected_outputs = {
+        "adb_artifact_id": "${{ steps.upload_candidate.outputs.artifact-id }}",
+        "adb_candidate_sha256": "${{ steps.candidate.outputs.candidate-sha256 }}",
+        "adb_archive_sha256": "${{ steps.candidate.outputs.archive-sha256 }}",
+        "adb_full_artifact_id": "${{ steps.upload_full.outputs.artifact-id }}",
+        "ios_artifact_id": "${{ steps.ios_upload_candidate.outputs.artifact-id }}",
+        "ios_candidate_sha256": "${{ steps.ios_candidate.outputs.candidate-sha256 }}",
+        "ios_archive_sha256": "${{ steps.ios_candidate.outputs.archive-sha256 }}",
+        "ios_full_artifact_id": "${{ steps.resolve_full_artifact.outputs.artifact-id }}",
+    }
+    if (workflow_job_direct_value(native, "if") != CI_BUILD_NATIVE_ONLY_IF
+            or workflow_job_direct_value(native, "name") != CI_BUILD_NATIVE_NAME_PREFIX + CI_BUILD_ARM64_NATIVE_NAME
+            or workflow_job_direct_value(native, "runs-on") != "macos-26"
+            or workflow_job_direct_value(native, "permissions") != "*artifact_attestation_permissions"
+            or needs.get(CI_BUILD_ARM64_NATIVE_JOB) != {"BuildAdbHelperLegalAssets", "SaveVersion", "PrefetchIosNativeSources"}
+            or outputs is None
+            or {key: value for key, (value, _) in outputs.items()} != expected_outputs
+            or steps.get(CI_BUILD_ARM64_NATIVE_JOB) != adb + ios[1:]):
+        issues.append("CI dependency-mode arm64 producers must run the exact shared ADB and iOS steps on one macos-26 runner")
+    package = blocks.get("MacArmPackages", [])
+    rows = steps.get("MacArmPackages", [])
+    handoff = [index for index, step in enumerate(rows)
+               if workflow_step_fields(step)[0].get("name") == CI_BUILD_ARM64_HANDOFF_STEP]
+    folded = (len(handoff) == 1
+              and rows[:handoff[0]] == mac[:1] + adb[1:] + ios[1:]
+              and rows[handoff[0] + 1:] == mac[1:])
+    if (not folded
+            or workflow_job_direct_value(package, "runs-on") != "macos-26"
+            or workflow_job_direct_value(package, "permissions") != "*artifact_attestation_permissions"
+            or not {"BuildAdbHelperLegalAssets", "PrefetchIosNativeSources"} <= needs.get("MacArmPackages", set())):
+        issues.append("CI MacArmPackages must fold the exact shared ADB and iOS producer steps before packaging")
+    elif "KLOGG_IN_JOB_ADB_ARTIFACT_ID" not in "\n".join(rows[handoff[0]]):
+        issues.append("CI MacArmPackages must hand exact in-job native artifact IDs to the rendezvous")
+    return issues
 
 
 def ci_build_workflow_issues(text: str) -> list[str]:
@@ -2164,7 +2305,7 @@ def ci_build_workflow_issues(text: str) -> list[str]:
             for job, job_actions in artifacts.items()
             if artifact in job_actions["uploads"]
         }
-        if owners != {producer}:
+        if owners - CI_BUILD_ALTERNATE_ARTIFACT_PRODUCERS.get(artifact, set()) != {producer}:
             issues.append(
                 f"CI artifact {artifact} must be uploaded only by {producer}, got {sorted(owners)}"
             )
@@ -2197,6 +2338,11 @@ def ci_build_workflow_issues(text: str) -> list[str]:
         for artifact, producer in CI_BUILD_ARTIFACT_PRODUCERS.items()
     }
     expected_steps.update(
+        (producer, "uploads", artifact)
+        for artifact, producers in CI_BUILD_ALTERNATE_ARTIFACT_PRODUCERS.items()
+        for producer in producers
+    )
+    expected_steps.update(
         (consumer, "downloads", artifact)
         for artifact, consumers in CI_BUILD_REQUIRED_ARTIFACT_CONSUMERS.items()
         for consumer in consumers
@@ -2219,6 +2365,7 @@ def ci_build_workflow_issues(text: str) -> list[str]:
         issues.append("CI gate must run with if: always() for ordinary events only")
     issues.extend(ci_build_environment_mode_issues(text))
     issues.extend(ci_build_adb_source_transport_issues(text))
+    issues.extend(ci_build_arm64_fold_issues(text))
     for job in WINDOWS_TEST_JOBS:
         environment = workflow_mapping_block(job_blocks.get(job, []), "env", 4)
         if environment is None or environment.get("KLOGG_CONFIG_ARCH", (None,))[0] != "x64":
@@ -5143,9 +5290,11 @@ def native_macos_identity_issues(workflow: str, catalog: dict, adb_lock: dict,
     try:
         targets = catalog["targets"]
         toolchains = adb_lock["toolchains"]
-        for arch, runner, suffix in (("x86_64", "macos-26-intel", "X64"),
-                                     ("arm64", "macos-26", "Arm64")):
-            for job in ("BuildAdbMac" + suffix, "BuildIosNative" + suffix):
+        for arch, runner, producer_jobs in (
+                ("x86_64", "macos-26-intel", ("BuildAdbMacX64", "BuildIosNativeX64")),
+                # Both arm64 producers share one capacity-constrained macos-26 runner.
+                ("arm64", "macos-26", (CI_BUILD_ARM64_NATIVE_JOB, "MacArmPackages"))):
+            for job in producer_jobs:
                 if workflow_job_direct_value(jobs.get(job, []), "runs-on") != runner:
                     issues.append(f"{job}: native macOS runner differs from the reviewed lock")
             ios = targets["ios-" + arch]

@@ -29,17 +29,28 @@ class EarlyMacCompilationTest(unittest.TestCase):
         block = QUALITY.workflow_job_blocks(text)[job]
         needs = QUALITY.workflow_job_direct_value(block, 'needs')
         ancestors = QUALITY.workflow_job_ancestors(QUALITY.workflow_job_needs(text), job)
-        expected_producers = (
-            ("BuildAdbMacX64", "BuildIosNativeX64")
-            if job == "MacPackages"
-            else ("BuildAdbMacArm64", "BuildIosNativeArm64")
-        )
-        for producer in expected_producers:
-            self.assertIn(producer, ancestors)
         rows = steps(text, job)
+        handoff = -1
+        if job == "MacPackages":
+            for producer in ("BuildAdbMacX64", "BuildIosNativeX64"):
+                self.assertIn(producer, ancestors)
+        else:
+            # MacArmPackages folds both arm64 native producers in-job to avoid
+            # extra capacity-constrained macos-26 runner allocations.
+            for ancestor in ("BuildAdbHelperLegalAssets", "PrefetchIosNativeSources"):
+                self.assertIn(ancestor, ancestors)
+            handoff = next(i for i, (fields, _) in enumerate(rows)
+                           if fields.get('name') == QUALITY.CI_BUILD_ARM64_HANDOFF_STEP)
+            adb_build = next(i for i, (fields, _) in enumerate(rows)
+                             if fields.get('uses') == './.github/actions/build-adb-helper')
+            ios_build = next(i for i, (fields, _) in enumerate(rows)
+                             if fields.get('name') == 'Build disconnected thin iOS native stack')
+            self.assertLess(adb_build, ios_build)
+            self.assertLess(ios_build, handoff)
         prepare = next(i for i, (fields, children) in enumerate(rows)
                        if fields.get('uses') == './.github/actions/agent-build'
                        and children.get('with', {}).get('phase') == 'prepare')
+        self.assertLess(handoff, prepare)
         rendezvous = next(i for i, (fields, _) in enumerate(rows)
                           if fields.get('id') == 'native-ready')
         final = next(i for i, (fields, children) in enumerate(rows)
@@ -75,7 +86,10 @@ class EarlyMacCompilationTest(unittest.TestCase):
             if fields.get('uses') in ('./.github/actions/save-verified-compiler-cache',
                                       './.github/actions/export-compiler-object-artifact',
                                       './.github/actions/upload-release-artifact'):
-                self.assertLess(package, i, 'preliminary objects must never be published')
+                if i > handoff:
+                    self.assertLess(package, i, 'preliminary objects must never be published')
+                else:
+                    self.assertLess(i, prepare, 'folded native caches must finish before app compilation')
         self.assertEqual(found, native_ids)
 
     def test_lint_accepts_runtime_dependencies_only_with_all_overlap_guards(self):

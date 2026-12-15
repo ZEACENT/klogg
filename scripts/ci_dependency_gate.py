@@ -31,7 +31,7 @@ from ci_dependency_catalog import validate_catalog
 from ci_dependency_full_evidence import (MAX_FULL_TAR_BYTES, _unpack_full,
                                          _validate_jobs, reviewed_runners,
                                          verify_full_evidence)
-from ci_dependency_pipeline import BUILDER_JOBS, qualify_from_repo
+from ci_dependency_pipeline import BUILDER_IDS, BUILDER_JOBS, builder_result, qualify_from_repo
 from ci_dependency_lock import _source
 from ci_environment_registry import REPOSITORY, _json
 from verify_adb_helper_artifact import (validate_overlay_receipt, validate_source_set_receipt,
@@ -418,7 +418,7 @@ def run_gate(*, repo_root: pathlib.Path, output_dir: pathlib.Path, mode: str,
     targets = validate_catalog(catalog)
     require_reviewed_ios_host_tools(targets)
     require(isinstance(needs, dict) and set(needs) == set(BUILDER_JOBS.values()) | {LEGAL_JOB},
-            "expected seven builders and independently trusted legal job in toJSON(needs)")
+            "expected seven-target builder jobs and independently trusted legal job in toJSON(needs)")
     prefix = f"/actions/runs/{source['run_id']}"
     run = api.get_json(prefix)
     require(run.get("head_sha") == source["sha"] and run.get("run_attempt") == source["run_attempt"]
@@ -441,7 +441,10 @@ def run_gate(*, repo_root: pathlib.Path, output_dir: pathlib.Path, mode: str,
     candidate_metadata, full_metadata, downloads, full_downloads, core_archives = [], [], {}, {}, {}
     builders = []
     for target_id, row in sorted(targets.items()):
-        result = needs[BUILDER_JOBS[target_id]]
+        try:
+            result = builder_result(needs, target_id)
+        except ValueError as error:
+            raise GateError("missing successful builder needs result") from error
         require(isinstance(result, dict) and result.get("result") == "success"
                 and isinstance(result.get("outputs"), dict), "missing successful builder needs result")
         outputs = result["outputs"]
@@ -463,7 +466,7 @@ def run_gate(*, repo_root: pathlib.Path, output_dir: pathlib.Path, mode: str,
                                         "archive": core[row["archive_name"]]}
         core_archives[target_id] = core[row["archive_name"]]
         full_downloads[int(full_id)] = full[full_name + ".tar.gz"]
-        builders.append({"job_id": BUILDER_JOBS[target_id], "conclusion": result["result"],
+        builders.append({"job_id": BUILDER_IDS[target_id], "conclusion": result["result"],
                          "outputs": {field: outputs.get(field) for field in
                                      ("artifact_id", "candidate_sha256", "archive_sha256")}})
     require(len(set(full_downloads) | set(downloads) | {int(value) for value in support_ids.values()}) == 16,
@@ -471,7 +474,8 @@ def run_gate(*, repo_root: pathlib.Path, output_dir: pathlib.Path, mode: str,
     for field, identifier in support_ids.items():
         require(metadata_by_id.get(int(identifier)) == api.get_json(f"/actions/artifacts/{identifier}"),
                 f"{field} artifact not listed in parent run")
-    bundles = {target_id: fetch_attestation_bundle(api, full_downloads[int(needs[BUILDER_JOBS[target_id]]["outputs"]["full_artifact_id"])], source)
+    outputs_by_target = {target_id: builder_result(needs, target_id)["outputs"] for target_id in targets}
+    bundles = {target_id: fetch_attestation_bundle(api, full_downloads[int(outputs_by_target[target_id]["full_artifact_id"])], source)
                for target_id in sorted(targets)}
     trusted = verify_full_evidence(repo_root=root, source=source, run=run, attempt_jobs=jobs,
                                    needs={key: needs[key] for key in BUILDER_JOBS.values()},
@@ -479,16 +483,16 @@ def run_gate(*, repo_root: pathlib.Path, output_dir: pathlib.Path, mode: str,
                                    candidate_archives=core_archives, bundles=bundles,
                                    catalog=catalog, workflow_text=workflow_text)
     legal = _legal_closure(api, support_ids, root, {
-        target_id: full_downloads[int(needs[BUILDER_JOBS[target_id]]["outputs"]["full_artifact_id"])]
+        target_id: full_downloads[int(outputs_by_target[target_id]["full_artifact_id"])]
         for target_id in targets if target_id.startswith("adb-")},
-        {target_id: downloads[int(needs[BUILDER_JOBS[target_id]]["outputs"]["artifact_id"])]
+        {target_id: downloads[int(outputs_by_target[target_id]["artifact_id"])]
          for target_id in targets if target_id.startswith("adb-")})
     receipts = qualify_from_repo(root, source, builders, candidate_metadata, downloads,
                                  trusted_environment=trusted)
     require(set(receipts) == set(targets), "qualification omitted reviewed native target")
     material = {}
     for target_id in sorted(targets):
-        outputs = needs[BUILDER_JOBS[target_id]]["outputs"]
+        outputs = outputs_by_target[target_id]
         full_id, candidate_id = int(outputs["full_artifact_id"]), int(outputs["artifact_id"])
         material[target_id] = signed_material_for_target(
             target_id=target_id, source=source, full_id=full_id,

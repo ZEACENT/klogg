@@ -854,7 +854,8 @@ class AdbHelperReleaseContractTest(unittest.TestCase):
             "BuildAdbLinuxArm64",
             "BuildAdbWindowsX64",
             "BuildAdbMacX64",
-            "BuildAdbMacArm64",
+            "BuildNativeMacArm64",
+            "MacArmPackages",
         }
         for job in helper_jobs:
             with self.subTest(helper=job):
@@ -937,7 +938,7 @@ class AdbHelperReleaseContractTest(unittest.TestCase):
         self.assertEqual(upload["compression-level"], "0")
 
         for job in ("BuildAdbLinuxX64", "BuildAdbLinuxArm64", "BuildAdbWindowsX64",
-                    "BuildAdbMacX64", "BuildAdbMacArm64"):
+                    "BuildAdbMacX64", "BuildNativeMacArm64", "MacArmPackages"):
             with self.subTest(job=job):
                 steps = [CI_MODULE.workflow_step_fields(step) for step in jobs[job]]
                 build_index, (_, children) = next(
