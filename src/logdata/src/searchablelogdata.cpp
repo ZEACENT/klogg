@@ -93,7 +93,7 @@ klogg::vector<QString> SearchableLogData::RawLines::decodeLinesStrict() const
              && text.endsWith( QChar::CarriageReturn ) ) {
             text.chop( 1 );
         }
-        text = processLogLine( std::move( text ), ansiProcessingMode, prefilterPattern ).text;
+        text = interpretationPolicy().processLine( std::move( text ) ).text;
         lines.push_back( std::move( text ) );
         start = end;
     }
@@ -140,8 +140,7 @@ klogg::vector<QString> SearchableLogData::RawLines::decodeLines() const
                  && decodedLine.endsWith( QChar::CarriageReturn ) ) {
                 decodedLine.chop( 1 );
             }
-            decodedLine = processLogLine( std::move( decodedLine ), ansiProcessingMode,
-                                          prefilterPattern ).text;
+            decodedLine = interpretationPolicy().processLine( std::move( decodedLine ) ).text;
 
             decodedLines.push_back( std::move( decodedLine ) );
 
@@ -190,8 +189,8 @@ klogg::vector<klogg::vector<AnsiColorSpan>> SearchableLogData::RawLines::decodeL
                  && decodedLine.endsWith( QChar::CarriageReturn ) ) {
                 decodedLine.chop( 1 );
             }
-            colors.push_back( processLogLine( std::move( decodedLine ), ansiProcessingMode,
-                                               prefilterPattern ).colorSpans );
+            colors.push_back(
+                interpretationPolicy().processLine( std::move( decodedLine ) ).colorSpans );
 
             lineStart = lineEnd;
         }
@@ -220,9 +219,8 @@ SearchableLogData::RawLines::Utf8Block SearchableLogData::RawLines::buildUtf8Blo
     const auto* rawData = buffer.empty() ? "" : buffer.data();
     const std::string_view rawView{ rawData, buffer.size() };
     const auto inspected = inspectUtf8( rawView, textDecoder.encodingParams, trailingCrPolicy );
-    const bool ansiNoop = ansiProcessingMode == AnsiProcessingMode::Plain
-                          || rawView.find( '\x1b' ) == std::string_view::npos;
-    const bool plainUtf8 = ansiNoop && prefilterPattern.pattern().isEmpty() && inspected.compatible;
+    const bool plainUtf8 = interpretationPolicy().isPlainPassThrough( rawView )
+                           && inspected.compatible;
     bool directlyFramed = plainUtf8 && !inspected.hasRecordHeader && !inspected.hasTerminalCr;
     if ( plainUtf8 ) {
         qint64 start = 0;

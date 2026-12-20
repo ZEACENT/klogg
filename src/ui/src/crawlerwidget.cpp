@@ -983,15 +983,7 @@ void CrawlerWidget::deleteMarkLinesFromFiltered( const klogg::vector<LineNumber>
 
 QFont CrawlerWidget::configuredViewFont() const
 {
-    const auto& config = Configuration::get();
-    QFont font = config.mainFont();
-    font.setKerning( false );
-    font.setFixedPitch( true );
-    if ( config.forceFontAntialiasing() ) {
-        font.setStyleStrategy( QFont::PreferAntialias );
-    }
-    font.setBold( config.useBoldFont() );
-    return font;
+    return AbstractCrawlerWidget::configuredViewFont( Configuration::get() );
 }
 
 void CrawlerWidget::setFollowAllowedWithoutFileWatch( bool allowed )
@@ -1018,9 +1010,8 @@ void CrawlerWidget::setFollowAllowedWithoutFileWatch( bool allowed )
 void CrawlerWidget::configureFilteredView( FilteredView* view ) const
 {
     const auto& config = Configuration::get();
-    view->setLineNumbersVisible( config.filteredLineNumbersVisible() );
-    view->allowFollowMode( followAllowedWithoutFileWatch_ || config.anyFileWatchEnabled() );
-    view->updateFont( configuredViewFont() );
+    applyFilteredViewConfiguration(
+        view, config, followAllowedWithoutFileWatch_ || config.anyFileWatchEnabled() );
     if ( logMainView_ && view->isFollowEnabled() != logMainView_->isFollowEnabled() ) {
         view->followSet( logMainView_->isFollowEnabled() );
     }
@@ -1029,22 +1020,15 @@ void CrawlerWidget::configureFilteredView( FilteredView* view ) const
 void CrawlerWidget::applyConfiguration()
 {
     const auto& config = Configuration::get();
-    const auto font = configuredViewFont();
 
     LOG_DEBUG << "CrawlerWidget::applyConfiguration";
     registerShortcuts();
 
-    logData_->setAnsiProcessingMode( configuredAnsiProcessingMode( config ) );
-    logData_->setPrefilter( {} );
+    logData_->setInterpretationPolicy( configuredLineInterpretationPolicy( config ) );
 
-    logMainView_->setLineNumbersVisible( config.mainLineNumbersVisible() );
-
-    const auto isFollowModeAllowed
-        = followAllowedWithoutFileWatch_ || config.anyFileWatchEnabled();
-    logMainView_->allowFollowMode( isFollowModeAllowed );
+    applyMainViewConfiguration( logMainView_, config, followAllowedWithoutFileWatch_ );
     overview_.setVisible( config.isOverviewVisible() );
     logMainView_->refreshOverview();
-    logMainView_->updateFont( font );
 
     for ( auto i = 0; i < tabbedFilteredView_->count(); ++i ) {
         auto fv = qobject_cast<FilteredView*>( tabbedFilteredView_->widget( i ) );

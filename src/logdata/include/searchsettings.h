@@ -5,8 +5,10 @@
 
 #include "ansicolorprocessor.h"
 #include "configuration.h"
+#include "lineinterpretationpolicy.h"
 
 AnsiProcessingMode configuredAnsiProcessingMode( const Configuration& config );
+klogg::LineInterpretationPolicy configuredLineInterpretationPolicy( const Configuration& config );
 
 // Capture on the request owner's thread, never in a dispatched operation.
 struct SearchSettings {
@@ -14,7 +16,7 @@ struct SearchSettings {
     uint32_t matchingThreads = 1;
     bool useBlockScan = true;
     RegexpEngine backend = RegexpEngine::QRegularExpression;
-    AnsiProcessingMode ansiProcessingMode = AnsiProcessingMode::Plain;
+    klogg::LineInterpretationPolicy interpretation;
 
     static SearchSettings capture();
 };

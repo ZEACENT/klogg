@@ -1751,7 +1751,7 @@ TEST_CASE( "FolderSearchResults ANSI Strip and Render match single-file LogData 
     RegularExpression expression{ RegularExpressionPattern{ QStringLiteral( "ERROR" ) } };
     auto matcher = expression.createMatcher();
     FolderSearchEngine::ScanSettings settings;
-    settings.search.ansiProcessingMode = AnsiProcessingMode::Strip;
+    settings.search.interpretation.ansiMode = AnsiProcessingMode::Strip;
     settings.defaultEncodingMib = 106;
     auto group = FolderSearchEngine::scanFileWithSettings( path, *matcher, settings );
     REQUIRE( group.matches.size() == 1u );
@@ -1792,4 +1792,58 @@ TEST_CASE( "FolderSearchResults ANSI Strip and Render match single-file LogData 
             CHECK( folderSpans[ idx ].background == singleSpans[ idx ].background );
         }
     }
+}
+
+TEST_CASE( "FolderSearchResults setInterpretationPolicy matches single-file LogData with ANSI and prefilter",
+           "[folder][single-file-parity][ansi][prefilter]" )
+{
+    QTemporaryDir dir;
+    REQUIRE( dir.isValid() );
+    const auto path = QDir( dir.path() ).filePath( QStringLiteral( "prefilter-results.log" ) );
+    const QByteArray payload
+        = QByteArrayLiteral( "[123] \x1b[31mERROR\x1b[0m message\n[456] plain\n" );
+    {
+        QFile file( path );
+        REQUIRE( file.open( QIODevice::WriteOnly ) );
+        REQUIRE( file.write( payload ) == payload.size() );
+    }
+
+    const QRegularExpression prefilter( QStringLiteral( "^\\[\\d+\\]\\s*" ),
+                                        QRegularExpression::CaseInsensitiveOption );
+    klogg::LineInterpretationPolicy policy;
+    policy.ansiMode = AnsiProcessingMode::Render;
+    policy.prefilterPattern = prefilter;
+
+    RegularExpression expression{ RegularExpressionPattern{ QStringLiteral( "^ERROR" ) } };
+    auto matcher = expression.createMatcher();
+    FolderSearchEngine::ScanSettings settings;
+    settings.search.interpretation = policy;
+    settings.defaultEncodingMib = 106;
+    auto group = FolderSearchEngine::scanFileWithSettings( path, *matcher, settings );
+    REQUIRE( group.matches.size() == 1u );
+
+    FolderSearchResults results;
+    results.setResults( { std::move( group ) } );
+    results.setInterpretationPolicy( policy );
+
+    LogData singleLog;
+    QSignalSpy loadedSpy( &singleLog, &SearchableLogData::loadingFinished );
+    singleLog.attachFile( path );
+    REQUIRE( loadedSpy.wait( 5000 ) );
+    singleLog.setInterpretationPolicy( policy );
+
+    const auto snapshot = results.createReadSnapshot( klogg::SnapshotScope::PresentedRows );
+    REQUIRE( results.getNbLine() == 2_lcount );
+    CHECK( results.getLineString( 1_lnum ) == QStringLiteral( "ERROR message" ) );
+    CHECK( results.getLineString( 1_lnum ) == singleLog.getLineString( 0_lnum ) );
+    CHECK( snapshot->lineString( 0_lnum ) == singleLog.getLineString( 0_lnum ) );
+
+    const auto folderSpans = results.getLineAnsiColors( 1_lnum );
+    const auto singleSpans = singleLog.getLineAnsiColors( 0_lnum );
+    REQUIRE( folderSpans.size() == singleSpans.size() );
+    REQUIRE( folderSpans.size() == 1u );
+    CHECK( folderSpans[ 0 ].startColumn == 0_lcol );
+    CHECK( folderSpans[ 0 ].length == 5_length );
+    CHECK( folderSpans[ 0 ].foreground == singleSpans[ 0 ].foreground );
+    CHECK( folderSpans[ 0 ].background == singleSpans[ 0 ].background );
 }

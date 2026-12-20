@@ -1,6 +1,9 @@
 #include "abstractcrawlerwidget.h"
 
+#include <QFont>
+
 #include "abstractlogview.h"
+#include "configuration.h"
 
 std::vector<AbstractCrawlerWidget::PaneInventoryEntry> AbstractCrawlerWidget::paneInventory() const
 {
@@ -56,4 +59,42 @@ AbstractCrawlerWidget::createPaneSnapshot( Pane pane, klogg::SnapshotScope scope
 {
     const auto* view = reviewPane( pane );
     return view ? view->createPaneSnapshot( scope ) : klogg::LogSnapshot::Ptr{};
+}
+
+QFont AbstractCrawlerWidget::configuredViewFont( const Configuration& config )
+{
+    QFont font = config.mainFont();
+    font.setKerning( false );
+    font.setFixedPitch( true );
+    if ( config.forceFontAntialiasing() ) {
+        font.setStyleStrategy( QFont::PreferAntialias );
+    }
+    font.setBold( config.useBoldFont() );
+    return font;
+}
+
+void AbstractCrawlerWidget::applyMainViewConfiguration( AbstractLogView* view,
+                                                        const Configuration& config,
+                                                        bool followAllowedWithoutFileWatch )
+{
+    if ( view == nullptr ) {
+        return;
+    }
+    view->setLineNumbersVisible( config.mainLineNumbersVisible() );
+    view->allowFollowMode( followAllowedWithoutFileWatch || config.anyFileWatchEnabled() );
+    view->updateFont( configuredViewFont( config ) );
+}
+
+void AbstractCrawlerWidget::applyFilteredViewConfiguration( AbstractLogView* view,
+                                                            const Configuration& config,
+                                                            std::optional<bool> followAllowed )
+{
+    if ( view == nullptr ) {
+        return;
+    }
+    view->setLineNumbersVisible( config.filteredLineNumbersVisible() );
+    if ( followAllowed.has_value() ) {
+        view->allowFollowMode( *followAllowed );
+    }
+    view->updateFont( configuredViewFont( config ) );
 }

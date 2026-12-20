@@ -1648,14 +1648,24 @@ TEST_CASE( "klogg::search::matchRawLines matches block-scan and per-line modes i
     auto* utf8Codec = QTextCodec::codecForName( "UTF-8" );
     REQUIRE( utf8Codec != nullptr );
     const EncodingParameters utf8Params( utf8Codec );
+    klogg::LineInterpretationPolicy renderPolicy;
+    renderPolicy.ansiMode = AnsiProcessingMode::Render;
+    klogg::LineInterpretationPolicy stripPolicy;
+    stripPolicy.ansiMode = AnsiProcessingMode::Strip;
+    klogg::LineInterpretationPolicy prefilterPolicy;
+    prefilterPolicy.prefilterPattern
+        = QRegularExpression( QStringLiteral( "^\\[\\d+\\]\\s*" ),
+                              QRegularExpression::CaseInsensitiveOption );
     CHECK( klogg::search::canBorrowNormalizedUtf8( "plain utf8 line\n", utf8Params,
-                                                   AnsiProcessingMode::Render ) );
+                                                   renderPolicy ) );
     CHECK( klogg::search::canBorrowNormalizedUtf8( "plain utf8 line\n", utf8Params,
-                                                   AnsiProcessingMode::Strip ) );
+                                                   stripPolicy ) );
     CHECK_FALSE( klogg::search::canBorrowNormalizedUtf8( "\x1b[31mred\x1b[0m\n", utf8Params,
-                                                         AnsiProcessingMode::Render ) );
+                                                         renderPolicy ) );
     CHECK_FALSE( klogg::search::canBorrowNormalizedUtf8( "\x1b[31mred\x1b[0m\n", utf8Params,
-                                                         AnsiProcessingMode::Strip ) );
+                                                         stripPolicy ) );
+    CHECK_FALSE( klogg::search::canBorrowNormalizedUtf8( "[12] plain\n", utf8Params,
+                                                         prefilterPolicy ) );
 
     for ( const auto ansiMode : { AnsiProcessingMode::Plain, AnsiProcessingMode::Strip,
                                   AnsiProcessingMode::Render } ) {
@@ -1718,7 +1728,7 @@ TEST_CASE( "FolderSearchEngine inherits single-file ANSI processing in fast and 
                 FolderSearchEngine::ScanSettings settings;
                 settings.search.useBlockScan = blockScan;
                 settings.search.backend = RegexpEngine::QRegularExpression;
-                settings.search.ansiProcessingMode = ansiMode;
+                settings.search.interpretation.ansiMode = ansiMode;
                 settings.defaultEncodingMib = 106;
 
                 RegularExpression exprError{ RegularExpressionPattern{ QStringLiteral( "^ERROR" ) } };
@@ -1753,4 +1763,67 @@ TEST_CASE( "FolderSearchEngine inherits single-file ANSI processing in fast and 
             }
         }
     }
+}
+
+TEST_CASE( "klogg::search::scanSingleFile and FolderSearchEngine inherit ANSI and prefilter policy",
+           "[folder][single-file-parity][ansi][prefilter]" )
+{
+    QTemporaryDir dir;
+    REQUIRE( dir.isValid() );
+
+    const QByteArray payload = QByteArrayLiteral(
+        "[100] info\n[200] \x1b[31mERROR\x1b[0m boom\n[300] tail\n" );
+    const auto path = writeFile( dir, "prefilter.log", payload );
+
+    const QRegularExpression prefilter( QStringLiteral( "^\\[\\d+\\]\\s*" ),
+                                        QRegularExpression::CaseInsensitiveOption );
+
+    RegularExpression expr{ RegularExpressionPattern{ QStringLiteral( "^ERROR" ) } };
+    auto matcher = expr.createMatcher();
+
+    for ( const bool blockScan : { true, false } ) {
+        for ( const int contextBefore : { 0, 1 } ) {
+            CAPTURE( blockScan, contextBefore );
+
+            klogg::search::SingleFileScanOptions options;
+            options.search.useBlockScan = blockScan;
+            options.search.backend = RegexpEngine::QRegularExpression;
+            options.search.interpretation.ansiMode = AnsiProcessingMode::Render;
+            options.search.interpretation.prefilterPattern = prefilter;
+            options.defaultEncodingMib = 106;
+            options.context = { contextBefore, 0 };
+
+            std::vector<klogg::search::SingleFileMatchRecord> records;
+            klogg::search::SingleFileScanHooks hooks;
+            hooks.onMatch = [ &records ]( const klogg::search::SingleFileMatchRecord& rec ) {
+                records.push_back( rec );
+            };
+
+            const auto summary = klogg::search::scanSingleFile( path, *matcher, options, hooks );
+            CHECK_FALSE( summary.unreadable );
+            CHECK_FALSE( summary.skippedBinary );
+            CHECK_FALSE( summary.readError );
+            CHECK( summary.totalLines == 3_lcount );
+            REQUIRE( records.size() == static_cast<size_t>( contextBefore + 1 ) );
+            CHECK( records.back().localLine == 1_lnum );
+            CHECK( records.back().lineLength == 10_length ); // "ERROR boom"
+
+            FolderSearchEngine::ScanSettings folderSettings;
+            folderSettings.search = options.search;
+            folderSettings.defaultEncodingMib = 106;
+            const auto group = FolderSearchEngine::scanFileWithSettings(
+                path, *matcher, folderSettings, FolderSearchEngine::DefaultBlockSize, {},
+                klogg::folder::ContextOptions{ contextBefore, 0 } );
+            REQUIRE( group.matches.size() == records.size() );
+            CHECK( group.matches.back().localLine == 1_lnum );
+            CHECK( group.matches.back().lineLength == 10_length );
+        }
+    }
+
+    // Binary sample short-circuits cleanly.
+    const auto binaryPath = writeFile( dir, "bin.dat", QByteArrayLiteral( "abc\0def\n" ) );
+    klogg::search::SingleFileScanOptions binOptions;
+    binOptions.defaultEncodingMib = 106;
+    const auto binSummary = klogg::search::scanSingleFile( binaryPath, *matcher, binOptions, {} );
+    CHECK( binSummary.skippedBinary );
 }

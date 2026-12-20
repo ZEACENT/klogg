@@ -16,6 +16,13 @@ AnsiProcessingMode configuredAnsiProcessingMode( const Configuration& config )
     return AnsiProcessingMode::Plain;
 }
 
+klogg::LineInterpretationPolicy configuredLineInterpretationPolicy( const Configuration& config )
+{
+    return { configuredAnsiProcessingMode( config ),
+             {},
+             klogg::LineInterpretationPolicy::TrailingCrPolicy::StripFramingCr };
+}
+
 SearchSettings SearchSettings::capture()
 {
     const auto& config = Configuration::get();
@@ -25,5 +32,5 @@ SearchSettings SearchSettings::capture()
         : 1;
     return { std::max( 1, config.searchReadBufferSizeLines() ),
              static_cast<uint32_t>( threads ), config.useBlockScan(), config.regexpEngine(),
-             configuredAnsiProcessingMode( config ) };
+             configuredLineInterpretationPolicy( config ) };
 }

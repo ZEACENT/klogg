@@ -34,6 +34,8 @@
 
 class AbstractLogView;
 class ColorLabelsController;
+class Configuration;
+class QFont;
 class SearchToolbar;
 namespace klogg { class ReviewMarksOwner; }
 
@@ -209,6 +211,11 @@ class AbstractCrawlerWidget : public ViewInterface {
 
   protected:
     AbstractCrawlerWidget() = default;
+    static QFont configuredViewFont( const Configuration& config );
+    static void applyMainViewConfiguration( AbstractLogView* view, const Configuration& config,
+                                            bool followAllowedWithoutFileWatch );
+    static void applyFilteredViewConfiguration( AbstractLogView* view, const Configuration& config,
+                                                std::optional<bool> followAllowed = std::nullopt );
     // Borrowed only for the synchronous owner-thread call, never retained.
     virtual const AbstractLogView* reviewPane( Pane ) const { return nullptr; }
     struct PaneReference {

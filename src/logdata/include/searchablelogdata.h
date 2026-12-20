@@ -14,6 +14,7 @@
 #include "abstractlogdata.h"
 #include "ansicolorprocessor.h"
 #include "encodingdetector.h"
+#include "lineinterpretationpolicy.h"
 #include "loadingstatus.h"
 
 class LogFilteredData;
@@ -26,7 +27,7 @@ class SearchableLogData : public AbstractLogData {
 
   public:
     struct RawLines {
-        enum class TrailingCrPolicy : std::uint8_t { StripFramingCr, Preserve };
+        using TrailingCrPolicy = klogg::LineInterpretationPolicy::TrailingCrPolicy;
         // Indexed files still include framing CR; capture payloads have already
         // removed it at ingestion and may end in a literal data CR.
         TrailingCrPolicy trailingCrPolicy = TrailingCrPolicy::StripFramingCr;
@@ -41,6 +42,16 @@ class SearchableLogData : public AbstractLogData {
         AnsiProcessingMode ansiProcessingMode = AnsiProcessingMode::Plain;
 
       public:
+        klogg::LineInterpretationPolicy interpretationPolicy() const
+        {
+            return { ansiProcessingMode, prefilterPattern, trailingCrPolicy };
+        }
+        void setInterpretationPolicy( const klogg::LineInterpretationPolicy& policy )
+        {
+            ansiProcessingMode = policy.ansiMode;
+            prefilterPattern = policy.prefilterPattern;
+            trailingCrPolicy = policy.trailingCrPolicy;
+        }
         klogg::vector<QString> decodeLines() const;
         klogg::vector<QString> decodeLinesStrict() const;
         klogg::vector<klogg::vector<AnsiColorSpan>> decodeLineAnsiColors() const;
@@ -105,6 +116,11 @@ class SearchableLogData : public AbstractLogData {
     virtual QTextCodec* getDetectedEncoding() const = 0;
     virtual void setPrefilter( const QString& prefilterPattern ) = 0;
     virtual void setAnsiProcessingMode( AnsiProcessingMode mode ) = 0;
+    virtual void setInterpretationPolicy( const klogg::LineInterpretationPolicy& policy )
+    {
+        setAnsiProcessingMode( policy.ansiMode );
+        setPrefilter( policy.prefilterPattern.pattern() );
+    }
     virtual RawLines getLinesRaw( LineNumber first, LinesCount number ) const = 0;
 
   Q_SIGNALS:

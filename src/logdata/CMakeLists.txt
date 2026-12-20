@@ -35,9 +35,11 @@ add_library(
   ${CMAKE_CURRENT_SOURCE_DIR}/include/logfiltereddata.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/logfiltereddataworker.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/pagedsearchresults.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/include/lineinterpretationpolicy.h
   ${CMAKE_CURRENT_SOURCE_DIR}/include/searchsettings.h
   ${CMAKE_CURRENT_SOURCE_DIR}/src/searchsettings.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/include/singlefilesearch.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/singlefilesearch.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/include/searchpreparation.h
   ${CMAKE_CURRENT_SOURCE_DIR}/src/searchpreparation.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/include/linetypes.h

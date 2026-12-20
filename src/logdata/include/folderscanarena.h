@@ -4,6 +4,7 @@
 #include "ansicolorprocessor.h"
 #include "encodingdetector.h"
 #include "indexedcontent.h"
+#include "lineinterpretationpolicy.h"
 #include "logsnapshot.h"
 #include "searchablelogdata.h"
 
@@ -37,15 +38,15 @@ class ScannedFileContent {
     // Framing always belongs to the scanned source. The supplied codec changes
     // interpretation of record content, never its retained byte boundaries.
     QString readRecord( qint64 offset, qint64 length, const QByteArray& displayCodec,
-                        AnsiProcessingMode ansiMode = AnsiProcessingMode::Plain ) const;
+                        const klogg::LineInterpretationPolicy& policy = {} ) const;
     QString readLine( LineNumber line, const QByteArray& displayCodec,
-                      AnsiProcessingMode ansiMode = AnsiProcessingMode::Plain ) const;
-    klogg::vector<AnsiColorSpan> readRecordAnsiColors( qint64 offset, qint64 length,
-                                                       const QByteArray& displayCodec,
-                                                       AnsiProcessingMode ansiMode ) const;
-    klogg::vector<AnsiColorSpan> readLineAnsiColors( LineNumber line,
-                                                     const QByteArray& displayCodec,
-                                                     AnsiProcessingMode ansiMode ) const;
+                      const klogg::LineInterpretationPolicy& policy = {} ) const;
+    klogg::vector<AnsiColorSpan> readRecordAnsiColors(
+        qint64 offset, qint64 length, const QByteArray& displayCodec,
+        const klogg::LineInterpretationPolicy& policy ) const;
+    klogg::vector<AnsiColorSpan> readLineAnsiColors(
+        LineNumber line, const QByteArray& displayCodec,
+        const klogg::LineInterpretationPolicy& policy ) const;
     uint64_t sourceBytesForLine( LineNumber line ) const;
     const QByteArray& codecName() const { return codecName_; }
     qint64 byteSize() const { return byteSize_; }
@@ -57,9 +58,9 @@ class ScannedFileContent {
 
   private:
     friend class ScanArena;
-    SearchableLogData::RawLines makeRecordRawLines( qint64 offset, qint64 length,
-                                                    const QByteArray& displayCodec,
-                                                    AnsiProcessingMode ansiMode ) const;
+    SearchableLogData::RawLines makeRecordRawLines(
+        qint64 offset, qint64 length, const QByteArray& displayCodec,
+        const klogg::LineInterpretationPolicy& policy ) const;
     std::pair<qint64, qint64> lineByteRange( LineNumber line ) const;
     IndexedContentSnapshot::Ptr bytes_;
     IndexedContentSnapshot::Ptr rowEnds_;

@@ -155,7 +155,7 @@ int privatePreparationChild( bool search )
         dispatcher = std::thread( [&, snapshot, completion = std::move( finished )]() mutable {
             if ( search ) {
                 const auto outcome = prepareFullSearch( { snapshot, RegularExpressionPattern{ QStringLiteral( "hit" ) },
-                    { 1, 2, false, RegexpEngine::QRegularExpression }, 0_lnum, {} }, cancelled );
+                    { 1, 2, false, RegexpEngine::QRegularExpression, {} }, 0_lnum, {} }, cancelled );
                 completion.set_value( outcome.status == SearchPreparation::Status::Ready );
             } else {
                 const auto outcome = prepareFileSource( path, {}, cancelled );

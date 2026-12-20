@@ -20,33 +20,37 @@
 #ifndef KLOGG_SINGLEFILESEARCH_H
 #define KLOGG_SINGLEFILESEARCH_H
 
-#include <QRegularExpression>
+#include <QByteArray>
+#include <QString>
 #include <QTextDecoder>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string_view>
 #include <utility>
 
-#include "ansicolorprocessor.h"
 #include "encodingdetector.h"
+#include "lineinterpretationpolicy.h"
 #include "linetypes.h"
 #include "regularexpression.h"
 #include "searchablelogdata.h"
+#include "searchsettings.h"
+
+class QTextCodec;
 
 namespace klogg::search {
 
 inline bool canBorrowNormalizedUtf8( std::string_view bytes, const EncodingParameters& params,
-                                     AnsiProcessingMode ansiMode,
-                                     const QRegularExpression& prefilter = {} )
+                                     const LineInterpretationPolicy& policy = {} )
 {
-    const bool ansiNoop = ansiMode == AnsiProcessingMode::Plain
-                          || bytes.find( '\x1b' ) == std::string_view::npos;
-    return ansiNoop && prefilter.pattern().isEmpty()
-           && SearchableLogData::RawLines::canBorrowNormalizedUtf8( bytes, params );
+    return policy.isPlainPassThrough( bytes )
+           && SearchableLogData::RawLines::canBorrowNormalizedUtf8( bytes, params,
+                                                                    policy.trailingCrPolicy );
 }
 
 template <typename OnMatch>
@@ -104,10 +108,10 @@ void matchRawLines( const PatternMatcher& matcher, const SearchableLogData::RawL
 
 inline std::string_view normalizeRecordToUtf8( std::string_view rawRecord, LineNumber lineNumber,
                                                const EncodingParameters& params,
-                                               AnsiProcessingMode ansiMode,
+                                               const LineInterpretationPolicy& policy,
                                                std::optional<SearchableLogData::RawLines>& storage )
 {
-    if ( canBorrowNormalizedUtf8( rawRecord, params, ansiMode ) ) {
+    if ( canBorrowNormalizedUtf8( rawRecord, params, policy ) ) {
         return rawRecord;
     }
     auto& raw = storage.emplace();
@@ -117,10 +121,64 @@ inline std::string_view normalizeRecordToUtf8( std::string_view rawRecord, LineN
     // shared strict decoding for complete and EOF records.
     raw.endOfLines.push_back( static_cast<qint64>( rawRecord.size() ) + params.lineFeedWidth );
     raw.textDecoder = { std::make_unique<QTextDecoder>( params.codec ), params };
-    raw.ansiProcessingMode = ansiMode;
+    raw.setInterpretationPolicy( policy );
     const auto block = raw.buildUtf8Block();
     return block.lines.front();
 }
+
+struct SingleFileContextOptions {
+    int before = 0;
+    int after = 0;
+};
+
+struct SingleFileScanOptions {
+    SearchSettings search;
+    int defaultEncodingMib = -1;
+    qint64 blockSize = 1 << 20;
+    qint64 fastPathMaxBytes = 16LL * 1024 * 1024;
+    int binaryDetectionWindow = 32 * 1024;
+    SingleFileContextOptions context{};
+};
+
+enum class SingleFileRecordRole : std::uint8_t { Match, Context };
+
+struct SingleFileMatchRecord {
+    LineNumber localLine = 0_lnum;
+    OffsetInFile lineStartByte = 0_offset;
+    OffsetInFile lineEndByte = 0_offset;
+    LineLength lineLength = 0_length;
+    SingleFileRecordRole role = SingleFileRecordRole::Match;
+};
+
+struct SingleFileScanHooks {
+    std::function<bool()> shouldStop;
+    std::function<void( QTextCodec* )> onCodecDetected;
+    std::function<void( const QByteArray& )> onRawBytes;
+    std::function<void( const qint64*, size_t )> onLineEndsBatch;
+    std::function<void( const SingleFileMatchRecord& )> onMatch;
+};
+
+struct SingleFileScanSummary {
+    QTextCodec* sourceCodec = nullptr;
+    LinesCount totalLines = 0_lcount;
+    bool skippedBinary = false;
+    bool unreadable = false;
+    bool stoppedBeforeScan = false;
+    bool readError = false;
+};
+
+struct EncodedSampleProbe {
+    bool isBinary = false;
+    QTextCodec* codec = nullptr;
+    EncodingParameters params;
+};
+
+EncodedSampleProbe probeTextSample( std::string_view sample, int defaultEncodingMib,
+                                    int binaryDetectionWindow );
+
+SingleFileScanSummary scanSingleFile( const QString& path, const PatternMatcher& matcher,
+                                      const SingleFileScanOptions& options,
+                                      const SingleFileScanHooks& hooks );
 
 } // namespace klogg::search
 

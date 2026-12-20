@@ -1124,7 +1124,7 @@ void FolderCrawlerWidget::createPane()
 {
     auto results = std::make_shared<FolderSearchResults>();
     results->setMarksStore( &folderMarks_ );
-    results->setAnsiProcessingMode( configuredAnsiProcessingMode( Configuration::get() ) );
+    results->setInterpretationPolicy( configuredLineInterpretationPolicy( Configuration::get() ) );
     appendPane( makePane( results ) );
 }
 
@@ -1512,50 +1512,38 @@ void FolderCrawlerWidget::applyConfiguration()
     // intentionally NOT a signalMux document (it lacks the file/live-source
     // slots the mux routes), so optionsChanged is delivered directly.
     const auto& config = Configuration::get();
-
-    QFont font = config.mainFont();
-    font.setKerning( false );
-    font.setFixedPitch( true );
-    if ( config.forceFontAntialiasing() ) {
-        font.setStyleStrategy( QFont::PreferAntialias );
-    }
-    font.setBold( config.useBoldFont() );
-
-    mainView_->setLineNumbersVisible( config.mainLineNumbersVisible() );
-    const auto ansiMode = configuredAnsiProcessingMode( config );
+    const auto policy = configuredLineInterpretationPolicy( config );
     if ( placeholderData_ != nullptr ) {
-        placeholderData_->setAnsiProcessingMode( ansiMode );
+        placeholderData_->setInterpretationPolicy( policy );
     }
     if ( currentMainData_ != nullptr ) {
-        currentMainData_->setAnsiProcessingMode( ansiMode );
+        currentMainData_->setInterpretationPolicy( policy );
     }
     if ( pendingMainData_ != nullptr ) {
-        pendingMainData_->setAnsiProcessingMode( ansiMode );
+        pendingMainData_->setInterpretationPolicy( policy );
     }
     for ( auto& entry : mainViewCache_ ) {
         if ( entry.first != nullptr ) {
-            entry.first->setAnsiProcessingMode( ansiMode );
+            entry.first->setInterpretationPolicy( policy );
         }
     }
     // Follow-mode parity with CrawlerWidget (crawlerwidget.cpp:866-867): the
     // elastic pull-to-follow hook is only armed while file watching is on.
-    mainView_->allowFollowMode( config.anyFileWatchEnabled() );
+    applyMainViewConfiguration( mainView_, config, false );
     overview_.setVisible( config.isOverviewVisible() );
     mainView_->refreshOverview();
     // Re-feed the minimap when it just became visible: marks/matches changed
     // while it was hidden never reached the Overview model (refreshFileOverview
     // no-ops while hidden), so a re-shown overview would draw stale ticks.
     refreshFileOverview( currentMainFilePath_ );
-    mainView_->updateFont( font );
     // Apply font + line-numbers to EVERY pane (Keep-results snapshots included),
     // mirroring CrawlerWidget looping over all result tabs.
     for ( auto& pane : panes_ ) {
         if ( pane != nullptr && pane->results != nullptr ) {
-            pane->results->setAnsiProcessingMode( ansiMode );
+            pane->results->setInterpretationPolicy( policy );
         }
         if ( pane != nullptr && pane->view != nullptr ) {
-            pane->view->setLineNumbersVisible( config.filteredLineNumbersVisible() );
-            pane->view->updateFont( font );
+            applyFilteredViewConfiguration( pane->view, config );
         }
     }
 
@@ -2532,7 +2520,7 @@ void FolderCrawlerWidget::openFileInMainView( const QString& filePath, LineNumbe
     pendingMainFilePath_ = filePath;
     setPendingJumpPayload( localLine, nLines, startCol, nSymbols );
     pendingMainData_ = std::make_shared<LogData>();
-    pendingMainData_->setAnsiProcessingMode( configuredAnsiProcessingMode( Configuration::get() ) );
+    pendingMainData_->setInterpretationPolicy( configuredLineInterpretationPolicy( Configuration::get() ) );
     pendingLoadStartRevision_ = mainViewOpenRequestRevision_;
 
     // Store the connection so its lifetime is tied to the open it serves: the
