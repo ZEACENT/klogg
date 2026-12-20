@@ -177,9 +177,17 @@ bool migrateLegacySegmentsIfNeeded( const QString& captureDirPath, const QString
                 offset += written;
             }
         }
-        if ( segmentHadBytes ) {
-            hasWrittenSegment = true;
+        if ( !segmentHadBytes ) {
+            // Legacy CaptureStore treated a 0-byte segment file as one sealed empty row.
+            if ( staged.write( "\n", 1 ) != 1 ) {
+                staged.cancelWriting();
+                LOG_WARNING << "Failed to write migrated empty legacy segment "
+                            << captureLogPath.toStdString();
+                return false;
+            }
+            previousEndedWithNewline = true;
         }
+        hasWrittenSegment = true;
     }
 
     if ( !staged.commit() ) {
@@ -421,6 +429,7 @@ LiveStreamFileSink::LiveStreamFileSink( QString captureId, std::shared_ptr<LogDa
     }
 
     syncTrailingNewlineStateFromFile( activeBackingPath_ );
+    pendingGenerationSeparator_ = !lastWrittenByteWasNewline_;
 
     if ( !logData_->attachManagedFile( activeBackingPath_ ) ) {
         releaseOwnership();
@@ -1010,6 +1019,7 @@ bool LiveStreamFileSink::bindOutputFile( const QString& outputPath, LiveLogSaveA
             backingFile_ = std::move( nextBacking );
             activeBackingPath_ = outputPath;
             syncTrailingNewlineStateFromFile( activeBackingPath_ );
+            pendingGenerationSeparator_ = !lastWrittenByteWasNewline_;
             if ( previousBacking == tempCaptureLogPath_ && previousBacking != outputPath ) {
                 QFile::remove( previousBacking );
             }
@@ -1221,6 +1231,7 @@ bool LiveStreamFileSink::bindOutputFile( const QString& outputPath, LiveLogSaveA
             return failBind( CaptureOutputError::Reopen );
         }
         syncTrailingNewlineStateFromFile( activeBackingPath_ );
+        pendingGenerationSeparator_ = !lastWrittenByteWasNewline_;
     }
 
     stripMirror_.close();
@@ -1318,6 +1329,9 @@ bool LiveStreamFileSink::recreateDeletedPreserveOutput()
         backingFile_ = std::move( reopened );
         activeBackingPath_ = boundOutputFile_;
         syncTrailingNewlineStateFromFile( activeBackingPath_ );
+        if ( inputFinished_ ) {
+            pendingGenerationSeparator_ = !lastWrittenByteWasNewline_;
+        }
         if ( tempCaptureLogPath_ != boundOutputFile_ ) {
             QFile::remove( tempCaptureLogPath_ );
         }
@@ -1343,6 +1357,9 @@ bool LiveStreamFileSink::recreateDeletedPreserveOutput()
     backingFile_ = std::move( recreated.output );
     activeBackingPath_ = boundOutputFile_;
     syncTrailingNewlineStateFromFile( activeBackingPath_ );
+    if ( inputFinished_ ) {
+        pendingGenerationSeparator_ = !lastWrittenByteWasNewline_;
+    }
     if ( tempCaptureLogPath_ != boundOutputFile_ ) {
         QFile::remove( tempCaptureLogPath_ );
     }
