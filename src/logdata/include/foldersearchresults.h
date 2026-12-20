@@ -135,6 +135,10 @@ class FolderSearchResults : public AbstractLogData {
     void setEncodingOverrideForFile( const QString& filePath, const QByteArray& encoding );
     void clearEncodingOverrideForFile( const QString& filePath );
 
+    // ANSI escape sequence handling, matching single-file LogData semantics.
+    void setAnsiProcessingMode( AnsiProcessingMode mode );
+    AnsiProcessingMode ansiProcessingMode() const;
+
     // The total number of matches in a group (always shown on the header, even
     // when collapsed). Returns 0 for an out-of-range fileId.
     klogg::folder::FileId groupCount() const;
@@ -267,6 +271,7 @@ class FolderSearchResults : public AbstractLogData {
   protected:
     QString doGetLineString( LineNumber line ) const override;
     QString doGetExpandedLineString( LineNumber line ) const override;
+    klogg::vector<AnsiColorSpan> doGetLineAnsiColors( LineNumber line ) const override;
     klogg::vector<QString> doGetLines( LineNumber first, LinesCount number ) const override;
     klogg::vector<QString> doGetExpandedLines( LineNumber first, LinesCount number ) const override;
     LineNumber doGetLineNumber( LineNumber index ) const override;
@@ -362,21 +367,24 @@ class FolderSearchResults : public AbstractLogData {
     bool isLineMarked( const QString& filePath, LineNumber localLine ) const;
     QString headerText( klogg::folder::FileId fileId ) const;
     QString marksGroupHeader( size_t marksGroupIndex ) const;
-    QString readMatchLine( klogg::folder::FileId fileId, size_t matchIndex ) const;
+    QString readMatchLine( klogg::folder::FileId fileId, size_t matchIndex,
+                           AnsiProcessingMode ansiMode ) const;
     // Fetch the text of a marked source line by (filePath, localLine) (marked
     // non-match lines have no MatchRecord offset). Byte-newline-safe encodings
     // (UTF-8 / single-byte, the common case) seek to the line and read just it,
     // scaling to any file size; multi-byte/stateful codecs use the (capped)
     // whole-file decoded-line cache.
-    QString readMarkLine( const QString& filePath, LineNumber localLine, QTextCodec* codec ) const;
+    QString readMarkLine( const QString& filePath, LineNumber localLine, QTextCodec* codec,
+                          AnsiProcessingMode ansiMode ) const;
     QString readRetainedMarkLine( const QString& filePath, LineNumber localLine, QTextCodec* codec,
-                                 const klogg::folder::ScannedFileContent::Ptr& source ) const;
+                                  const klogg::folder::ScannedFileContent::Ptr& source,
+                                  AnsiProcessingMode ansiMode ) const;
     // Caller holds fileIoMutex_; both retained and legacy marked rows share the
     // existing aggregate text/entry budgets rather than allocating per member.
     QString cacheMarkText( const QString& key, QString text ) const;
     void ensureMarkLines( const QString& filePath, QTextCodec* codec ) const;
-    QString readMarkLineSeek( const QString& filePath, LineNumber localLine,
-                              QTextCodec* codec ) const;
+    QString readMarkLineSeek( const QString& filePath, LineNumber localLine, QTextCodec* codec,
+                              AnsiProcessingMode ansiMode ) const;
     // Lock-free body of markLineTextStatus: the caller passes the row identity
     // (filePath + codec) captured UNDER dataMutex_, so the status decision
     // cannot drift to a different row when a streaming commit reshuffles
@@ -497,6 +505,7 @@ class FolderSearchResults : public AbstractLogData {
     // API still works for the view layer and must not override source
     // interpretation.
     QByteArray displayEncodingName_ = "UTF-8";
+    AnsiProcessingMode ansiProcessingMode_ = AnsiProcessingMode::Plain;
 };
 
 #endif // FOLDERSEARCHRESULTS_H

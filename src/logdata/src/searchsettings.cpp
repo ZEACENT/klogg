@@ -5,6 +5,17 @@
 
 #include "configuration.h"
 
+AnsiProcessingMode configuredAnsiProcessingMode( const Configuration& config )
+{
+    if ( config.renderAnsiColorSequences() ) {
+        return AnsiProcessingMode::Render;
+    }
+    if ( config.hideAnsiColorSequences() ) {
+        return AnsiProcessingMode::Strip;
+    }
+    return AnsiProcessingMode::Plain;
+}
+
 SearchSettings SearchSettings::capture()
 {
     const auto& config = Configuration::get();
@@ -13,5 +24,6 @@ SearchSettings SearchSettings::capture()
         ? std::max( 1, configuredThreads == 0 ? tbb::info::default_concurrency() : configuredThreads )
         : 1;
     return { std::max( 1, config.searchReadBufferSizeLines() ),
-             static_cast<uint32_t>( threads ), config.useBlockScan(), config.regexpEngine() };
+             static_cast<uint32_t>( threads ), config.useBlockScan(), config.regexpEngine(),
+             configuredAnsiProcessingMode( config ) };
 }

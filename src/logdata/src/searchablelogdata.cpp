@@ -218,10 +218,11 @@ SearchableLogData::RawLines::Utf8Block SearchableLogData::RawLines::buildUtf8Blo
     result.endOfLines.reserve( endOfLines.size() );
 
     const auto* rawData = buffer.empty() ? "" : buffer.data();
-    const auto inspected = inspectUtf8( std::string_view{ rawData, buffer.size() },
-                                        textDecoder.encodingParams, trailingCrPolicy );
-    const bool plainUtf8 = ansiProcessingMode == AnsiProcessingMode::Plain
-        && prefilterPattern.pattern().isEmpty() && inspected.compatible;
+    const std::string_view rawView{ rawData, buffer.size() };
+    const auto inspected = inspectUtf8( rawView, textDecoder.encodingParams, trailingCrPolicy );
+    const bool ansiNoop = ansiProcessingMode == AnsiProcessingMode::Plain
+                          || rawView.find( '\x1b' ) == std::string_view::npos;
+    const bool plainUtf8 = ansiNoop && prefilterPattern.pattern().isEmpty() && inspected.compatible;
     bool directlyFramed = plainUtf8 && !inspected.hasRecordHeader && !inspected.hasTerminalCr;
     if ( plainUtf8 ) {
         qint64 start = 0;

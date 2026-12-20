@@ -66,6 +66,7 @@
 #include "regularexpressionpattern.h"
 #include "savedsearches.h"
 #include "searchablelogdata.h"
+#include "searchsettings.h"
 #include "searchtoolbar.h"
 
 namespace {
@@ -1123,6 +1124,7 @@ void FolderCrawlerWidget::createPane()
 {
     auto results = std::make_shared<FolderSearchResults>();
     results->setMarksStore( &folderMarks_ );
+    results->setAnsiProcessingMode( configuredAnsiProcessingMode( Configuration::get() ) );
     appendPane( makePane( results ) );
 }
 
@@ -1520,6 +1522,21 @@ void FolderCrawlerWidget::applyConfiguration()
     font.setBold( config.useBoldFont() );
 
     mainView_->setLineNumbersVisible( config.mainLineNumbersVisible() );
+    const auto ansiMode = configuredAnsiProcessingMode( config );
+    if ( placeholderData_ != nullptr ) {
+        placeholderData_->setAnsiProcessingMode( ansiMode );
+    }
+    if ( currentMainData_ != nullptr ) {
+        currentMainData_->setAnsiProcessingMode( ansiMode );
+    }
+    if ( pendingMainData_ != nullptr ) {
+        pendingMainData_->setAnsiProcessingMode( ansiMode );
+    }
+    for ( auto& entry : mainViewCache_ ) {
+        if ( entry.first != nullptr ) {
+            entry.first->setAnsiProcessingMode( ansiMode );
+        }
+    }
     // Follow-mode parity with CrawlerWidget (crawlerwidget.cpp:866-867): the
     // elastic pull-to-follow hook is only armed while file watching is on.
     mainView_->allowFollowMode( config.anyFileWatchEnabled() );
@@ -1533,6 +1550,9 @@ void FolderCrawlerWidget::applyConfiguration()
     // Apply font + line-numbers to EVERY pane (Keep-results snapshots included),
     // mirroring CrawlerWidget looping over all result tabs.
     for ( auto& pane : panes_ ) {
+        if ( pane != nullptr && pane->results != nullptr ) {
+            pane->results->setAnsiProcessingMode( ansiMode );
+        }
         if ( pane != nullptr && pane->view != nullptr ) {
             pane->view->setLineNumbersVisible( config.filteredLineNumbersVisible() );
             pane->view->updateFont( font );
@@ -2512,6 +2532,7 @@ void FolderCrawlerWidget::openFileInMainView( const QString& filePath, LineNumbe
     pendingMainFilePath_ = filePath;
     setPendingJumpPayload( localLine, nLines, startCol, nSymbols );
     pendingMainData_ = std::make_shared<LogData>();
+    pendingMainData_->setAnsiProcessingMode( configuredAnsiProcessingMode( Configuration::get() ) );
     pendingLoadStartRevision_ = mainViewOpenRequestRevision_;
 
     // Store the connection so its lifetime is tied to the open it serves: the

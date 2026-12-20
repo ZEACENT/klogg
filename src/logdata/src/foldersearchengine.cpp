@@ -39,6 +39,7 @@
 #include "log.h"
 #include "regularexpression.h"
 #include "searchablelogdata.h"
+#include "singlefilesearch.h"
 
 namespace {
 
@@ -751,18 +752,29 @@ klogg::folder::FileGroup FolderSearchEngine::scanFileWithSettings( const QString
                             endOfLines.push_back( wbytes ); // sentinel: unterminated last line
                         }
 
-                        klogg::vector<uint64_t> matched;
-                        std::optional<SearchableLogData::RawLines> normalizedRows;
-                        SearchableLogData::RawLines::Utf8Block normalizedBlock;
-                        if ( SearchableLogData::RawLines::canBorrowNormalizedUtf8(
-                                 std::string_view{ wdata, static_cast<size_t>( wbytes ) }, fastParams ) ) {
-                            matcher.scanBuffer( wdata, static_cast<unsigned int>( wbytes ),
-                                                endOfLines, matched );
+                        const auto emitMatch = [ & ]( uint64_t matchedIdx, LineLength lineLength ) {
+                            const qint64 end = endOfLines[ matchedIdx ];
+                            const qint64 start = ( matchedIdx == 0u ) ? 0 : endOfLines[ matchedIdx - 1u ];
+                            klogg::folder::MatchRecord record;
+                            record.localLine = LineNumber( matchedIdx );
+                            record.lineStartByte = OffsetInFile( start );
+                            record.lineEndByte = OffsetInFile( end );
+                            record.lineLength = lineLength;
+                            record.matchLen = 0_length;
+                            record.role = klogg::folder::RecordRole::Match;
+                            group.matches.push_back( record );
+                        };
+                        const std::string_view wholeView{ wdata, static_cast<size_t>( wbytes ) };
+                        if ( klogg::search::canBorrowNormalizedUtf8(
+                                 wholeView, fastParams, settings.search.ansiProcessingMode ) ) {
+                            klogg::search::matchUtf8Block(
+                                matcher, wholeView, endOfLines, nullptr,
+                                settings.search.useBlockScan, emitMatch );
                         }
                         else {
                             // Keep original source boundaries/bytes for retention and
                             // row offsets; only matching and widths use canonical text.
-                            auto& raw = normalizedRows.emplace();
+                            SearchableLogData::RawLines raw;
                             raw.startLine = 0_lnum;
                             raw.buffer.assign( wdata, wdata + wbytes );
                             raw.endOfLines = endOfLines;
@@ -770,35 +782,9 @@ klogg::folder::FileGroup FolderSearchEngine::scanFileWithSettings( const QString
                                 ++raw.endOfLines.back();
                             }
                             raw.textDecoder = { std::make_unique<QTextDecoder>( fastCodec ), fastParams };
-                            normalizedBlock = raw.buildUtf8Block();
-                            matcher.scanBuffer( normalizedBlock.buffer.data(),
-                                static_cast<unsigned int>( normalizedBlock.buffer.size() ),
-                                normalizedBlock.endOfLines, matched );
-                        }
-                        // scanBuffer returns matched line indices ascending and
-                        // deduped (occupancy-vector collect), which is exactly the
-                        // localLine-ascending, deduped order the results layer expects.
-
-                        group.matches.reserve( matched.size() );
-                        for ( const uint64_t idx : matched ) {
-                            const qint64 end = endOfLines[ idx ];
-                            const qint64 start = ( idx == 0u ) ? 0 : endOfLines[ idx - 1u ];
-                            // Content excludes the trailing LF (it sits at end-1).
-                            const qint64 contentLen
-                                = ( end > start && wdata[ end - 1 ] == '\n' ) ? end - 1 - start
-                                                                              : end - start;
-                            const auto lineView = normalizedRows
-                                ? normalizedBlock.lines[ static_cast<size_t>( idx ) ]
-                                : std::string_view( wdata + start,
-                                    static_cast<size_t>( std::max<qint64>( contentLen, 0 ) ) );
-                            klogg::folder::MatchRecord record;
-                            record.localLine = LineNumber( idx );
-                            record.lineStartByte = OffsetInFile( start );
-                            record.lineEndByte = OffsetInFile( end );
-                            record.lineLength = getUntabifiedLength( lineView );
-                            record.matchLen = 0_length;
-                            record.role = klogg::folder::RecordRole::Match;
-                            group.matches.push_back( record );
+                            raw.ansiProcessingMode = settings.search.ansiProcessingMode;
+                            klogg::search::matchRawLines(
+                                matcher, raw, settings.search.useBlockScan, emitMatch );
                         }
                         retainedLines = LinesCount( endOfLines.size() );
                         retain( whole );
@@ -860,17 +846,8 @@ klogg::folder::FileGroup FolderSearchEngine::scanFileWithSettings( const QString
         auto recordLine = [ & ]( std::string_view lineView, OffsetInFile startByte,
                                  OffsetInFile endByte ) {
             std::optional<SearchableLogData::RawLines> normalized;
-            if ( !SearchableLogData::RawLines::canBorrowNormalizedUtf8( lineView, params ) ) {
-                auto& raw = normalized.emplace();
-                raw.startLine = localLine;
-                raw.buffer.assign( lineView.begin(), lineView.end() );
-                // The splitter excludes the physical separator. Shared decoding
-                // accepts this synthetic boundary for complete and EOF records.
-                raw.endOfLines.push_back( static_cast<qint64>( lineView.size() ) + params.lineFeedWidth );
-                raw.textDecoder = { std::make_unique<QTextDecoder>( params.codec ), params };
-                const auto block = raw.buildUtf8Block();
-                lineView = block.lines.front();
-            }
+            lineView = klogg::search::normalizeRecordToUtf8(
+                lineView, localLine, params, settings.search.ansiProcessingMode, normalized );
             const bool isMatch = matcher.hasMatch( lineView );
             // Count every consumed line, not only matches/context. Source identity
             // existence must survive presentation filtering, including zero-match files.

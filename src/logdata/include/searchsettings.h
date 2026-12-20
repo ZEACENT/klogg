@@ -3,7 +3,10 @@
 
 #include <cstdint>
 
+#include "ansicolorprocessor.h"
 #include "configuration.h"
+
+AnsiProcessingMode configuredAnsiProcessingMode( const Configuration& config );
 
 // Capture on the request owner's thread, never in a dispatched operation.
 struct SearchSettings {
@@ -11,6 +14,7 @@ struct SearchSettings {
     uint32_t matchingThreads = 1;
     bool useBlockScan = true;
     RegexpEngine backend = RegexpEngine::QRegularExpression;
+    AnsiProcessingMode ansiProcessingMode = AnsiProcessingMode::Plain;
 
     static SearchSettings capture();
 };

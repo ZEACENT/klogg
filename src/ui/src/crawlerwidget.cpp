@@ -49,6 +49,7 @@
 #include "log.h"
 #include "qtcompat/qtcompat.h"
 #include "searchgeneration.h"
+#include "searchsettings.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1033,15 +1034,7 @@ void CrawlerWidget::applyConfiguration()
     LOG_DEBUG << "CrawlerWidget::applyConfiguration";
     registerShortcuts();
 
-    if ( config.renderAnsiColorSequences() ) {
-        logData_->setAnsiProcessingMode( AnsiProcessingMode::Render );
-    }
-    else if ( config.hideAnsiColorSequences() ) {
-        logData_->setAnsiProcessingMode( AnsiProcessingMode::Strip );
-    }
-    else {
-        logData_->setAnsiProcessingMode( AnsiProcessingMode::Plain );
-    }
+    logData_->setAnsiProcessingMode( configuredAnsiProcessingMode( config ) );
     logData_->setPrefilter( {} );
 
     logMainView_->setLineNumbersVisible( config.mainLineNumbersVisible() );

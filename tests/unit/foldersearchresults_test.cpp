@@ -21,6 +21,7 @@
 
 #include "foldersearchresults.h"
 #include "foldersearchengine.h"
+#include "logdata.h"
 #include "regularexpression.h"
 #include "foldersearchtypes.h"
 #include "reviewmarks.h"
@@ -1732,4 +1733,63 @@ TEST_CASE( "Folder snapshot marked-row lookup reads requested rows rather than f
         * ( static_cast<uint64_t>( record.size() ) + 2U * sizeof( qint64 ) );
     REQUIRE( readWork > 0 );
     REQUIRE( readWork <= maximumReadWork );
+}
+
+TEST_CASE( "FolderSearchResults ANSI Strip and Render match single-file LogData output and spans",
+           "[folder][single-file-parity][ansi]" )
+{
+    QTemporaryDir dir;
+    REQUIRE( dir.isValid() );
+    const auto path = QDir( dir.path() ).filePath( QStringLiteral( "ansi-results.log" ) );
+    const QByteArray payload = QByteArrayLiteral( "\x1b[31mERROR\x1b[0m message\nplain mark\n" );
+    {
+        QFile file( path );
+        REQUIRE( file.open( QIODevice::WriteOnly ) );
+        REQUIRE( file.write( payload ) == payload.size() );
+    }
+
+    RegularExpression expression{ RegularExpressionPattern{ QStringLiteral( "ERROR" ) } };
+    auto matcher = expression.createMatcher();
+    FolderSearchEngine::ScanSettings settings;
+    settings.search.ansiProcessingMode = AnsiProcessingMode::Strip;
+    settings.defaultEncodingMib = 106;
+    auto group = FolderSearchEngine::scanFileWithSettings( path, *matcher, settings );
+    REQUIRE( group.matches.size() == 1u );
+
+    QHash<QString, std::set<uint64_t>> marks;
+    marks[ path ].insert( 0 );
+    marks[ path ].insert( 1 );
+
+    FolderSearchResults results;
+    results.setMarksStore( &marks );
+    results.setResults( { std::move( group ) } );
+
+    LogData singleLog;
+    QSignalSpy loadedSpy( &singleLog, &SearchableLogData::loadingFinished );
+    singleLog.attachFile( path );
+    REQUIRE( loadedSpy.wait( 5000 ) );
+
+    for ( const auto mode : { AnsiProcessingMode::Plain, AnsiProcessingMode::Strip,
+                              AnsiProcessingMode::Render } ) {
+        CAPTURE( static_cast<int>( mode ) );
+        results.setAnsiProcessingMode( mode );
+        singleLog.setAnsiProcessingMode( mode );
+
+        const auto snapshot = results.createReadSnapshot( klogg::SnapshotScope::PresentedRows );
+        // Row 0 is group header, row 1 is line 0 (match+mark), row 2 is line 1 (mark).
+        REQUIRE( results.getNbLine() == 3_lcount );
+        CHECK( results.getLineString( 1_lnum ) == singleLog.getLineString( 0_lnum ) );
+        CHECK( snapshot->lineString( 0_lnum ) == singleLog.getLineString( 0_lnum ) );
+        CHECK( results.getLineAnsiColors( 0_lnum ).empty() );
+
+        const auto folderSpans = results.getLineAnsiColors( 1_lnum );
+        const auto singleSpans = singleLog.getLineAnsiColors( 0_lnum );
+        REQUIRE( folderSpans.size() == singleSpans.size() );
+        for ( size_t idx = 0; idx < folderSpans.size(); ++idx ) {
+            CHECK( folderSpans[ idx ].startColumn == singleSpans[ idx ].startColumn );
+            CHECK( folderSpans[ idx ].length == singleSpans[ idx ].length );
+            CHECK( folderSpans[ idx ].foreground == singleSpans[ idx ].foreground );
+            CHECK( folderSpans[ idx ].background == singleSpans[ idx ].background );
+        }
+    }
 }
