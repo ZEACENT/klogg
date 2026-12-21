@@ -30,11 +30,13 @@
 #include "iconloader.h"
 #include "regularexpressionpattern.h"
 
+class Configuration;
 class QComboBox;
 class QCompleter;
 class QMenu;
 class QToolButton;
 class PredefinedFiltersComboBox;
+struct PredefinedFilter;
 class SavedSearches;
 
 // SearchToolbar is the single owner of the search-input QComboBox, the five
@@ -97,9 +99,24 @@ class SearchToolbar : public QWidget {
     bool canInstallFilterDraft( const FilterDraftSnapshot& expected, const FilterSpec& candidate ) const;
     bool installFilterDraft( const FilterDraftSnapshot& expected, const FilterSpec& candidate );
 
+    struct PatternValidation {
+        RegularExpressionPattern pattern;
+        bool isValid = false;
+        QString errorString;
+    };
+
     // --- Pattern contract (verbatim move of crawlerwidget.cpp:1976-1978) ---
     // isPlainText = !useRegexp is preserved exactly.
     RegularExpressionPattern currentRegularExpressionPattern() const;
+    PatternValidation validateCurrentPattern() const;
+
+    // Applies Configuration search defaults (auto-refresh, match-case, regex,
+    // boolean combining) to the toolbar toggles.
+    void applyDefaultConfiguration( const Configuration& config );
+    void applyPredefinedFilters( const QList<PredefinedFilter>& filters );
+    void clearPredefinedFilterSelection();
+    void clearSearchHistory();
+    void editSearchHistory( QWidget* dialogParent = nullptr );
 
     QString currentSearchText() const;
 

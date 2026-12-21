@@ -154,10 +154,8 @@ std::unique_ptr<CrawlerWidget::FilterUpdateStaging> CrawlerWidget::stageFilterUp
         state->destination = logData_->getNewFilteredData();
         captured->newPane = true;
         state->destination->setVisibility( resultVisibility( *captured ) );
-        const auto mode = captured->contextMode;
-        const auto context = captured->contextValue;
-        state->destination->setContextLines( mode == 1 || mode == 3 ? context : 0,
-                                            mode == 2 || mode == 3 ? context : 0 );
+        state->destination->setContextLines(
+            klogg::search::resolveContextOptions( captured->contextMode, captured->contextValue ) );
     }
     const auto& model = state->destination ? *state->destination : *logFilteredData_;
     captured->model = captureModelUpdate( model, *captured );
@@ -284,9 +282,7 @@ bool CrawlerWidget::FilterUpdatePublication::install()
         Q_UNUSED( inserted )
         owner.logFilteredData_ = staging.destination;
         owner.filteredView_ = staging.view.release();
-        if ( owner.qfSavedFocus_ != owner.logMainView_ && owner.qfSavedFocus_ != owner.filteredView_ ) {
-            owner.qfSavedFocus_.clear();
-        }
+        owner.clearStaleQuickFindFocus();
         owner.logMainView_->useNewFiltering( owner.logFilteredData_.get() );
         const auto index = owner.tabbedFilteredView_->addTab( owner.filteredView_, QString{} );
         owner.tabbedFilteredView_->setTabsClosable( true );
@@ -315,8 +311,9 @@ bool CrawlerWidget::FilterUpdatePublication::install()
     }
     owner.setAppliedSearchPattern( captured.candidate.text.isEmpty() ? RegularExpressionPattern{}
         : captured.candidate.regularExpressionPattern(), true );
-    owner.tabbedFilteredView_->setTabText( owner.tabbedFilteredView_->indexOf( owner.filteredView_ ),
-        QStringLiteral( "Find \"%1\"" ).arg( captured.candidate.text ) );
+    owner.tabbedFilteredView_->setTabText(
+        owner.tabbedFilteredView_->indexOf( owner.filteredView_ ),
+        AbstractCrawlerWidget::formatResultsTabTitle( captured.candidate.text ) );
     owner.printSearchInfoMessage( owner.nbMatches_ );
     state_->installedModel = owner.logFilteredData_.get();
     prepared.consumed = true;

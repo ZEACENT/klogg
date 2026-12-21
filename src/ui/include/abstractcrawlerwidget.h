@@ -23,9 +23,11 @@
 #include "viewinterface.h"
 #include "logsnapshot.h"
 #include "reviewpanemetadata.h"
+#include "searchcontext.h"
 
 #include <QDateTime>
 #include <QFuture>
+#include <QPointer>
 #include <QString>
 #include <QUuid>
 #include <cstdint>
@@ -35,7 +37,14 @@
 class AbstractLogView;
 class ColorLabelsController;
 class Configuration;
+class QComboBox;
 class QFont;
+class QObject;
+class QSpinBox;
+class QTabWidget;
+class QWidget;
+class QuickFindPattern;
+struct RegularExpressionPattern;
 class SearchToolbar;
 namespace klogg { class ReviewMarksOwner; }
 
@@ -122,26 +131,16 @@ class AbstractCrawlerWidget : public ViewInterface {
     virtual void registerShortcuts() {}
 
     // Return the currently selected text from the active view (Edit -> Copy).
-    // Default empty.
-    virtual QString getSelectedText() const
-    {
-        return {};
-    }
-    // Select all text in the active view (Edit -> Select All). Default no-op.
-    virtual void selectAll() {}
+    virtual QString getSelectedText() const;
+    // Select all text in the active view (Edit -> Select All).
+    virtual void selectAll();
     // Select fragments in the completed Filter results, or the QuickFind origin view.
     virtual bool canSelectAllMatches( bool /*quickFind*/ = false ) const { return false; }
-    virtual bool selectAllMatches( bool /*quickFind*/ = false, bool /*copy*/ = false )
-    {
-        return false;
-    }
+    virtual bool selectAllMatches( bool quickFind = false, bool copy = false );
     // Ordinary Copy can join an in-flight match-selection batch without blocking.
-    virtual bool deferCopyUntilMatchSelection() { return false; }
+    virtual bool deferCopyUntilMatchSelection();
     // True only for one contiguous fragment usable as a search operand.
-    virtual bool canUseSelectionAsSearchOperand() const
-    {
-        return false;
-    }
+    virtual bool canUseSelectionAsSearchOperand() const;
     // Apply the chosen encoding to the displayed document (Edit -> Encoding).
     // std::nullopt means "use the detected encoding". Default no-op.
     virtual void setEncoding( std::optional<int> /*mib*/ )
@@ -155,18 +154,15 @@ class AbstractCrawlerWidget : public ViewInterface {
         return std::nullopt;
     }
 
-    // Focus this tab's search input (the focus-search shortcut). Default no-op.
-    virtual void focusSearchEdit() {}
+    // Focus this tab's search input (the focus-search shortcut).
+    virtual void focusSearchEdit();
     // Open the jump-to-line dialog for the main view (Edit -> Go to line).
     // Default no-op.
     virtual void goToLine() {}
     // Toggle text wrapping in this tab's views (View -> Wrap). Default no-op.
     virtual void textWrapSet( bool /*checked*/ ) {}
     // True if text wrapping is on (drives the Wrap action's checked state).
-    virtual bool isTextWrapEnabled() const
-    {
-        return false;
-    }
+    virtual bool isTextWrapEnabled() const;
     // Scroll to the top of the document (View -> Go to top). Folder tabs top
     // only their main view: the results view is a cross-file static snapshot,
     // so topping it is meaningless. Default no-op.
@@ -176,14 +172,11 @@ class AbstractCrawlerWidget : public ViewInterface {
     // jumpToTop). Default no-op.
     virtual void followSet( bool /*checked*/ ) {}
     // True if follow mode is on (drives the Follow action's checked state).
-    virtual bool isFollowEnabled() const
-    {
-        return false;
-    }
+    virtual bool isFollowEnabled() const;
     // QuickFind bar lifecycle: save (entering) and restore (exiting) the view
-    // focus. Default no-op.
-    virtual void enteringQuickFind() {}
-    virtual void exitingQuickFind() {}
+    // focus.
+    virtual void enteringQuickFind();
+    virtual void exitingQuickFind();
     // Interrupt the tab's current long-running search. Default no-op.
     virtual void stopSearch() {}
 
@@ -211,11 +204,41 @@ class AbstractCrawlerWidget : public ViewInterface {
 
   protected:
     AbstractCrawlerWidget() = default;
+    // Subclass view/toolbar hooks powering the shared selection, QuickFind,
+    // focus, wrap, and follow implementations above.
+    virtual AbstractLogView* mainLogView() const { return nullptr; }
+    virtual AbstractLogView* activeFilteredLogView() const { return nullptr; }
+    virtual AbstractLogView* defaultActiveLogView() const { return mainLogView(); }
+    virtual SearchToolbar* crawlerSearchToolbar() const { return nullptr; }
+
+    AbstractLogView* activeLogView() const;
+    void clearStaleQuickFindFocus();
+    std::vector<QObject*> currentQuickFindSearchables() const;
+    bool canSelectAllQuickFindMatches() const;
+
+    struct ContextLinesControls {
+        QSpinBox* spinBox = nullptr;
+        QComboBox* comboBox = nullptr;
+    };
+
     static QFont configuredViewFont( const Configuration& config );
     static void applyMainViewConfiguration( AbstractLogView* view, const Configuration& config,
                                             bool followAllowedWithoutFileWatch );
     static void applyFilteredViewConfiguration( AbstractLogView* view, const Configuration& config,
                                                 std::optional<bool> followAllowed = std::nullopt );
+    static ContextLinesControls createContextLinesControls( QWidget* parent = nullptr );
+    static klogg::search::ContextOptions resolveContextControls( const QComboBox* modeBox,
+                                                                 const QSpinBox* countBox );
+    static QTabWidget* createResultsTabWidget( QWidget* parent, bool tabsClosable );
+    static QString formatResultsTabTitle( const QString& searchText );
+    static void updateCurrentResultsTabTitle( QTabWidget* tabs, const QString& searchText );
+    static std::optional<int> prepareResultsTabClose( QTabWidget* tabs, int tabIndex,
+                                                      bool hideCloseOnLastTab );
+    static void applySearchPatternToViews( AbstractLogView* mainView, AbstractLogView* filteredView,
+                                           const RegularExpressionPattern& pattern );
+    static void applyQuickFindPatternToViews( AbstractLogView* mainView,
+                                              const std::vector<AbstractLogView*>& filteredViews,
+                                              QuickFindPattern* pattern );
     // Borrowed only for the synchronous owner-thread call, never retained.
     virtual const AbstractLogView* reviewPane( Pane ) const { return nullptr; }
     struct PaneReference {
@@ -232,6 +255,9 @@ class AbstractCrawlerWidget : public ViewInterface {
   private:
     Q_DISABLE_COPY( AbstractCrawlerWidget )
     std::optional<PaneReference> findReviewPane( const QString& paneId ) const;
+    // Origin of the current Quick Find interaction; cleared on exit or when its
+    // results pane stops being active. Never a general command-routing cache.
+    QPointer<QWidget> qfSavedFocus_;
     const QString runtimeTabId_ = QUuid::createUuid().toString( QUuid::WithoutBraces );
 };
 

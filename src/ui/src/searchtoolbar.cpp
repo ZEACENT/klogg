@@ -31,6 +31,7 @@
 #include <QDialog>
 #include <QEvent>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QListView>
@@ -51,6 +52,8 @@
 #include "filterdiffdialog.h"
 #include "filterfavoritesmodel.h"
 #include "predefinedfilterscombobox.h"
+#include "qtcompat/qtcompat_properties.h"
+#include "regularexpression.h"
 #include "savefavoritedialog.h"
 #include "savedsearches.h"
 #include "uimessage.h"
@@ -235,10 +238,10 @@ void SearchToolbar::setupConnections()
              QOverload<int>::of( &QComboBox::currentIndexChanged ), this,
              [ this ]( auto ) { Q_EMIT predefinedFilterActivated( searchLineEdit_->currentText() ); } );
 
-    // Predefined filters combo (ports 1528-1529): the host owns
-    // setSearchPatternFromPredefinedFilters; re-emit as saveFavorite-less signal
-    // is not enough, so expose the combo directly for the host to connect.
-    // (CrawlerWidget connects predefinedFilters_->filterChanged itself.)
+    // Predefined filters combo: apply chosen predefined filter uniformly across
+    // all hosts (single-file and folder crawlers).
+    connect( predefinedFilters_, &PredefinedFiltersComboBox::filterChanged, this,
+             &SearchToolbar::applyPredefinedFilters );
 
     // Option toggles (ports 1622-1638).
     // matchCase: set completer case sensitivity internally + emit optionsChanged
@@ -738,6 +741,74 @@ bool SearchToolbar::eventFilter( QObject* watched, QEvent* event )
     }
     event->accept();
     return true;
+}
+
+SearchToolbar::PatternValidation SearchToolbar::validateCurrentPattern() const
+{
+    const auto pattern = currentRegularExpressionPattern();
+    const RegularExpression expression{ pattern };
+    return { pattern, expression.isValid(), expression.errorString() };
+}
+
+void SearchToolbar::applyDefaultConfiguration( const Configuration& config )
+{
+    setAutoRefresh( config.isSearchAutoRefreshDefault() );
+    setMatchCase( !config.isSearchIgnoreCaseDefault() );
+    setUseRegexp( config.mainRegexpType() == SearchRegexpType::ExtendedRegexp );
+    setBoolean( config.isSearchLogicalCombiningDefault() );
+}
+
+void SearchToolbar::applyPredefinedFilters( const QList<PredefinedFilter>& filters )
+{
+    if ( filters.isEmpty() ) {
+        return;
+    }
+
+    const auto& filter = filters.front();
+    if ( isUseRegexp() != filter.useRegex ) {
+        setUseRegexp( filter.useRegex );
+    }
+    setSearchPattern( escapeSearchPattern( filter.pattern, filter.useRegex ) );
+}
+
+void SearchToolbar::clearPredefinedFilterSelection()
+{
+    predefinedFilters_->clearCurrentSelection();
+}
+
+void SearchToolbar::clearSearchHistory()
+{
+    searchLineEdit_->clearEditText();
+    searchLineEdit_->clear();
+    if ( savedSearches_ != nullptr ) {
+        auto& searches = SavedSearches::getSynced();
+        savedSearches_->clear();
+        searches.save();
+    }
+    setItems( {} );
+}
+
+void SearchToolbar::editSearchHistory( QWidget* dialogParent )
+{
+    if ( savedSearches_ == nullptr ) {
+        return;
+    }
+
+    auto& searches = SavedSearches::getSynced();
+    const auto history = savedSearches_->recentSearches().join( QChar::LineFeed );
+    bool accepted = false;
+    const auto newHistory = QInputDialog::getMultiLineText(
+        dialogParent != nullptr ? dialogParent : this, tr( "klogg" ), tr( "Search history:" ),
+        history, &accepted );
+
+    if ( accepted ) {
+        savedSearches_->clear();
+        const auto items = newHistory.split( QChar::LineFeed, klogg::qtcompat::skipEmptyParts() );
+        std::for_each( items.rbegin(), items.rend(),
+                       [ this ]( const auto& item ) { savedSearches_->addRecent( item ); } );
+    }
+    searches.save();
+    setItems( savedSearches_->recentSearches() );
 }
 
 // --- QTest accessors ---

@@ -299,17 +299,18 @@ bool FolderCrawlerWidget::FilterUpdatePublication::install()
         const QSignalBlocker blocker{ owner->visibilityBox_ };
         owner->visibilityBox_->setCurrentIndex( 0 );
     }
-    const auto title = QStringLiteral( "Find \"%1\"" ).arg( candidate.text );
+    const auto title = AbstractCrawlerWidget::formatResultsTabTitle( candidate.text );
     const QSignalBlocker tabSignals{ owner->resultsTabs_ };
     if ( staging.newPane ) {
         if ( !owner->currentSearchPattern_.pattern.isEmpty() ) {
-            owner->resultsTabs_->setTabText( owner->activePaneIndex_,
-                QStringLiteral( "Find \"%1\"" ).arg( owner->currentSearchPattern_.pattern ) );
+            owner->resultsTabs_->setTabText(
+                owner->activePaneIndex_,
+                AbstractCrawlerWidget::formatResultsTabTitle( owner->currentSearchPattern_.pattern ) );
         }
         staging.newPane->appliedPattern = pattern;
         staging.newPane->searchComplete = !empty;
         owner->appendPane( std::move( staging.newPane ), title );
-        if ( owner->qfSavedFocus_ != owner->mainView_ ) owner->qfSavedFocus_.clear();
+        owner->clearStaleQuickFindFocus();
     } else {
         auto& pane = *owner->panes_[ static_cast<size_t>( owner->activePaneIndex_ ) ];
         pane.appliedPattern = pattern;

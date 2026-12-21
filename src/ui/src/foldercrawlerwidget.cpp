@@ -201,11 +201,12 @@ QStringList FolderCrawlerWidget::enumerateSearchFolder( const QString& path,
 
 FolderCrawlerWidget::FolderCrawlerWidget( QWidget* parent )
     : QWidget( parent )
-    , colorLabelsController_( this, [ this ]() { return activeView(); } )
+    , colorLabelsController_( this, [ this ]() { return activeLogView(); } )
     , presentationRefreshTimer_( klogg::kIncrementalPresentationIntervalMs,
                                  [ this ] { deliverFolderPresentationRefresh(); } )
     , statusRefreshTimer_( kSearchStatusPresentationIntervalMs,
                            [ this ] { deliverFolderStatusRefresh(); } )
+    , resultsTabs_( createResultsTabWidget( this, true ) )
 {
     placeholderData_ = std::make_shared<LogData>();
     currentMainData_ = placeholderData_;
@@ -279,27 +280,10 @@ FolderCrawlerWidget::FolderCrawlerWidget( QWidget* parent )
     visibilityBox_->addItem( tr( "Marks" ) );
     visibilityBox_->addItem( tr( "Matches" ) );
     visibilityBox_->setCurrentIndex( 0 );
-    // grep -A/-B/-C context controls (mirrors CrawlerWidget's
-    // contextLinesSpinBox_ + contextLinesComboBox_). Combo itemData encodes the
-    // mode: 0=None, 1=Before(-B), 2=After(-A), 3=Around(-C).
-    contextLinesSpinBox_ = new QSpinBox( this );
-    contextLinesSpinBox_->setMinimum( 0 );
-    contextLinesSpinBox_->setMaximum( 1000 );
-    contextLinesSpinBox_->setValue( 0 );
-    contextLinesSpinBox_->setToolTip( tr( "Number of context lines" ) );
-    contextLinesSpinBox_->setSizePolicy( QSizePolicy::Minimum, QSizePolicy::Minimum );
-    contextLinesSpinBox_->setMinimumWidth(
-        QFontMetrics( contextLinesSpinBox_->font() ).horizontalAdvance( QStringLiteral( "0000" ) )
-        + 32 );
-    contextLinesComboBox_ = new QComboBox( this );
-    contextLinesComboBox_->setToolTip( tr( "Context lines mode" ) );
-    contextLinesComboBox_->setSizePolicy( QSizePolicy::Fixed, QSizePolicy::Fixed );
-    contextLinesComboBox_->setContentsMargins( 2, 2, 2, 2 );
-    contextLinesComboBox_->addItem( tr( "None" ), 0 );
-    contextLinesComboBox_->addItem( tr( "Before (-B)" ), 1 );
-    contextLinesComboBox_->addItem( tr( "After (-A)" ), 2 );
-    contextLinesComboBox_->addItem( tr( "Around (-C)" ), 3 );
-    contextLinesComboBox_->setCurrentIndex( 0 );
+    // grep -A/-B/-C context controls (shared factory with CrawlerWidget).
+    const auto contextControls = createContextLinesControls( this );
+    contextLinesSpinBox_ = contextControls.spinBox;
+    contextLinesComboBox_ = contextControls.comboBox;
 
     auto* toolbar = new QHBoxLayout;
     // visibilityBox_ ("Marks and matches") is added FIRST, matching single-file
@@ -351,18 +335,11 @@ FolderCrawlerWidget::FolderCrawlerWidget( QWidget* parent )
     // Seed view config + search toggles from Configuration, mirroring CrawlerWidget.
     const auto& config = Configuration::get();
     mainView_->setLineNumbersVisible( config.mainLineNumbersVisible() );
-    searchToolbar_->setAutoRefresh( config.isSearchAutoRefreshDefault() );
-    searchToolbar_->setMatchCase( !config.isSearchIgnoreCaseDefault() );
-    searchToolbar_->setUseRegexp( config.mainRegexpType() == SearchRegexpType::ExtendedRegexp );
-    searchToolbar_->setBoolean( config.isSearchLogicalCombiningDefault() );
+    searchToolbar_->applyDefaultConfiguration( config );
 
     // Results are shown in a tabbed set of panes (Keep results in a new window).
     // Each pane owns its own FolderSearchResults + FolderFilteredView + mark
     // provider; the main view is shared. createPane wires per-pane signals.
-    resultsTabs_ = new QTabWidget( this );
-    resultsTabs_->setDocumentMode( true );
-    resultsTabs_->setTabsClosable( true );
-    resultsTabs_->setTabBarAutoHide( true );
     connect( resultsTabs_, &QTabWidget::currentChanged, this,
              &FolderCrawlerWidget::onActivePaneChanged );
     connect( resultsTabs_, &QTabWidget::tabCloseRequested, this,
@@ -425,35 +402,17 @@ FolderCrawlerWidget::FolderCrawlerWidget( QWidget* parent )
             }
         }
     } );
-    // Selecting a predefined filter applies its pattern (+regex) to the toolbar
-    // so the next search uses it.
-    // Predefined-filter dropdown selection: update the predefined-filters state
-    // only (must NOT toggle auto-refresh tracking). Mirrors
-    // crawlerwidget.cpp:1348-1349; without this the combo's currentIndex is not
-    // reset after a selection.
-    connect( searchToolbar_, &SearchToolbar::predefinedFilterActivated, this,
-             [ this ]( QString ) { updatePredefinedFiltersWidget(); } );
-    // Search-history context-menu actions: the host owns the shared
-    // SavedSearches + dialogs (parity with CrawlerWidget). Without these the
-    // toolbar's clear/edit-history actions are silent no-ops in folder mode.
-    connect( searchToolbar_, &SearchToolbar::clearHistoryRequested, this,
-             &FolderCrawlerWidget::clearSearchHistory );
+    // Predefined-filter dropdown selection + text edits clear the combo's
+    // transient selection (SearchToolbar wires predefinedFilters_->filterChanged
+    // internally for all hosts).
+    connect( searchToolbar_, &SearchToolbar::predefinedFilterActivated, searchToolbar_,
+             [ this ]( QString ) { searchToolbar_->clearPredefinedFilterSelection(); } );
+    connect( searchToolbar_, &SearchToolbar::clearHistoryRequested, searchToolbar_,
+             &SearchToolbar::clearSearchHistory );
     connect( searchToolbar_, &SearchToolbar::editHistoryRequested, this,
-             &FolderCrawlerWidget::editSearchHistory );
-    connect( searchToolbar_->predefinedFilters(), &PredefinedFiltersComboBox::filterChanged, this,
-             [ this ]( const QList<PredefinedFilter>& filters ) {
-                 if ( filters.isEmpty() ) {
-                     return;
-                 }
-                 const auto& filter = filters.front();
-                 if ( searchToolbar_->isUseRegexp() != filter.useRegex ) {
-                     searchToolbar_->setUseRegexp( filter.useRegex );
-                 }
-                 searchToolbar_->setSearchPattern(
-                     searchToolbar_->escapeSearchPattern( filter.pattern, filter.useRegex ) );
-             } );
-    connect( searchToolbar_, &SearchToolbar::searchTextChanged, this,
-             [ this ]( QString ) { updatePredefinedFiltersWidget(); } );
+             [ this ]() { searchToolbar_->editSearchHistory( this ); } );
+    connect( searchToolbar_, &SearchToolbar::searchTextChanged, searchToolbar_,
+             [ this ]( QString ) { searchToolbar_->clearPredefinedFilterSelection(); } );
     connect( collapseAllButton_, &QToolButton::clicked, this, &FolderCrawlerWidget::collapseAll );
     connect( expandAllButton_, &QToolButton::clicked, this, &FolderCrawlerWidget::expandAll );
     connect( visibilityBox_, qOverload<int>( &QComboBox::currentIndexChanged ), this,
@@ -888,29 +847,9 @@ void FolderCrawlerWidget::changeFilteredViewVisibility( int index )
 
 void FolderCrawlerWidget::updateContextFromControls()
 {
-    // Mirrors CrawlerWidget::applyContextLines (crawlerwidget.cpp ~2177): combo
-    // itemData encodes the mode (0 None, 1 -B, 2 -A, 3 -C); value 0 clears the
-    // window but preserves the user's chosen mode for the next edit.
-    const int mode = contextLinesComboBox_ ? contextLinesComboBox_->currentData().toInt() : 0;
-    const int n = contextLinesSpinBox_ ? contextLinesSpinBox_->value() : 0;
-    switch ( mode ) {
-        case 1:
-            contextBefore_ = n;
-            contextAfter_ = 0;
-            break; // -B
-        case 2:
-            contextBefore_ = 0;
-            contextAfter_ = n;
-            break; // -A
-        case 3:
-            contextBefore_ = n;
-            contextAfter_ = n;
-            break; // -C
-        default:
-            contextBefore_ = 0;
-            contextAfter_ = 0;
-            break; // None
-    }
+    const auto context = resolveContextControls( contextLinesComboBox_, contextLinesSpinBox_ );
+    contextBefore_ = context.before;
+    contextAfter_ = context.after;
 }
 
 void FolderCrawlerWidget::onContextControlsChanged()
@@ -1144,16 +1083,7 @@ std::unique_ptr<FolderCrawlerWidget::ResultPane> FolderCrawlerWidget::makePane(
     view->setMarkProvider( pane->markProvider.get() );
 
     // Seed config so a pane created mid-session (Keep) matches the others.
-    const auto& config = Configuration::get();
-    view->setLineNumbersVisible( config.filteredLineNumbersVisible() );
-    QFont font = config.mainFont();
-    font.setKerning( false );
-    font.setFixedPitch( true );
-    if ( config.forceFontAntialiasing() ) {
-        font.setStyleStrategy( QFont::PreferAntialias );
-    }
-    font.setBold( config.useBoldFont() );
-    view->updateFont( font );
+    applyFilteredViewConfiguration( view, Configuration::get() );
     view->registerShortcuts();
     if ( quickFindPattern_ != nullptr ) {
         view->setQuickFindPattern( quickFindPattern_.get() );
@@ -1259,12 +1189,7 @@ void FolderCrawlerWidget::setCurrentSearchPattern( const RegularExpressionPatter
 
 void FolderCrawlerWidget::presentCurrentSearchPattern()
 {
-    if ( activeFilteredView() != nullptr ) {
-        activeFilteredView()->setSearchPattern( currentSearchPattern_ );
-    }
-    if ( mainView_ != nullptr ) {
-        mainView_->setSearchPattern( currentSearchPattern_ );
-    }
+    applySearchPatternToViews( mainView_, activeFilteredView(), currentSearchPattern_ );
     searchPatternPresentationPending_ = false;
 }
 
@@ -1410,9 +1335,7 @@ void FolderCrawlerWidget::onActivePaneChanged( int tabIndex )
         return;
     }
     activePaneIndex_ = tabIndex;
-    if ( qfSavedFocus_ != mainView_ && qfSavedFocus_ != activeFilteredView() ) {
-        qfSavedFocus_.clear();
-    }
+    clearStaleQuickFindFocus();
     if ( visibilityBox_ != nullptr ) {
         changeFilteredViewVisibility( visibilityBox_->currentIndex() );
     }
@@ -1425,11 +1348,8 @@ void FolderCrawlerWidget::onClosePane( int tabIndex )
 {
     if ( resourcesRetiring_ ) return;
     ++filterStateRevision_;
-    if ( panes_.empty() || tabIndex < 0 || tabIndex >= static_cast<int>( panes_.size() ) ) {
-        return;
-    }
-    // Always keep one results surface.
-    if ( panes_.size() == 1 ) {
+    if ( panes_.empty() || tabIndex < 0 || tabIndex >= static_cast<int>( panes_.size() )
+         || !prepareResultsTabClose( resultsTabs_, tabIndex, false ).has_value() ) {
         return;
     }
     // Capture the raw results pointer BEFORE erase so we can clear
@@ -1497,11 +1417,6 @@ void FolderCrawlerWidget::unmarkMainViewLine( LineNumber line )
     refreshAllPanesForMarks();
 }
 
-void FolderCrawlerWidget::updatePredefinedFiltersWidget()
-{
-    searchToolbar_->predefinedFilters()->clearCurrentSelection();
-}
-
 void FolderCrawlerWidget::applyConfiguration()
 {
     // Mirrors CrawlerWidget::applyConfiguration (crawlerwidget.cpp:811-855) for
@@ -1565,7 +1480,7 @@ void FolderCrawlerWidget::registerShortcuts()
     hooks.visibilityBox = [ this ]() { return visibilityBox_; };
     hooks.searchToolbar = [ this ]() { return searchToolbar_; };
     hooks.changeTopViewSize = [ this ]( int delta ) { changeTopViewSize( delta ); };
-    hooks.activeView = [ this ]() { return activeView(); };
+    hooks.activeView = [ this ]() { return activeLogView(); };
     hooks.includeAutoRefresh = false;
     klogg::registerCrawlerShortcuts( this, shortcuts_, hooks );
 
@@ -1607,27 +1522,25 @@ void FolderCrawlerWidget::changeTopViewSize( int delta )
     splitter_->setSizes( { newTop, total - newTop } );
 }
 
-AbstractLogView* FolderCrawlerWidget::activeView() const
+AbstractLogView* FolderCrawlerWidget::mainLogView() const
 {
-    auto* const fv = activeFilteredView();
-    if ( mainView_ != nullptr && mainView_->hasFocus() ) {
-        return mainView_;
-    }
-    if ( fv != nullptr && fv->hasFocus() ) {
-        return fv;
-    }
-    // Only the current Quick Find interaction may retain the main-view origin.
-    // An old results-pane origin must never override the active folder surface.
-    if ( qfSavedFocus_ == mainView_ && mainView_ != nullptr ) {
-        return mainView_;
-    }
-    return fv;
+    return mainView_;
+}
+
+AbstractLogView* FolderCrawlerWidget::activeFilteredLogView() const
+{
+    return activeFilteredView();
+}
+
+AbstractLogView* FolderCrawlerWidget::defaultActiveLogView() const
+{
+    return activeFilteredView();
 }
 
 SearchableWidgetInterface* FolderCrawlerWidget::doGetActiveSearchable() const
 {
-    // activeView() is an AbstractLogView, which IS-A SearchableWidgetInterface.
-    return activeView();
+    // activeLogView() is an AbstractLogView, which IS-A SearchableWidgetInterface.
+    return activeLogView();
 }
 
 std::vector<QObject*> FolderCrawlerWidget::doGetAllSearchables() const
@@ -1635,33 +1548,13 @@ std::vector<QObject*> FolderCrawlerWidget::doGetAllSearchables() const
     // Both views are QObjects; the QuickFindMux registers pattern listeners on
     // each so incremental search works in whichever the user is focused on. Only
     // the active (visible) results pane can hold focus / be searched.
-    return { mainView_, activeFilteredView() };
-}
-
-QString FolderCrawlerWidget::getSelectedText() const
-{
-    auto* view = activeView();
-    return view != nullptr ? view->getSelectedText() : QString{};
-}
-
-bool FolderCrawlerWidget::canUseSelectionAsSearchOperand() const
-{
-    auto* view = activeView();
-    return view != nullptr ? view->canUseSelectionAsSearchOperand() : false;
-}
-
-void FolderCrawlerWidget::selectAll()
-{
-    if ( auto* view = activeView() ) {
-        view->selectAll();
-    }
+    return currentQuickFindSearchables();
 }
 
 bool FolderCrawlerWidget::canSelectAllMatches( bool quickFind ) const
 {
     if ( quickFind ) {
-        auto* const view = activeView();
-        return view != nullptr && view->canSelectAllMatches( true );
+        return canSelectAllQuickFindMatches();
     }
     if ( activeResults() == nullptr || activeResults()->groupCount() == 0
          || ( searchActive_ && searchTargetResults_ == activeResults() ) ) {
@@ -1669,24 +1562,6 @@ bool FolderCrawlerWidget::canSelectAllMatches( bool quickFind ) const
     }
     return panes_[ static_cast<size_t>( activePaneIndex_ ) ]->searchComplete
            && activeFilteredView()->canSelectAllMatches();
-}
-
-bool FolderCrawlerWidget::selectAllMatches( bool quickFind, bool copy )
-{
-    if ( !canSelectAllMatches( quickFind ) ) {
-        return false;
-    }
-    // Extraction uses canonical matches from the source snapshot. Folding and
-    // visibility remain presentation choices and must not change at acceptance.
-    auto* const view = quickFind ? activeView() : activeFilteredView();
-    view->setFocus();
-    return view->selectAllMatches( quickFind, copy );
-}
-
-bool FolderCrawlerWidget::deferCopyUntilMatchSelection()
-{
-    auto* const view = activeView();
-    return view != nullptr && view->deferCopyUntilMatchSelection();
 }
 
 void FolderCrawlerWidget::setEncoding( std::optional<int> mib )
@@ -1735,12 +1610,6 @@ std::optional<int> FolderCrawlerWidget::encodingMib() const
     return encodingMibOverride_;
 }
 
-void FolderCrawlerWidget::focusSearchEdit()
-{
-    // Mirrors CrawlerWidget::focusSearchEdit.
-    searchToolbar_->searchLineEdit()->lineEdit()->setFocus( Qt::ShortcutFocusReason );
-}
-
 void FolderCrawlerWidget::goToLine()
 {
     // Mirrors CrawlerWidget::goToLine, main view only: the results view is a
@@ -1768,11 +1637,6 @@ void FolderCrawlerWidget::textWrapSet( bool checked )
     }
 }
 
-bool FolderCrawlerWidget::isTextWrapEnabled() const
-{
-    return mainView_->isTextWrapEnabled();
-}
-
 void FolderCrawlerWidget::jumpToTop()
 {
     // Folder variation of CrawlerWidget::jumpToTop (crawlerwidget.cpp:352):
@@ -1786,11 +1650,6 @@ void FolderCrawlerWidget::followSet( bool checked )
     // Main view only (same rationale as jumpToTop): the results view is a
     // static cross-file snapshot, follow mode does not apply to it.
     mainView_->followSet( checked );
-}
-
-bool FolderCrawlerWidget::isFollowEnabled() const
-{
-    return mainView_ != nullptr && mainView_->isFollowEnabled();
 }
 
 void FolderCrawlerWidget::bindMainViewDataSignals()
@@ -1850,25 +1709,6 @@ void FolderCrawlerWidget::bindMainViewDataSignals()
                    } );
 }
 
-void FolderCrawlerWidget::enteringQuickFind()
-{
-    QWidget* const focusWidget = QApplication::focusWidget();
-    qfSavedFocus_ = ( focusWidget == mainView_ || focusWidget == activeFilteredView() )
-                       ? focusWidget
-                       : nullptr;
-}
-
-void FolderCrawlerWidget::exitingQuickFind()
-{
-    // Retire the interaction before restoring focus. Later toolbar commands
-    // must resolve the current pane rather than this saved origin.
-    const auto origin = qfSavedFocus_;
-    qfSavedFocus_.clear();
-    if ( origin != nullptr && ( origin == mainView_ || origin == activeFilteredView() ) ) {
-        origin->setFocus();
-    }
-}
-
 void FolderCrawlerWidget::applyDetectedEncoding()
 {
     // Mirror CrawlerWidget::updateEncoding (crawlerwidget.cpp:1873) for the
@@ -1888,43 +1728,6 @@ void FolderCrawlerWidget::applyDetectedEncoding()
     }
     mainView_->invalidateMatchSelection();
     currentMainData_->setDisplayEncoding( codec->name() );
-}
-
-void FolderCrawlerWidget::clearSearchHistory()
-{
-    // Mirrors CrawlerWidget::clearSearchHistory (crawlerwidget.cpp:478).
-    searchToolbar_->searchLineEdit()->clear();
-    if ( savedSearches_ != nullptr ) {
-        auto& searches = SavedSearches::getSynced();
-        savedSearches_->clear();
-        searches.save();
-    }
-    searchToolbar_->setItems( {} );
-}
-
-void FolderCrawlerWidget::editSearchHistory()
-{
-    // Mirrors CrawlerWidget::editSearchHistory (crawlerwidget.cpp:492). The host
-    // owns the shared SavedSearches; the toolbar owns the dropdown model.
-    if ( savedSearches_ == nullptr ) {
-        return;
-    }
-    auto& searches = SavedSearches::getSynced();
-
-    const auto history = savedSearches_->recentSearches().join( QChar::LineFeed );
-    bool ok = false;
-    const auto newHistory = QInputDialog::getMultiLineText( this, tr( "klogg" ),
-                                                            tr( "Search history:" ), history, &ok );
-
-    if ( ok ) {
-        savedSearches_->clear();
-        const auto items = newHistory.split( QChar::LineFeed, klogg::qtcompat::skipEmptyParts() );
-        std::for_each( items.rbegin(), items.rend(), [ this ]( const auto& item ) {
-            savedSearches_->addRecent( item );
-        } );
-    }
-    searches.save();
-    searchToolbar_->setItems( savedSearches_->recentSearches() );
 }
 
 void FolderCrawlerWidget::searchFor( const QString& pattern )
@@ -1972,15 +1775,14 @@ void FolderCrawlerWidget::doSetQuickFindPattern( std::shared_ptr<QuickFindPatter
     // the pattern mid-disconnect -- a use-after-free. Keeping the member alive
     // until after the rebind avoids that.
     if ( qfp != nullptr ) {
-        if ( mainView_ != nullptr ) {
-            mainView_->setQuickFindPattern( qfp.get() );
-        }
-        // Re-point EVERY pane so QuickFind works on frozen tabs too.
+        std::vector<AbstractLogView*> filteredViews;
+        filteredViews.reserve( panes_.size() );
         for ( auto& pane : panes_ ) {
             if ( pane != nullptr && pane->view != nullptr ) {
-                pane->view->setQuickFindPattern( qfp.get() );
+                filteredViews.push_back( pane->view );
             }
         }
+        applyQuickFindPatternToViews( mainView_, filteredViews, qfp.get() );
         quickFindPattern_ = std::move( qfp );
     }
 }
@@ -2168,10 +1970,8 @@ void FolderCrawlerWidget::startSearch()
         const bool hasResults
             = activeResults() != nullptr && activeResults()->getNbLine().get() > 0;
         if ( hasResults ) {
-            if ( resultsTabs_ != nullptr && !currentSearchPattern_.pattern.isEmpty() ) {
-                resultsTabs_->setTabText(
-                    resultsTabs_->currentIndex(),
-                    QStringLiteral( "Find \"%1\"" ).arg( currentSearchPattern_.pattern ) );
+            if ( !currentSearchPattern_.pattern.isEmpty() ) {
+                updateCurrentResultsTabTitle( resultsTabs_, currentSearchPattern_.pattern );
             }
             createPane();
         }
@@ -2194,9 +1994,8 @@ void FolderCrawlerWidget::startSearch()
     // Validate before submitting any filesystem work. Keep Results and history
     // are already applied so invalid non-empty submissions preserve parity with
     // the single-file search lifecycle.
-    const auto regexpPattern = searchToolbar_->currentRegularExpressionPattern();
-    const RegularExpression validation{ regexpPattern };
-    if ( !validation.isValid() ) {
+    const auto validation = searchToolbar_->validateCurrentPattern();
+    if ( !validation.isValid ) {
         currentSearchGeneration_ = engine_->bumpGeneration();
         searchTargetResults_ = nullptr;
         searchToolbar_->setSearchInProgress( false );
@@ -2206,7 +2005,7 @@ void FolderCrawlerWidget::startSearch()
         statusErrorActive_ = true;
         statusLabel_->setPalette( QPalette( Qt::darkYellow ) );
         statusLabel_->setAutoFillBackground( true );
-        statusLabel_->setText( tr( "Error in expression: %1" ).arg( validation.errorString() ) );
+        statusLabel_->setText( tr( "Error in expression: %1" ).arg( validation.errorString ) );
         return;
     }
 
@@ -2214,20 +2013,17 @@ void FolderCrawlerWidget::startSearch()
     // the toolbar so programmatic startSearch (searchFor, session restore) also
     // honors it, not just direct control edits.
     updateContextFromControls();
-    targetPane.appliedPattern = regexpPattern;
+    targetPane.appliedPattern = validation.pattern;
     currentSearchGeneration_ = engine_->startFolderSearch(
-        folderPath_, regexpPattern,
+        folderPath_, validation.pattern,
         klogg::folder::ContextOptions{ contextBefore_, contextAfter_ } );
     // Store + forward the pattern to BOTH views so that the matched substring
     // is highlighted in the filtered results AND in any file already open in
     // the main view (single-file parity: crawlerwidget.cpp forwards to both
     // logMainView_ and filteredView_). Storing here also lets openFileInMainView
     // re-apply the pattern right after each setDataSource swap.
-    setCurrentSearchPattern( regexpPattern );
-    if ( resultsTabs_ != nullptr ) {
-        resultsTabs_->setTabText( resultsTabs_->currentIndex(),
-                                  QStringLiteral( "Find \"%1\"" ).arg( pattern ) );
-    }
+    setCurrentSearchPattern( validation.pattern );
+    updateCurrentResultsTabTitle( resultsTabs_, pattern );
 }
 
 void FolderCrawlerWidget::stopSearch()

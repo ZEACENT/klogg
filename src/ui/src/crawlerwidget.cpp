@@ -201,7 +201,7 @@ CrawlerWidget::~CrawlerWidget()
 CrawlerWidget::CrawlerWidget( QWidget* parent, InitialFocusPolicy initialFocus )
     : QSplitter( parent )
     , iconLoader_{ this }
-    , colorLabelsController_( this, [ this ]() { return activeView(); } )
+    , colorLabelsController_( this, [ this ]() { return activeLogView(); } )
     , initialFocusPolicy_( initialFocus )
 {
 }
@@ -300,26 +300,10 @@ LineNumber CrawlerWidget::getTopLine() const
     return logMainView_->getTopLine();
 }
 
-QString CrawlerWidget::getSelectedText() const
-{
-    return activeView()->getSelectedText();
-}
-
-bool CrawlerWidget::canUseSelectionAsSearchOperand() const
-{
-    return activeView()->canUseSelectionAsSearchOperand();
-}
-
-void CrawlerWidget::selectAll()
-{
-    activeView()->selectAll();
-}
-
 bool CrawlerWidget::canSelectAllMatches( bool quickFind ) const
 {
     if ( quickFind ) {
-        auto* const view = activeView();
-        return view != nullptr && view->canSelectAllMatches( true );
+        return canSelectAllQuickFindMatches();
     }
     if ( filteredView_ == nullptr || logFilteredData_ == nullptr
          || logFilteredData_->getNbMatches() == 0_lcount ) {
@@ -328,40 +312,14 @@ bool CrawlerWidget::canSelectAllMatches( bool quickFind ) const
     return logFilteredData_->isSearchComplete() && filteredView_->canSelectAllMatches();
 }
 
-bool CrawlerWidget::selectAllMatches( bool quickFind, bool copy )
-{
-    if ( !canSelectAllMatches( quickFind ) ) {
-        return false;
-    }
-    auto* const view = quickFind ? activeView() : filteredView_;
-    view->setFocus();
-    return view->selectAllMatches( quickFind, copy );
-}
-
-bool CrawlerWidget::deferCopyUntilMatchSelection()
-{
-    auto* const view = activeView();
-    return view != nullptr && view->deferCopyUntilMatchSelection();
-}
-
 std::optional<int> CrawlerWidget::encodingMib() const
 {
     return encodingMib_;
 }
 
-bool CrawlerWidget::isFollowEnabled() const
-{
-    return logMainView_->isFollowEnabled();
-}
-
 bool CrawlerWidget::isFirstLoadDone() const
 {
     return firstLoadDone_;
-}
-
-bool CrawlerWidget::isTextWrapEnabled() const
-{
-    return logMainView_->isTextWrapEnabled();
 }
 
 QString CrawlerWidget::encodingText() const
@@ -372,15 +330,13 @@ QString CrawlerWidget::encodingText() const
 // Return a pointer to the view in which we should do the QuickFind
 SearchableWidgetInterface* CrawlerWidget::doGetActiveSearchable() const
 {
-    return activeView();
+    return activeLogView();
 }
 
 // Return all the searchable widgets (views)
 std::vector<QObject*> CrawlerWidget::doGetAllSearchables() const
 {
-    std::vector<QObject*> searchables = { logMainView_, filteredView_ };
-
-    return searchables;
+    return currentQuickFindSearchables();
 }
 
 // Update the state of the parent
@@ -524,8 +480,7 @@ bool CrawlerWidget::refreshAuthoritativePresentation()
 
     nbMatches_ = logFilteredData_->getNbMatches();
     if ( presentationSearchPatternPending_ ) {
-        logMainView_->setSearchPattern( currentSearchPattern_ );
-        filteredView_->setSearchPattern( currentSearchPattern_ );
+        applySearchPatternToViews( logMainView_, filteredView_, currentSearchPattern_ );
         presentationSearchPatternPending_ = false;
     }
     logMainView_->updateData( searchStartLine_, searchEndLine_ );
@@ -561,11 +516,6 @@ void CrawlerWidget::startPendingSearchCatchUp()
         searchUpdateThrottleTimer_.start( kSearchThrottleActiveMs );
         ++searchCatchUpCountForTest_;
     }
-}
-
-void CrawlerWidget::focusSearchEdit()
-{
-    searchToolbar_->searchLineEdit()->lineEdit()->setFocus( Qt::ShortcutFocusReason );
 }
 
 bool CrawlerWidget::eventFilter( QObject* watched, QEvent* event )
@@ -698,8 +648,7 @@ void CrawlerWidget::startNewSearch()
         applyConfiguration();
     }
 
-    tabbedFilteredView_->setTabText( tabbedFilteredView_->currentIndex(),
-                                     "Find \"" + searchToolbar_->currentSearchText() + "\"" );
+    updateCurrentResultsTabTitle( tabbedFilteredView_, searchToolbar_->currentSearchText() );
 
     // Record the search line in the recent list (shared with folder mode:
     // reloads first in case another klogg changed it, saves, refreshes the
@@ -708,11 +657,6 @@ void CrawlerWidget::startNewSearch()
 
     // Call the private function to do the search
     replaceCurrentSearch( searchToolbar_->currentSearchText() );
-}
-
-void CrawlerWidget::updatePredefinedFiltersWidget()
-{
-    searchToolbar_->predefinedFilters()->clearCurrentSelection();
 }
 
 void CrawlerWidget::stopSearch()
@@ -724,43 +668,6 @@ void CrawlerWidget::stopSearch()
     logFilteredData_->interruptSearch();
     searchState_.stopSearch();
     printSearchInfoMessage();
-}
-
-void CrawlerWidget::clearSearchHistory()
-{
-    // Clear line
-    searchToolbar_->searchLineEdit()->clear();
-
-    // Sync and clear saved searches
-    auto& searches = SavedSearches::getSynced();
-    savedSearches_->clear();
-    searches.save();
-
-    searchToolbar_->searchLineCompleter()->setModel(
-        new QStringListModel( {}, searchToolbar_->searchLineCompleter() ) );
-}
-
-void CrawlerWidget::editSearchHistory()
-{
-    // Sync and clear saved searches
-    auto& searches = SavedSearches::getSynced();
-
-    auto history = savedSearches_->recentSearches().join( QChar::LineFeed );
-    bool ok;
-    QString newHistory = QInputDialog::getMultiLineText( this, tr( "klogg" ),
-                                                         tr( "Search history:" ), history, &ok );
-
-    if ( ok ) {
-        savedSearches_->clear();
-        auto items = newHistory.split( QChar::LineFeed, klogg::qtcompat::skipEmptyParts() );
-        std::for_each( items.rbegin(), items.rend(), [ this ]( const auto& item ) {
-            savedSearches_->addRecent( item );
-            LOG_INFO << item;
-        } );
-    }
-    searches.save();
-
-    updateSearchCombo();
 }
 
 void CrawlerWidget::connectModelPublication( LogFilteredData* source )
@@ -1068,30 +975,6 @@ void CrawlerWidget::applyEmptyFilterBehavior()
     }
 }
 
-void CrawlerWidget::enteringQuickFind()
-{
-    LOG_DEBUG << "CrawlerWidget::enteringQuickFind";
-
-    // Remember who had the focus (only if it is one of our views)
-    QWidget* focus_widget = QApplication::focusWidget();
-
-    if ( ( focus_widget == logMainView_ ) || ( focus_widget == filteredView_ ) )
-        qfSavedFocus_ = focus_widget;
-    else
-        qfSavedFocus_ = nullptr;
-}
-
-void CrawlerWidget::exitingQuickFind()
-{
-    // The origin belongs to this interaction only. Retire it before restoring
-    // focus so later toolbar commands cannot reuse an old or hidden pane.
-    const auto origin = qfSavedFocus_;
-    qfSavedFocus_.clear();
-    if ( origin != nullptr && ( origin == logMainView_ || origin == filteredView_ ) ) {
-        origin->setFocus();
-    }
-}
-
 void CrawlerWidget::loadingFinishedHandler( LoadingStatus status )
 {
     if ( resourcesRetiring_ ) return;
@@ -1249,34 +1132,22 @@ void CrawlerWidget::invalidateMatchSelections()
 }
 
 // Returns a pointer to the window in which the search should be done
-AbstractLogView* CrawlerWidget::activeView() const
-{
-    if ( filteredView_ != nullptr && filteredView_->hasFocus() ) {
-        return filteredView_;
-    }
-    if ( logMainView_->hasFocus() ) {
-        return logMainView_;
-    }
-    // A saved Quick Find origin is usable only during that interaction and
-    // while it still names a current view, never a hidden results pane.
-    if ( qfSavedFocus_ == filteredView_ && filteredView_ != nullptr ) {
-        return filteredView_;
-    }
-    return logMainView_;
-}
-
 void CrawlerWidget::searchForward()
 {
     LOG_DEBUG << "CrawlerWidget::searchForward";
 
-    activeView()->searchForward();
+    if ( auto* const view = activeLogView() ) {
+        view->searchForward();
+    }
 }
 
 void CrawlerWidget::searchBackward()
 {
     LOG_DEBUG << "CrawlerWidget::searchBackward";
 
-    activeView()->searchBackward();
+    if ( auto* const view = activeLogView() ) {
+        view->searchBackward();
+    }
 }
 
 void CrawlerWidget::resetStateOnSearchPatternChanges()
@@ -1315,21 +1186,6 @@ void CrawlerWidget::changeFilteredViewVisibility( int index )
         const auto lineIndex = logFilteredData_->getLineIndexNumber( currentLineNumber_ );
         filteredView_->selectAndDisplayLine( lineIndex );
     }
-}
-
-void CrawlerWidget::setSearchPatternFromPredefinedFilters( const QList<PredefinedFilter>& filters )
-{
-    if ( filters.isEmpty() ) {
-        return;
-    }
-
-    const auto& filter = filters.front();
-    if ( searchToolbar_->isUseRegexp() != filter.useRegex ) {
-        searchToolbar_->setUseRegexp( filter.useRegex );
-    }
-
-    searchToolbar_->setSearchPattern(
-        searchToolbar_->escapeSearchPattern( filter.pattern, filter.useRegex ) );
 }
 
 void CrawlerWidget::activityDetected()
@@ -1519,31 +1375,10 @@ void CrawlerWidget::setup()
             = std::make_unique<ViewSignalWiring>( this, searchToolbar_, std::move( hooks ) );
     }
 
-    // Context lines controls
-    contextLinesSpinBox_ = new QSpinBox();
-    contextLinesSpinBox_->setMinimum( 0 );
-    contextLinesSpinBox_->setMaximum( 1000 );
-    contextLinesSpinBox_->setValue( 0 );
-    contextLinesSpinBox_->setToolTip( tr( "Number of context lines" ) );
-    contextLinesSpinBox_->setSizePolicy( QSizePolicy::Minimum, QSizePolicy::Minimum );
-    const int contextDigitsWidth
-        = QFontMetrics( contextLinesSpinBox_->font() ).horizontalAdvance( QStringLiteral( "0000" ) );
-    contextLinesSpinBox_->setMinimumWidth( contextDigitsWidth + 32 );
-
-    // Create combobox for context lines mode
-    contextLinesComboBox_ = new QComboBox();
-    contextLinesComboBox_->setToolTip( tr( "Context lines mode" ) );
-    contextLinesComboBox_->setSizePolicy( QSizePolicy::Fixed, QSizePolicy::Fixed );
-    contextLinesComboBox_->setContentsMargins( 2, 2, 2, 2 );
-
-    // Add items with user data for mode ID
-    contextLinesComboBox_->addItem( tr( "None" ), 0 );
-    contextLinesComboBox_->addItem( tr( "Before (-B)" ), 1 );
-    contextLinesComboBox_->addItem( tr( "After (-A)" ), 2 );
-    contextLinesComboBox_->addItem( tr( "Around (-C)" ), 3 );
-
-    // Set default to None
-    contextLinesComboBox_->setCurrentIndex( 0 );
+    // Context lines controls (shared factory with FolderCrawlerWidget)
+    const auto contextControls = createContextLinesControls();
+    contextLinesSpinBox_ = contextControls.spinBox;
+    contextLinesComboBox_ = contextControls.comboBox;
 
     auto* searchLineLayout = new QHBoxLayout;
     searchLineLayout->setContentsMargins( 2, 2, 2, 2 );
@@ -1555,11 +1390,8 @@ void CrawlerWidget::setup()
     searchLineLayout->addWidget( searchInfoLine_ );
 
     // Construct the bottom window
-    tabbedFilteredView_ = new QTabWidget;
-    tabbedFilteredView_->setTabsClosable( false );
+    tabbedFilteredView_ = createResultsTabWidget( nullptr, false );
     tabbedFilteredView_->addTab( filteredView_, "" );
-    tabbedFilteredView_->setDocumentMode( true );
-    tabbedFilteredView_->setTabBarAutoHide( true );
 
     auto* bottomMainLayout = new QVBoxLayout;
     bottomMainLayout->addLayout( searchLineLayout );
@@ -1575,10 +1407,7 @@ void CrawlerWidget::setup()
     // update the completer case sensitivity; the emitted optionsChanged /
     // autoRefreshChanged go nowhere until we connect below).
     auto& config = Configuration::get();
-    searchToolbar_->setAutoRefresh( config.isSearchAutoRefreshDefault() );
-    searchToolbar_->setMatchCase( !config.isSearchIgnoreCaseDefault() );
-    searchToolbar_->setUseRegexp( config.mainRegexpType() == SearchRegexpType::ExtendedRegexp );
-    searchToolbar_->setBoolean( config.isSearchLogicalCombiningDefault() );
+    searchToolbar_->applyDefaultConfiguration( config );
 
     // Manually call the handler as it is not called when changing the state programmatically
     searchRefreshChangedHandler( searchToolbar_->isAutoRefresh() );
@@ -1607,13 +1436,13 @@ void CrawlerWidget::setup()
     // predefined filters (replaces searchTextChangeHandler).
     connect( searchToolbar_, &SearchToolbar::searchTextChanged, this, [ this ]( QString ) {
         resetStateOnSearchPatternChanges();
-        updatePredefinedFiltersWidget();
+        searchToolbar_->clearPredefinedFilterSelection();
     } );
     // predefinedFilterActivated (dropdown selection) -> update predefined filters
     // ONLY (must not suspend auto-refresh tracking; restores the original
     // currentIndexChanged -> updatePredefinedFiltersWidget-only split).
     connect( searchToolbar_, &SearchToolbar::predefinedFilterActivated, this,
-             [ this ]( QString ) { updatePredefinedFiltersWidget(); } );
+             [ this ]( QString ) { searchToolbar_->clearPredefinedFilterSelection(); } );
     // matchCaseChanged: forwarded to MainWindow (maintains default config).
     connect( searchToolbar_, &SearchToolbar::matchCaseChanged, this, &CrawlerWidget::matchCaseChanged );
     // autoRefreshChanged: run searchRefreshChangedHandler AND forward to MainWindow.
@@ -1622,15 +1451,11 @@ void CrawlerWidget::setup()
     connect( searchToolbar_, &SearchToolbar::autoRefreshChanged, this,
              &CrawlerWidget::searchRefreshChanged );
 
-    // Search-history dialogs remain host-specific.
-    connect( searchToolbar_, &SearchToolbar::clearHistoryRequested, this,
-             &CrawlerWidget::clearSearchHistory );
+    // Search-history actions delegate to the shared SearchToolbar implementation.
+    connect( searchToolbar_, &SearchToolbar::clearHistoryRequested, searchToolbar_,
+             &SearchToolbar::clearSearchHistory );
     connect( searchToolbar_, &SearchToolbar::editHistoryRequested, this,
-             &CrawlerWidget::editSearchHistory );
-
-    // Predefined filters combo is owned by the toolbar; connect its filterChanged.
-    connect( searchToolbar_->predefinedFilters(), &PredefinedFiltersComboBox::filterChanged, this,
-             &CrawlerWidget::setSearchPatternFromPredefinedFilters );
+             [ this ]() { searchToolbar_->editSearchHistory( this ); } );
 
     // Context lines combo box
     connect( contextLinesComboBox_, QOverload<int>::of( &QComboBox::currentIndexChanged ),
@@ -1710,7 +1535,7 @@ void CrawlerWidget::setup()
 
     connectAllFilteredViewSlots( filteredView_ );
 
-    updatePredefinedFiltersWidget();
+    searchToolbar_->clearPredefinedFilterSelection();
 }
 
 void CrawlerWidget::changeFilteredView( int tabIndex )
@@ -1726,9 +1551,7 @@ void CrawlerWidget::changeFilteredView( int tabIndex )
             = qobject_cast<FilteredView*>( tabbedFilteredView_->widget( tabIndex ) );
 
         filteredView_ = tabFilteredView;
-        if ( qfSavedFocus_ != logMainView_ && qfSavedFocus_ != filteredView_ ) {
-            qfSavedFocus_.clear();
-        }
+        clearStaleQuickFindFocus();
         logFilteredData_ = filteredViewsData_.at( tabFilteredView );
         lastPublishedMatchCount_ = logFilteredData_->getNbMatches();
 
@@ -1742,14 +1565,8 @@ void CrawlerWidget::changeFilteredView( int tabIndex )
 void CrawlerWidget::closeFilteredView( int tabIndex )
 {
     if ( resourcesRetiring_ ) return;
-    if ( tabIndex < 0 || tabIndex >= tabbedFilteredView_->count()
-         || tabbedFilteredView_->count() <= 1 ) {
+    if ( !prepareResultsTabClose( tabbedFilteredView_, tabIndex, true ).has_value() ) {
         return;
-    }
-
-    if ( tabIndex == tabbedFilteredView_->currentIndex() ) {
-        const auto replacementIndex = tabIndex == 0 ? 1 : tabIndex - 1;
-        tabbedFilteredView_->setCurrentIndex( replacementIndex );
     }
 
     auto* tabFilteredView
@@ -1759,9 +1576,6 @@ void CrawlerWidget::closeFilteredView( int tabIndex )
     }
     connect( tabFilteredView, &QObject::destroyed, this,
              [ this, tabFilteredView ] { filteredViewDestroyed( tabFilteredView ); } );
-    if ( tabbedFilteredView_->count() == 2 ) {
-        tabbedFilteredView_->setTabsClosable( false );
-    }
     // Retire membership now, but keep its model in filteredViewsData_ until the
     // view has stopped using it. deleteLater alone leaves a closed pane targetable
     // until the event loop runs, and releasing its model here would race workers.
@@ -1838,7 +1652,7 @@ void CrawlerWidget::registerShortcuts()
     hooks.visibilityBox = [ this ]() { return visibilityBox_; };
     hooks.searchToolbar = [ this ]() { return searchToolbar_; };
     hooks.changeTopViewSize = [ this ]( int delta ) { changeTopViewSize( delta ); };
-    hooks.activeView = [ this ]() { return activeView(); };
+    hooks.activeView = [ this ]() { return activeLogView(); };
     klogg::registerCrawlerShortcuts( this, shortcuts_, hooks );
 
     // Color-label shortcuts (1..9 add, 0 remove, Cmd+D next, Cmd+Shift+0 clear)
@@ -1863,8 +1677,7 @@ void CrawlerWidget::setAppliedSearchPattern( const RegularExpressionPattern& pat
     currentSearchPattern_ = pattern;
     if ( presentationActive_ || updateHiddenViews ) {
         presentationSearchPatternPending_ = false;
-        logMainView_->setSearchPattern( currentSearchPattern_ );
-        filteredView_->setSearchPattern( currentSearchPattern_ );
+        applySearchPatternToViews( logMainView_, filteredView_, currentSearchPattern_ );
     }
     else {
         presentationSearchPatternPending_ = true;
@@ -1929,22 +1742,16 @@ void CrawlerWidget::replaceCurrentSearch( const QString& searchText )
 
     if ( !searchText.isEmpty() ) {
 
-        // Constructs the regexp (verbatim construction now lives in
-        // SearchToolbar::currentRegularExpressionPattern()).
-        auto regexpPattern = searchToolbar_->currentRegularExpressionPattern();
-
-        RegularExpression hsExpression{ regexpPattern };
-        auto isValidExpression = hsExpression.isValid();
-
-        if ( isValidExpression ) {
+        const auto validation = searchToolbar_->validateCurrentPattern();
+        if ( validation.isValid ) {
             // Activate the stop button
             searchToolbar_->setSearchInProgress( true );
             // Start a new asynchronous search
-            logFilteredData_->runSearch( regexpPattern, searchStartLine_, searchEndLine_ );
+            logFilteredData_->runSearch( validation.pattern, searchStartLine_, searchEndLine_ );
             // Accept auto-refresh of the search
             searchState_.startSearch();
             searchInfoLine_->hide();
-            setAppliedSearchPattern( regexpPattern );
+            setAppliedSearchPattern( validation.pattern );
         }
         else {
             // The regexp is wrong
@@ -1958,15 +1765,8 @@ void CrawlerWidget::replaceCurrentSearch( const QString& searchText )
             searchState_.resetState();
 
             // Inform the user
-            QString errorString = hsExpression.errorString();
-            QString errorMessage = tr( "Error in expression" );
-            // const int offset = regexp.patternErrorOffset();
-            // if ( offset != -1 ) {
-            //     errorMessage += " at position ";
-            //     errorMessage += QString::number( offset );
-            // }
-            errorMessage += ": ";
-            errorMessage += errorString;
+            const QString errorMessage
+                = tr( "Error in expression" ) + ": " + validation.errorString;
             searchInfoLine_->setPalette( ErrorPalette );
             searchInfoLine_->setText( errorMessage );
             searchInfoLine_->show();
@@ -2327,21 +2127,8 @@ void CrawlerWidget::updateContextLinesModel()
         return;
     }
 
-    const int count = contextLinesSpinBox_->value();
-    switch ( contextLinesMode_ ) {
-        case 1:
-            logFilteredData_->setContextLines( count, 0 );
-            break;
-        case 2:
-            logFilteredData_->setContextLines( 0, count );
-            break;
-        case 3:
-            logFilteredData_->setContextLines( count, count );
-            break;
-        default:
-            logFilteredData_->setContextLines( 0, 0 );
-            break;
-    }
+    logFilteredData_->setContextLines(
+        klogg::search::resolveContextOptions( contextLinesMode_, contextLinesSpinBox_->value() ) );
     if ( !presentationActive_ ) {
         filteredView_->refreshMatchSelection();
     }

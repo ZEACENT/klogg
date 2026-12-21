@@ -58,6 +58,7 @@
 #include "linetypes.h"
 #include "logfiltereddataworker.h"
 #include "reviewmarks.h"
+#include "searchcontext.h"
 #include "searchpreparation.h"
 
 class SearchableLogData;
@@ -249,7 +250,12 @@ class LogFilteredData : public AbstractLogData, public klogg::ReviewMarksOwner {
         bool allLinesVisible, Visibility resultVisibility ) const;
 
     // Context lines support (similar to grep -A -B -C)
+    void setContextLines( klogg::search::ContextOptions options );
     void setContextLines( int before, int after );
+    klogg::search::ContextOptions contextLines() const
+    {
+        return { contextLinesBefore_, contextLinesAfter_ };
+    }
     int contextLinesBefore() const { return contextLinesBefore_; }
     int contextLinesAfter() const { return contextLinesAfter_; }
 

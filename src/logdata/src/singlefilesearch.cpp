@@ -84,10 +84,12 @@ SingleFileScanSummary scanSingleFile( const QString& path, const PatternMatcher&
         return summary;
     }
 
+    const auto effectiveContext = options.context.clamped();
+
     // Whole-file fast path: single regex on a UTF-8 single-byte file within
-    // fastPathMaxBytes with no context (-A/-B/-C) capture.
-    if ( options.search.useBlockScan && matcher.hasBufferScan() && options.context.before == 0
-         && options.context.after == 0 ) {
+    // fastPathMaxBytes (supports both plain matching and -A/-B/-C context via
+    // the shared expandContextRanges contract).
+    if ( options.search.useBlockScan && matcher.hasBufferScan() ) {
         const qint64 fastFileSize = file.size();
         if ( fastFileSize > 0 && fastFileSize <= options.fastPathMaxBytes ) {
             if ( isStopped( hooks.shouldStop ) ) {
@@ -133,26 +135,102 @@ SingleFileScanSummary scanSingleFile( const QString& path, const PatternMatcher&
                         endOfLines.push_back( wholeBytes );
                     }
 
-                    const auto emitMatch = [ & ]( uint64_t matchedIdx, LineLength lineLength ) {
+                    const auto emitRecord = [ & ]( uint64_t rowIndex, LineLength lineLength,
+                                                   SingleFileRecordRole role ) {
                         if ( !hooks.onMatch ) {
                             return;
                         }
-                        const qint64 lineEnd = endOfLines[ matchedIdx ];
+                        const qint64 lineEnd = endOfLines[ rowIndex ];
                         const qint64 lineStart
-                            = ( matchedIdx == 0u ) ? 0 : endOfLines[ matchedIdx - 1u ];
+                            = ( rowIndex == 0u ) ? 0 : endOfLines[ rowIndex - 1u ];
                         hooks.onMatch( SingleFileMatchRecord{
-                            LineNumber( matchedIdx ),
+                            LineNumber( rowIndex ),
                             OffsetInFile( lineStart ),
                             OffsetInFile( lineEnd ),
                             lineLength,
-                            SingleFileRecordRole::Match } );
+                            role } );
+                    };
+
+                    const auto emitDirectMatch
+                        = [ & ]( uint64_t matchedIdx, LineLength lineLength ) {
+                              emitRecord( matchedIdx, lineLength, SingleFileRecordRole::Match );
+                          };
+
+                    std::vector<uint64_t> matchedIndices;
+                    bool needsSort = false;
+                    const auto collectMatch = [ & ]( uint64_t matchedIdx, LineLength ) {
+                        if ( !matchedIndices.empty() && matchedIdx <= matchedIndices.back() ) {
+                            needsSort = true;
+                        }
+                        matchedIndices.push_back( matchedIdx );
                     };
 
                     const std::string_view wholeView{ wholeData, static_cast<size_t>( wholeBytes ) };
+                    const auto emitExpandedMatches
+                        = [ & ]( const klogg::vector<std::string_view>* normalizedLines ) {
+                              if ( !hooks.onMatch || matchedIndices.empty() ) {
+                                  return;
+                              }
+                              if ( needsSort ) {
+                                  std::sort( matchedIndices.begin(), matchedIndices.end() );
+                                  matchedIndices.erase(
+                                      std::unique( matchedIndices.begin(), matchedIndices.end() ),
+                                      matchedIndices.end() );
+                              }
+                              size_t matchCursor = 0;
+                              expandContextRanges(
+                                  matchedIndices, effectiveContext, endOfLines.size(),
+                                  [ & ]( uint64_t rangeStart, uint64_t rangeEnd ) {
+                                      for ( uint64_t rowIndex = rangeStart; rowIndex < rangeEnd;
+                                            ++rowIndex ) {
+                                          while ( matchCursor < matchedIndices.size()
+                                                  && matchedIndices[ matchCursor ] < rowIndex ) {
+                                              ++matchCursor;
+                                          }
+                                          const bool isMatch
+                                              = matchCursor < matchedIndices.size()
+                                                && matchedIndices[ matchCursor ] == rowIndex;
+                                          LineLength visibleLength = 0_length;
+                                          if ( normalizedLines != nullptr ) {
+                                              visibleLength = getUntabifiedLength(
+                                                  ( *normalizedLines )[ static_cast<size_t>(
+                                                      rowIndex ) ] );
+                                          }
+                                          else {
+                                              const qint64 lineEnd = endOfLines[ rowIndex ];
+                                              const qint64 lineStart
+                                                  = ( rowIndex == 0u )
+                                                        ? 0
+                                                        : endOfLines[ rowIndex - 1u ];
+                                              const qint64 contentLen
+                                                  = ( lineEnd > lineStart
+                                                      && wholeData[ lineEnd - 1 ] == '\n' )
+                                                        ? ( lineEnd - 1 - lineStart )
+                                                        : ( lineEnd - lineStart );
+                                              const std::string_view rowView(
+                                                  wholeData + lineStart,
+                                                  static_cast<size_t>(
+                                                      std::max<qint64>( contentLen, 0 ) ) );
+                                              visibleLength = getUntabifiedLength( rowView );
+                                          }
+                                          emitRecord( rowIndex, visibleLength,
+                                                      isMatch ? SingleFileRecordRole::Match
+                                                              : SingleFileRecordRole::Context );
+                                      }
+                                  } );
+                          };
+
                     if ( canBorrowNormalizedUtf8( wholeView, probe.params,
                                                   options.search.interpretation ) ) {
-                        matchUtf8Block( matcher, wholeView, endOfLines, nullptr,
-                                        options.search.useBlockScan, emitMatch );
+                        if ( effectiveContext.isEmpty() ) {
+                            matchUtf8Block( matcher, wholeView, endOfLines, nullptr,
+                                            options.search.useBlockScan, emitDirectMatch );
+                        }
+                        else {
+                            matchUtf8Block( matcher, wholeView, endOfLines, nullptr,
+                                            options.search.useBlockScan, collectMatch );
+                            emitExpandedMatches( nullptr );
+                        }
                     }
                     else {
                         SearchableLogData::RawLines raw;
@@ -165,7 +243,17 @@ SingleFileScanSummary scanSingleFile( const QString& path, const PatternMatcher&
                         raw.textDecoder
                             = { std::make_unique<QTextDecoder>( probe.codec ), probe.params };
                         raw.setInterpretationPolicy( options.search.interpretation );
-                        matchRawLines( matcher, raw, options.search.useBlockScan, emitMatch );
+                        if ( effectiveContext.isEmpty() ) {
+                            matchRawLines( matcher, raw, options.search.useBlockScan,
+                                           emitDirectMatch );
+                        }
+                        else {
+                            const auto normalizedBlock = raw.buildUtf8Block();
+                            matchUtf8Block( matcher, normalizedBlock.buffer,
+                                            normalizedBlock.endOfLines, &normalizedBlock.lines,
+                                            options.search.useBlockScan, collectMatch );
+                            emitExpandedMatches( &normalizedBlock.lines );
+                        }
                     }
 
                     summary.totalLines = LinesCount( endOfLines.size() );
@@ -198,8 +286,8 @@ SingleFileScanSummary scanSingleFile( const QString& path, const PatternMatcher&
     QTextCodec* codec = QTextCodec::codecForName( "UTF-8" );
     EncodingParameters params( codec );
 
-    const int beforeCount = options.context.before;
-    const int afterCount = options.context.after;
+    const int beforeCount = effectiveContext.before;
+    const int afterCount = effectiveContext.after;
     struct LineTuple {
         OffsetInFile start;
         OffsetInFile end;

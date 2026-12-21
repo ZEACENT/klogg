@@ -1026,14 +1026,18 @@ LogFilteredData::Visibility LogFilteredData::visibility() const
     return visibility_;
 }
 
+void LogFilteredData::setContextLines( klogg::search::ContextOptions options )
+{
+    const auto clamped = options.clamped();
+    if ( clamped.before == contextLinesBefore_ && clamped.after == contextLinesAfter_ ) return;
+    contextLinesBefore_ = clamped.before;
+    contextLinesAfter_ = clamped.after;
+    contextLinesListValid_ = false; // Invalidate only a changed projection
+}
+
 void LogFilteredData::setContextLines( int before, int after )
 {
-    before = std::max( 0, before );
-    after = std::max( 0, after );
-    if ( before == contextLinesBefore_ && after == contextLinesAfter_ ) return;
-    contextLinesBefore_ = before;
-    contextLinesAfter_ = after;
-    contextLinesListValid_ = false; // Invalidate only a changed projection
+    setContextLines( klogg::search::ContextOptions{ before, after } );
 }
 
 void LogFilteredData::rebuildContextLinesList() const
@@ -1087,7 +1091,8 @@ SearchResultArray LogFilteredData::buildContextLines(
     // display contract. Membership never decodes payload or accesses an owner.
     if ( visibility.testFlag( VisibilityFlags::Matches ) ) seeds |= matches;
     if ( visibility.testFlag( VisibilityFlags::Marks ) ) seeds |= marks;
-    if ( before == 0 && after == 0 ) {
+    const klogg::search::ContextOptions options{ before, after };
+    if ( options.isEmpty() ) {
         seeds.runOptimize();
         return seeds;
     }
@@ -1098,36 +1103,11 @@ SearchResultArray LogFilteredData::buildContextLines(
         return result;
     }
 
-    const auto beforeCount = static_cast<uint64_t>( before );
-    const auto afterCount = static_cast<uint64_t>( after );
-    uint64_t pendingStart = 0;
-    uint64_t pendingEnd = 0;
-    bool hasPending = false;
-
-    for ( const auto matchLine : seeds ) {
-        if ( matchLine >= limit ) {
-            continue;
-        }
-        const uint64_t rangeStart = matchLine >= beforeCount ? matchLine - beforeCount : 0;
-        const uint64_t remaining = limit - 1 - matchLine;
-        const uint64_t rangeEnd = matchLine + 1 + std::min( afterCount, remaining );
-        if ( !hasPending ) {
-            pendingStart = rangeStart;
-            pendingEnd = rangeEnd;
-            hasPending = true;
-        }
-        else if ( rangeStart <= pendingEnd ) {
-            pendingEnd = std::max( pendingEnd, rangeEnd );
-        }
-        else {
-            result.addRange( pendingStart, pendingEnd );
-            pendingStart = rangeStart;
-            pendingEnd = rangeEnd;
-        }
-    }
-    if ( hasPending ) {
-        result.addRange( pendingStart, pendingEnd );
-    }
+    klogg::search::expandContextRanges(
+        seeds, options, limit,
+        [ &result ]( uint64_t rangeStart, uint64_t rangeEnd ) {
+            result.addRange( rangeStart, rangeEnd );
+        } );
     result.runOptimize();
     return result;
 }

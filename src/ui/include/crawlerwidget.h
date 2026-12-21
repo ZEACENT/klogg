@@ -155,20 +155,11 @@ class CrawlerWidget : public QSplitter,
 
     // Get the line number of the first line displayed.
     LineNumber getTopLine() const;
-    // Get the selected text as a string (from the main window)
-    QString getSelectedText() const override;
-    // True for a selection usable as one search operand.
-    bool canUseSelectionAsSearchOperand() const override;
 
     // Display the QFB at the bottom, remembering where the focus was
     void displayQuickFindBar( QuickFindMux::QFDirection direction );
 
-    // Instructs the widget to select all the text in the window the user
-    // is interacting with
-    void selectAll() override;
     bool canSelectAllMatches( bool quickFind = false ) const override;
-    bool selectAllMatches( bool quickFind = false, bool copy = false ) override;
-    bool deferCopyUntilMatchSelection() override;
 
     std::optional<int> encodingMib() const override;
 
@@ -178,12 +169,9 @@ class CrawlerWidget : public QSplitter,
 
     // Returns whether follow is enabled in this crawler
     void setFollowAllowedWithoutFileWatch( bool allowed ) override;
-    bool isFollowEnabled() const override;
 
     // Returns whether the initial file load has completed
     bool isFirstLoadDone() const;
-
-    bool isTextWrapEnabled() const override;
 
     qint64 searchPendingLines() const { return searchPendingLines_; }
 
@@ -199,7 +187,6 @@ class CrawlerWidget : public QSplitter,
     // Set the encoding
     void setEncoding( std::optional<int> mib ) override;
 
-    void focusSearchEdit() override;
     void goToLine() override;
     void jumpToTop() override;
 
@@ -211,6 +198,9 @@ class CrawlerWidget : public QSplitter,
     struct access_by;
 
   protected:
+    AbstractLogView* mainLogView() const override { return logMainView_; }
+    AbstractLogView* activeFilteredLogView() const override { return filteredView_; }
+    SearchToolbar* crawlerSearchToolbar() const override { return searchToolbar_; }
     const AbstractLogView* reviewPane( Pane pane ) const override;
     std::vector<PaneReference> reviewPanes() const override;
 
@@ -275,10 +265,6 @@ class CrawlerWidget : public QSplitter,
     // Stop the currently ongoing search (if one exists)
     void stopSearch() override;
     void loadIcons();
-    // QuickFind is being entered, save the focus for incremental qf.
-    void enteringQuickFind() override;
-    // QuickFind is being closed.
-    void exitingQuickFind() override;
     void updateSearchStatus( LogFilteredData* source, LinesCount nbMatches, int progress,
                              LineNumber initialPosition, quint64 generation );
     void updateFilteredResults( LogFilteredData* source, LinesCount nbMatches,
@@ -312,11 +298,6 @@ class CrawlerWidget : public QSplitter,
 
     // Called when the user change the visibility combobox
     void changeFilteredViewVisibility( int index );
-
-    void clearSearchHistory();
-    void editSearchHistory();
-
-    void setSearchPatternFromPredefinedFilters( const QList<PredefinedFilter>& filters );
 
     // Called when there was activity in the views
     void activityDetected();
@@ -400,13 +381,11 @@ class CrawlerWidget : public QSplitter,
     void setShortcuts();
     void replaceCurrentSearch( const QString& searchText );
     void updateSearchCombo();
-    AbstractLogView* activeView() const;
     void invalidateMatchSelections();
     void printSearchInfoMessage( LinesCount nbMatches = 0_lcount );
     void changeDataStatus( DataStatus status );
     void updateEncoding();
     void changeTopViewSize( int32_t delta );
-    void updatePredefinedFiltersWidget();
     void applyEmptyFilterBehavior();
 
     void resetStateOnSearchPatternChanges();
@@ -467,10 +446,6 @@ class CrawlerWidget : public QSplitter,
 
     // Default palette to be remembered
     QPalette searchInfoLineDefaultPalette_;
-
-    // Origin of the current Quick Find interaction; cleared on exit or when
-    // its results pane stops being active. Never a general command-routing cache.
-    QPointer<QWidget> qfSavedFocus_;
 
     // Search state (for auto-refresh and truncation)
     SearchState searchState_;

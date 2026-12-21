@@ -1447,9 +1447,12 @@ TEST_CASE( "Folder snapshot retains consumed streaming bytes rather than reopeni
         }
         return false;
     };
-    // Context disables speculative readAll; the first stop callback runs after
+    // Explicitly exercise the streaming path: the first stop callback runs after
     // matching a line in the raw block that must already have been retained.
-    const auto group = FolderSearchEngine::scanFile( path, *matcher, 1024, stop, { 1, 1 } );
+    FolderSearchEngine::ScanSettings streamingSettings = FolderSearchEngine::ScanSettings::capture();
+    streamingSettings.search.useBlockScan = false;
+    const auto group = FolderSearchEngine::scanFileWithSettings(
+        path, *matcher, streamingSettings, 1024, stop, { 1, 1 } );
     REQUIRE( rewritten );
     REQUIRE( group.content );
     REQUIRE( group.content->readBytes( 0, original.size() ) == original );
@@ -1826,4 +1829,91 @@ TEST_CASE( "klogg::search::scanSingleFile and FolderSearchEngine inherit ANSI an
     binOptions.defaultEncodingMib = 106;
     const auto binSummary = klogg::search::scanSingleFile( binaryPath, *matcher, binOptions, {} );
     CHECK( binSummary.skippedBinary );
+}
+
+TEST_CASE( "klogg::search::resolveContextOptions and expandContextRanges align single-file and folder context",
+           "[folder][single-file-parity][context]" )
+{
+    using klogg::search::ContextLinesMode;
+    using klogg::search::ContextOptions;
+    using klogg::search::expandContextRanges;
+    using klogg::search::resolveContextOptions;
+
+    CHECK( resolveContextOptions( ContextLinesMode::None, 5 ) == ContextOptions{ 0, 0 } );
+    CHECK( resolveContextOptions( ContextLinesMode::Before, 3 ) == ContextOptions{ 3, 0 } );
+    CHECK( resolveContextOptions( ContextLinesMode::After, 4 ) == ContextOptions{ 0, 4 } );
+    CHECK( resolveContextOptions( ContextLinesMode::Around, 2 ) == ContextOptions{ 2, 2 } );
+    CHECK( resolveContextOptions( ContextLinesMode::Around, -7 ) == ContextOptions{ 0, 0 } );
+    CHECK( resolveContextOptions( 99, 5 ) == ContextOptions{ 0, 0 } );
+
+    // Overlapping + boundary clamping + out-of-bounds seed ignored.
+    const std::vector<uint64_t> seeds = { 0, 2, 7, 15 };
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    expandContextRanges( seeds, ContextOptions{ 1, 2 }, 8,
+                         [ &ranges ]( uint64_t start, uint64_t end ) {
+                             ranges.emplace_back( start, end );
+                         } );
+    REQUIRE( ranges.size() == 2u );
+    CHECK( ranges[ 0 ] == std::pair<uint64_t, uint64_t>{ 0, 5 } );
+    CHECK( ranges[ 1 ] == std::pair<uint64_t, uint64_t>{ 6, 8 } );
+}
+
+TEST_CASE( "scanSingleFile fast path and streaming path match with overlapping context and ANSI policy",
+           "[folder][single-file-parity][context][ansi]" )
+{
+    QTemporaryDir dir;
+    REQUIRE( dir.isValid() );
+
+    const QByteArray payload = QByteArrayLiteral(
+        "line0\n"
+        "\x1b[31mHIT\x1b[0m one\n"
+        "line2\n"
+        "HIT two\n"
+        "line4\n"
+        "line5\n"
+        "HIT last" );
+    const auto path = writeFile( dir, "context_parity.log", payload );
+
+    RegularExpression expr{ RegularExpressionPattern{ QStringLiteral( "^HIT" ) } };
+    auto matcher = expr.createMatcher();
+
+    for ( const auto ansiMode : { AnsiProcessingMode::Plain, AnsiProcessingMode::Render } ) {
+        for ( const auto context : { klogg::search::ContextOptions{ 1, 0 },
+                                     klogg::search::ContextOptions{ 0, 2 },
+                                     klogg::search::ContextOptions{ 1, 1 },
+                                     klogg::search::ContextOptions{ -2, 1 } } ) {
+            CAPTURE( static_cast<int>( ansiMode ), context.before, context.after );
+
+            auto runScan = [ & ]( bool useBlockScan ) {
+                klogg::search::SingleFileScanOptions options;
+                options.search.useBlockScan = useBlockScan;
+                options.search.interpretation.ansiMode = ansiMode;
+                options.defaultEncodingMib = 106;
+                options.context = context;
+
+                std::vector<klogg::search::SingleFileMatchRecord> records;
+                klogg::search::SingleFileScanHooks hooks;
+                hooks.onMatch = [ &records ]( const klogg::search::SingleFileMatchRecord& rec ) {
+                    records.push_back( rec );
+                };
+                const auto summary = klogg::search::scanSingleFile( path, *matcher, options, hooks );
+                REQUIRE_FALSE( summary.unreadable );
+                REQUIRE_FALSE( summary.skippedBinary );
+                REQUIRE_FALSE( summary.readError );
+                REQUIRE( summary.totalLines == 7_lcount );
+                return records;
+            };
+
+            const auto fastRecords = runScan( true );
+            const auto streamingRecords = runScan( false );
+            REQUIRE( fastRecords.size() == streamingRecords.size() );
+            for ( size_t index = 0; index < fastRecords.size(); ++index ) {
+                CHECK( fastRecords[ index ].localLine == streamingRecords[ index ].localLine );
+                CHECK( fastRecords[ index ].lineStartByte == streamingRecords[ index ].lineStartByte );
+                CHECK( fastRecords[ index ].lineEndByte == streamingRecords[ index ].lineEndByte );
+                CHECK( fastRecords[ index ].lineLength == streamingRecords[ index ].lineLength );
+                CHECK( fastRecords[ index ].role == streamingRecords[ index ].role );
+            }
+        }
+    }
 }

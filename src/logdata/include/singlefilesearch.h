@@ -39,6 +39,7 @@
 #include "linetypes.h"
 #include "regularexpression.h"
 #include "searchablelogdata.h"
+#include "searchcontext.h"
 #include "searchsettings.h"
 
 class QTextCodec;
@@ -126,10 +127,7 @@ inline std::string_view normalizeRecordToUtf8( std::string_view rawRecord, LineN
     return block.lines.front();
 }
 
-struct SingleFileContextOptions {
-    int before = 0;
-    int after = 0;
-};
+using SingleFileContextOptions = ContextOptions;
 
 struct SingleFileScanOptions {
     SearchSettings search;

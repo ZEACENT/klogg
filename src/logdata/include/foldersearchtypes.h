@@ -26,6 +26,7 @@
 #include "folderscanarena.h"
 #include "linekind.h"
 #include "linetypes.h"
+#include "searchcontext.h"
 
 class QTextCodec;
 
@@ -46,17 +47,13 @@ enum class RecordRole : unsigned char {
     Context,
 };
 
-// grep -A/-B/-C context-window selection, captured at scan time. before = -B
-// (lines before each match), after = -A (lines after). Both default 0 (no
-// context, the legacy behavior). Context is a SCAN-TIME property of folder
+// grep -A/-B/-C context-window selection, shared with single-file search via
+// klogg::search::ContextOptions. Context is a SCAN-TIME property of folder
 // search (there is no line-number index, so a context line's text can only be
 // fetched later by the byte offset recorded while streaming); changing the
 // window requires a full re-scan via startSearch. Context never crosses a file
 // boundary (each file is an independent scanFile stream).
-struct ContextOptions {
-    int before = 0;
-    int after = 0;
-};
+using ContextOptions = klogg::search::ContextOptions;
 
 // One matched line, as captured by the streaming search engine.
 //
