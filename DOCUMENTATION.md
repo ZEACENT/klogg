@@ -822,18 +822,29 @@ scripting and agent-assisted log review against a running GUI instance.
 Common commands:
 
 ```sh
+kloggctl schema
+kloggctl schema filter.apply
+kloggctl doctor
 kloggctl instance list
 kloggctl --instance INSTANCE call capabilities.get --params '{}'
-kloggctl --instance INSTANCE call schema.get --params '{"method":"filter.apply"}'
 kloggctl --instance INSTANCE state get
 kloggctl --instance INSTANCE tab get --tab TAB
 kloggctl --instance INSTANCE call filter.apply --params \
-  '{"tab_id":"TAB","filter":{"text":"ERROR","keep_results":false}}'
-kloggctl --instance INSTANCE call operation.get --params '{"operation_id":"OPERATION"}'
+  '{"tab_id":"TAB","filter":{"text":"ERROR","keep_results":false}}' --wait
+kloggctl --instance INSTANCE operation wait --operation OPERATION
 ```
 
 Key behaviors:
 
+*   **Offline inspection & diagnostics:** `schema [METHOD]` lists all
+    advertised methods or prints a method's JSON Schema completely offline.
+    `doctor` checks local lease discovery and read-only shell integration status
+    without connecting to any instance.
+*   **Client-side waiting:** Pass `--wait` to `call METHOD` or
+    `transaction commit`, or run `operation wait --operation ID`, to poll
+    read-only `operation.get` / `transaction.get` until terminal within
+    `--timeout-ms` (initial mutating requests are never retried on unknown
+    outcomes).
 *   **Discovery & metadata safety:** `instance list` inspects live kernel
     leases without connecting to stale endpoints. `state get`, `tab get`, and
     `pane get` return window/tab/pane IDs and applied filter metadata without

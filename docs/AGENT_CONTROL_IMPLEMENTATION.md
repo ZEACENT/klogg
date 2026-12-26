@@ -1,8 +1,10 @@
 # Local control implementation record
 
-Status: core 30-method GUI control service, `kloggctl` CLI, reversible shell
-integration, and embedded Help documentation are implemented (Slices 1-51);
-remaining bounded gaps are tracked in [BACKLOG.md](BACKLOG.md) (`CLI-01`-`CLI-04`).
+Status: core 30-method GUI control service, `kloggctl` CLI (including offline
+`schema`, `doctor`, and `operation wait` / `--wait`), reversible shell
+integration, and embedded Help documentation are implemented (Slices 1-51 +
+`CLI-01`); remaining bounded gaps are tracked in [BACKLOG.md](BACKLOG.md)
+(`CLI-02`-`CLI-04`).
 The accepted product/architecture contract is in
 [AGENT_CONTROL_PROPOSAL.md](AGENT_CONTROL_PROPOSAL.md).
 

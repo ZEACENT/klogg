@@ -157,8 +157,8 @@ class EfswPatchContractTest(unittest.TestCase):
             "d736c1c9bc9e3aca800bea90765f805e27229785e3d8e417e64103ba5fc96164",
             "c9dfe877307cb578f7db72f536a8ce26f4049573ceb434d3a8736862746be677",
             "dd0fac8dd03bee124f4b780ad131019590dd49e7ae7ce75f812e280e50c039f3",
-            "19f26c692f1b1fe3fbf387a2b2df73a25ee20b35c7d092ae8eebaefbff813ea5",
-            "44ba9af3533135e1e29ee3cdbc0323f91d6d8a5dc493952115c53d8cbdc31a09",
+            "04357c577d094b3ea8760c3635c776789fb671c1bff010c66a43f479f442eefd",
+            "505337c394bf0b6ed954a62a865e6814eccab821e4fd22bba5ecbbdd3fb57e8d",
         ):
             self.assertIn(digest, text)
         inotify_patch_call = text.index("fix_efsw_inotify_watcher_uaf.patch")

@@ -331,7 +331,7 @@ UTF-16/code-point/byte offsets have their own tested contract.
 
 | Group | Proposed operations | Priority | Current status |
 | --- | --- | --- | --- |
-| Discovery | `version`, `doctor`, `capabilities`, `schema`, `instance list` | Essential | Partial (`version`, `instance list`, RPC `capabilities.get`/`schema.get` shipped; `doctor` and offline CLI `schema` tracked in `CLI-01`) |
+| Discovery | `version`, `doctor`, `capabilities`, `schema`, `instance list` | Essential | Shipped (`version`, `doctor`, offline `schema [METHOD]`, `instance list`, RPC `capabilities.get`/`schema.get`) |
 | Workspace | `window list`, `tab list/get/open/close/select` | Essential; file/folder close included | Partial (`state.get`, `tab.get`, `documents.open`/`close` shipped; `tab.select` tracked in `CLI-02`) |
 | Observation | `state get`, `source describe/read`, `view get` | Essential; bounded explicit content reads | Shipped (`state.get`, `pane.list`/`get`, `source.capture`/`read`/`release`) |
 | Navigation | `view goto/set`, follow state | Essential; never OS activation | Partial (`pane.navigate` and `follow` observation/`open` flag shipped; `view.set` tracked in `CLI-02`) |
@@ -340,7 +340,7 @@ UTF-16/code-point/byte offsets have their own tested contract.
 | Highlighters | `highlight list/get/upsert/remove`, set activation | Essential; expose global-definition and effective-tab scopes | Partial (`highlighter.list` and optimistic whole-collection `highlighter.replace` shipped; granular upsert deferred to `CLI-04`) |
 | Color labels | `label list/set/remove/clear`, options | Essential; same per-tab controller, not mark colors | Shipped (all 4 RPCs) |
 | Transactions | `transaction begin/get/commit/abort/apply` | Essential; standalone writes autocommit | Partial (`begin`/`get`/`commit`/`abort` shipped, max 1 visible doc/filter participant; `transaction.apply` tracked in `CLI-03`) |
-| Async work | `operation get/wait/cancel` | Essential | Partial (`operation.get`/`cancel` shipped; client-side `--wait` tracked in `CLI-01`) |
+| Async work | `operation get/wait/cancel` | Essential | Shipped (`operation.get`/`cancel`, CLI `operation wait`, and `--wait` on `call` and `transaction commit`) |
 | Change events | `events watch` with bounded queues and resnapshot after gaps | High priority; polling snapshots suffice initially | Deferred (`CLI-04`) |
 | Recipe replay | Export/import versioned command documents | Useful convenience over transactions, not a separate evidence subsystem | Open (`CLI-03`, depends on `transaction.apply`) |
 | Capture lifecycle | Device connect/start/stop/reconnect/save | Deferred | Deferred (`CLI-04`) |
@@ -561,7 +561,7 @@ User-facing local control and `kloggctl` usage are documented in
 [DOCUMENTATION.md](../DOCUMENTATION.md) (embedded Help) and [README.md](../README.md).
 The live method catalog and schemas are served by `capabilities.get` and
 `schema.get`. Remaining CLI, packaging, and deferred surface items are tracked
-in [BACKLOG.md](BACKLOG.md) (`CLI-01`-`CLI-04`) and the
+in [BACKLOG.md](BACKLOG.md) (`CLI-02`-`CLI-04`) and the
 [implementation record](AGENT_CONTROL_IMPLEMENTATION.md).
 
 ### References
