@@ -17,28 +17,27 @@ of engineering risk/effort (`T1`) to long-term or deferred experiments (`T4`).
 | ---: | :---: | --- | --- | --- | :---: | :---: | --- | --- |
 | 1 | T1 | `CI-01` | [Configure `pr-cache-cleanup` environment and remove `&& false` interlock](#ci-01-closed-pr-cache-cleanup-activation) | CI Ops | High | Very Low (<1d) | Partial (interlocked) | [CI_CACHE_CLEANUP.md](CI_CACHE_CLEANUP.md) |
 | 2 | T1 | `REL-01` | [TASK-004 Prep: document macOS signing secrets/runbook and remove dead `.pkg` config](#task-004-macos-code-signing-and-notarization-hardening) | Release Eng | Med-High | Very Low (0.5d) | Partial | `.github/actions/agent-package-mac/action.yml` |
-| 3 | T1 | `VS-01B` | [TASK-006 P0 (3rdparty pin): upgrade Vectorscan 5.4.11 -> 5.4.12 and disable default AVX512/VBMI in `3rdparty/CMakeLists.txt` with 6-family CI environment requalification](#task-006-vectorscan-5412-upgrade-and-search-backend-hardening) | Search / CI Policy | High | Medium (requalification) | Blocked on CI env requalification | [Vectorscan 5.4.12](https://github.com/VectorCamp/vectorscan/releases/tag/vectorscan%2F5.4.12) |
-| 4 | T2 | `UI-01` | [TASK-003: Filters Panel -- persistent dock with groups & pinning](#task-003-filters-panel) | Product UI | High | Low-Med (1-2w) | Planned | [SPEC_CHART_AND_FILTERS_PANEL.md](SPEC_CHART_AND_FILTERS_PANEL.md) |
-| 5 | T2 | `CLI-02` | [Agent Control P5 completion: `tab.select`, `view.set`, Copy button, DEB/native IPC smoke](#cli-02-agent-control-p5-and-navigation-gaps) | Agent CLI / Pkg | Medium | Low-Med (2-3d) | Partial | [AGENT_CONTROL_IMPLEMENTATION.md](AGENT_CONTROL_IMPLEMENTATION.md) |
-| 6 | T2 | `VS-02` | [TASK-006 P1: split search benchmark phases, fix stats bugs, fixed-rate live bench, ON/OFF CI matrix](#task-006-vectorscan-5412-upgrade-and-search-backend-hardening) | Perf Governance | Med-High | Medium (4-6d) | Planned | [REGEX_BENCHMARKS.md](REGEX_BENCHMARKS.md) |
-| 7 | T2 | `REL-02` | [TASK-004 Signed release wiring: enable signed macOS promotion in `ci-release.yml` with real credentials](#task-004-macos-code-signing-and-notarization-hardening) | Release / UX | High | Med-High (1w + creds) | Partial | `.github/workflows/ci-release.yml` |
-| 8 | T2 | `DOC-CI` | [Consolidate duplicated CI cache prose across `docs/ci/*` and `CI_ENVIRONMENTS.md`](#doc-ci-ci-cache-documentation-consolidation) | Docs Hygiene | Medium | Low (1d) | Open | [CI_ENVIRONMENTS.md](CI_ENVIRONMENTS.md) |
-| 9 | T3 | `STOR-01` | [Large-File Storage Phase 2: migrate `FolderSearchEngine` / `ScanArena` to `FolderHandlePool` + `BoundedLinePositionStorage`](#stor-01-large-file-storage-phase-2-foldersearchengine) | Core Storage | High (large dirs) | Med-High (1.5-2.5w) | Planned | [LARGE_FILE_STORAGE_ARCHITECTURE.md](LARGE_FILE_STORAGE_ARCHITECTURE.md#phase-2-follow-up-migrating-foldersearchengine-scanarena) |
-| 10 | T3 | `CI-02` | [Execute hosted cold + 3-warm CI cache acceptance cohorts across platforms](#ci-02-hosted-ci-cache-acceptance-cohorts) | CI Acceptance | Med-High | Medium | Open | [MASTER_CACHE_MIGRATION.md](ci/MASTER_CACHE_MIGRATION.md#remaining-acceptance-work) |
-| 11 | T3 | `CODE-02` | [QuickFind polish: persist `matchWholeWordCheck_` and relax `QuickFindWidget` min-width constraints](#code-02-quickfind-persistence-and-layout-polish) | UI Polish | Low-Med | Low (1d) | Open | `src/ui/src/quickfindwidget.cpp` |
-| 12 | T3 | `REL-03` | [TASK-005 Polish: PR dry-run release notes preview, Continuous range refinement, highlights synthesis](#task-005-continuous-and-release-tag-changes-automation) | Release Eng | Low-Med | Low (1-2d) | Partial (core live) | `scripts/gen_changelog.py` |
-| 13 | T3 | `CLI-03` | [Agent Control `transaction.apply --file --wait` and recipe replay](#cli-03-agent-control-transaction-apply-and-recipe-replay) | Agent CLI | Medium | Medium (3-5d) | Open | [AGENT_CONTROL_PROPOSAL.md](AGENT_CONTROL_PROPOSAL.md) |
-| 14 | T3 | `VS-03` | [TASK-006 P2: measurement-gated search optimizations (lazy block DB, compiled-DB LRU, `seenLines` reuse)](#task-006-vectorscan-5412-upgrade-and-search-backend-hardening) | Search Perf | Medium | Medium (1-2w) | Planned (gated by `VS-02`) | [BACKLOG.md](#task-006-vectorscan-5412-upgrade-and-search-backend-hardening) |
-| 15 | T3 | `UI-02` | [TASK-002: Chart Panel -- regex match to time series (Phases 1-3)](#task-002-chart-panel) | Product UI | Med-High | High (5-10w) | Planned (after `UI-01`) | [SPEC_CHART_AND_FILTERS_PANEL.md](SPEC_CHART_AND_FILTERS_PANEL.md) |
-| 16 | T3 | `CI-03` | [7-target native core (ADB/iOS) production publication and `ci/dependencies/lock.json` activation](#ci-03-native-core-production-publication-and-lock) | CI Latency | High | High | Blocked / Disabled | [PERFORMANCE_BASELINE.md](ci/PERFORMANCE_BASELINE.md#remaining-acceptance) |
-| 17 | T4 | `CI-04` | [Requalify Linux TSan image with `ccache` and build automated cold/warm benchmark scheduler](#ci-04-linux-tsan-ccache-and-benchmark-scheduler) | CI Tooling | Low-Med | Med-High | Deferred | [MASTER_CACHE_MIGRATION.md](ci/MASTER_CACHE_MIGRATION.md#remaining-acceptance-work) |
-| 18 | T4 | `CLI-04` | [Agent Control long-term extensions: multi-visible transactions, appending `filter.apply`, `events.watch`, granular `highlight.upsert`, capture lifecycle, substring edits](#cli-04-agent-control-deferred-extensions) | Agent CLI | Low-Med | Very High | Deferred | [AGENT_CONTROL_PROPOSAL.md](AGENT_CONTROL_PROPOSAL.md) |
-| 19 | T4 | `VS-04` | [TASK-006 P3: long-term search experiments (`FAT_RUNTIME`, AVX512/SVE, fuzzing, `HS_MODE_STREAM`, GPU regex)](#task-006-vectorscan-5412-upgrade-and-search-backend-hardening) | Research | Low | Very High | Deferred | [BACKLOG.md](#task-006-vectorscan-5412-upgrade-and-search-backend-hardening) |
-| 20 | T4 | `IO-01` | [Optional OS sequential read-ahead hints (`POSIX_FADV_SEQUENTIAL` / `FILE_FLAG_SEQUENTIAL_SCAN`)](#io-01-sequential-read-ahead-hints) | I/O Tuning | Very Low | Very Low | Deferred (`mmap` rejected) | [TECHNICAL_DOCUMENTATION.md](TECHNICAL_DOCUMENTATION.md#performance-considerations) |
+| 3 | T2 | `UI-01` | [TASK-003: Filters Panel -- persistent dock with groups & pinning](#task-003-filters-panel) | Product UI | High | Low-Med (1-2w) | Planned | [SPEC_CHART_AND_FILTERS_PANEL.md](SPEC_CHART_AND_FILTERS_PANEL.md) |
+| 4 | T2 | `CLI-02` | [Agent Control P5 completion: `tab.select`, `view.set`, Copy button, DEB/native IPC smoke](#cli-02-agent-control-p5-and-navigation-gaps) | Agent CLI / Pkg | Medium | Low-Med (2-3d) | Partial | [AGENT_CONTROL_IMPLEMENTATION.md](AGENT_CONTROL_IMPLEMENTATION.md) |
+| 5 | T2 | `VS-02` | [TASK-006 P1: split search benchmark phases, fix stats bugs, fixed-rate live bench, ON/OFF CI matrix](#task-006-vectorscan-5412-upgrade-and-search-backend-hardening) | Perf Governance | Med-High | Medium (4-6d) | Planned | [REGEX_BENCHMARKS.md](REGEX_BENCHMARKS.md) |
+| 6 | T2 | `REL-02` | [TASK-004 Signed release wiring: enable signed macOS promotion in `ci-release.yml` with real credentials](#task-004-macos-code-signing-and-notarization-hardening) | Release / UX | High | Med-High (1w + creds) | Partial | `.github/workflows/ci-release.yml` |
+| 7 | T2 | `DOC-CI` | [Consolidate duplicated CI cache prose across `docs/ci/*` and `CI_ENVIRONMENTS.md`](#doc-ci-ci-cache-documentation-consolidation) | Docs Hygiene | Medium | Low (1d) | Open | [CI_ENVIRONMENTS.md](CI_ENVIRONMENTS.md) |
+| 8 | T3 | `STOR-01` | [Large-File Storage Phase 2: migrate `FolderSearchEngine` / `ScanArena` to `FolderHandlePool` + `BoundedLinePositionStorage`](#stor-01-large-file-storage-phase-2-foldersearchengine) | Core Storage | High (large dirs) | Med-High (1.5-2.5w) | Planned | [LARGE_FILE_STORAGE_ARCHITECTURE.md](LARGE_FILE_STORAGE_ARCHITECTURE.md#phase-2-follow-up-migrating-foldersearchengine-scanarena) |
+| 9 | T3 | `CI-02` | [Execute hosted cold + 3-warm CI cache acceptance cohorts across platforms](#ci-02-hosted-ci-cache-acceptance-cohorts) | CI Acceptance | Med-High | Medium | Open | [MASTER_CACHE_MIGRATION.md](ci/MASTER_CACHE_MIGRATION.md#remaining-acceptance-work) |
+| 10 | T3 | `CODE-02` | [QuickFind polish: persist `matchWholeWordCheck_` and relax `QuickFindWidget` min-width constraints](#code-02-quickfind-persistence-and-layout-polish) | UI Polish | Low-Med | Low (1d) | Open | `src/ui/src/quickfindwidget.cpp` |
+| 11 | T3 | `REL-03` | [TASK-005 Polish: PR dry-run release notes preview, Continuous range refinement, highlights synthesis](#task-005-continuous-and-release-tag-changes-automation) | Release Eng | Low-Med | Low (1-2d) | Partial (core live) | `scripts/gen_changelog.py` |
+| 12 | T3 | `CLI-03` | [Agent Control `transaction.apply --file --wait` and recipe replay](#cli-03-agent-control-transaction-apply-and-recipe-replay) | Agent CLI | Medium | Medium (3-5d) | Open | [AGENT_CONTROL_PROPOSAL.md](AGENT_CONTROL_PROPOSAL.md) |
+| 13 | T3 | `VS-03` | [TASK-006 P2: measurement-gated search optimizations (lazy block DB, compiled-DB LRU, `seenLines` reuse)](#task-006-vectorscan-5412-upgrade-and-search-backend-hardening) | Search Perf | Medium | Medium (1-2w) | Planned (gated by `VS-02`) | [BACKLOG.md](#task-006-vectorscan-5412-upgrade-and-search-backend-hardening) |
+| 14 | T3 | `UI-02` | [TASK-002: Chart Panel -- regex match to time series (Phases 1-3)](#task-002-chart-panel) | Product UI | Med-High | High (5-10w) | Planned (after `UI-01`) | [SPEC_CHART_AND_FILTERS_PANEL.md](SPEC_CHART_AND_FILTERS_PANEL.md) |
+| 15 | T3 | `CI-03` | [7-target native core (ADB/iOS) production publication and `ci/dependencies/lock.json` activation](#ci-03-native-core-production-publication-and-lock) | CI Latency | High | High | Blocked / Disabled | [PERFORMANCE_BASELINE.md](ci/PERFORMANCE_BASELINE.md#remaining-acceptance) |
+| 16 | T4 | `CI-04` | [Requalify Linux TSan image with `ccache` and build automated cold/warm benchmark scheduler](#ci-04-linux-tsan-ccache-and-benchmark-scheduler) | CI Tooling | Low-Med | Med-High | Deferred | [MASTER_CACHE_MIGRATION.md](ci/MASTER_CACHE_MIGRATION.md#remaining-acceptance-work) |
+| 17 | T4 | `CLI-04` | [Agent Control long-term extensions: multi-visible transactions, appending `filter.apply`, `events.watch`, granular `highlight.upsert`, capture lifecycle, substring edits](#cli-04-agent-control-deferred-extensions) | Agent CLI | Low-Med | Very High | Deferred | [AGENT_CONTROL_PROPOSAL.md](AGENT_CONTROL_PROPOSAL.md) |
+| 18 | T4 | `VS-04` | [TASK-006 P3: long-term search experiments (`FAT_RUNTIME`, AVX512/SVE, fuzzing, `HS_MODE_STREAM`, GPU regex)](#task-006-vectorscan-5412-upgrade-and-search-backend-hardening) | Research | Low | Very High | Deferred | [BACKLOG.md](#task-006-vectorscan-5412-upgrade-and-search-backend-hardening) |
+| 19 | T4 | `IO-01` | [Optional OS sequential read-ahead hints (`POSIX_FADV_SEQUENTIAL` / `FILE_FLAG_SEQUENTIAL_SCAN`)](#io-01-sequential-read-ahead-hints) | I/O Tuning | Very Low | Very Low | Deferred (`mmap` rejected) | [TECHNICAL_DOCUMENTATION.md](TECHNICAL_DOCUMENTATION.md#performance-considerations) |
 
 ### Recommended Iteration Waves
 
-1. **Wave 1 (Quick wins & operational hygiene):** `CI-01`, `REL-01`, `DOC-CI`, and `VS-01B` (in a dedicated CI-environment requalification PR).
+1. **Wave 1 (Quick wins & operational hygiene):** `CI-01`, `REL-01`, and `DOC-CI`.
 2. **Wave 2 (Core UX, CLI parity & performance governance):** `UI-01` (Filters Panel), `CLI-02`, `VS-02` (benchmark governance), and `REL-02` (once Apple Developer credentials are configured).
 3. **Wave 3 (Deep architecture & major features):** `STOR-01` (FolderSearchEngine Phase 2), `CI-02` (hosted cache cohorts), `VS-03` (measurement-gated P2 optimizations), `UI-02` (Chart Panel), and `CI-03` (native-core prebuilt lock).
 
@@ -56,6 +55,7 @@ of engineering risk/effort (`T1`) to long-term or deferred experiments (`T4`).
 | `CLI-01` | `kloggctl` offline `schema [METHOD]`, read-only `doctor`, and `operation wait` / `--wait` | Done | Commit `51d66d58` (`src/control/src/controlcli.cpp`, `controlschema.cpp`). |
 | `PERF-01` | Fast UTF-8 byte-level ANSI stripping in `RawLines::buildUtf8Block()` | Done | Commit `73b88880` (`src/logdata/src/ansicolorprocessor.cpp`, `searchablelogdata.cpp`). |
 | `VS-01A` | `TASK-006` Phase P0 runtime & portability hardening (`KLOGG_IS_ARM64`, arch-guarded `cpu_info`, `hs_valid_platform()`, `hs_scan()` checks + Qt fallback, 3-way differential tests) | Done | Commit `2c017ace` (`CMakeLists.txt`, `cpu_info.cpp`, `hsregularexpression.cpp`, `patternmatcher_test.cpp`). |
+| `VS-01B` | `TASK-006` Phase P0 Vectorscan 5.4.12 pin upgrade, default AVX512/VBMI disable, `submodule.simde.update=none`, and 6-family CI environment requalification & publication | Done | Commit `7c86f07f` + run `52005301408` (`3rdparty/CMakeLists.txt`, `ci/environments/lock.json`, `ci/environments/evidence/*`). |
 
 ---
 
@@ -175,9 +175,10 @@ testing strategy, and effort estimate (~1-2 weeks).
 
 ### TASK-006: Vectorscan 5.4.12 Upgrade And Search-Backend Hardening
 
-**Status:** Phase P0 runtime & portability hardening (`VS-01A`) **Done**; Phase P0 `3rdparty/CMakeLists.txt` pin & ISA profile update (`VS-01B`, Tier T1) **Blocked on 6-family CI environment requalification**; remaining phases are `VS-02` (Tier T2), `VS-03` (Tier T3), and `VS-04` (Tier T4).
+**Status:** Phase P0 (`VS-01A` + `VS-01B`) **Done**; remaining phases are `VS-02` (Tier T2), `VS-03` (Tier T3), and `VS-04` (Tier T4).
 
-**Completed in Phase P0 (`VS-01A`):**
+**Completed in Phase P0 (`VS-01A` + `VS-01B`):**
+- Upgraded Vectorscan from 5.4.11 (`d29730e1`) to 5.4.12 (`b585ad466658624bb31fb1d194cdb168df34833c`, fixing upstream AVX512VBMI Teddy OOB read #333), rebased the MSVC warning patch (clean/patched SHA-256 `19f26c69...` / `44ba9af3...`), added `submodule.simde.update=none` for deterministic cross-platform CPM fetches, wired `VECTORSCAN_BUILD_AVX512` to `KLOGG_VECTORSCAN_EXPERIMENTAL_AVX512` (`OFF`), exported `KLOGG_VECTORSCAN_REQUIRES_AVX2` / `KLOGG_VECTORSCAN_REQUIRES_AVX512`, and requalified/published all 6 signed Linux CI environments (run `52005301408`).
 - Replaced host-only `arm64` CMake checks with target-aware `KLOGG_IS_ARM64`
   covering both `arm64` and `aarch64`, added `KLOGG_VECTORSCAN_EXPERIMENTAL_AVX512`
   option (`OFF`), guarded Linux/Windows/macOS probes in `cpu_info.cpp` by
@@ -190,21 +191,6 @@ testing strategy, and effort estimate (~1-2 weeks).
 - Enforced UTF-8 block-scan validity (`searchablelogdata.cpp`,
   `supportsRecordLocalBlockScan()`) and added 3-way differential parity tests
   across Qt per-line, Vectorscan per-line, and Vectorscan block chunk splits.
-
-**Remaining in Phase P0 (`VS-01B`, requires CI environment requalification):**
-- `3rdparty/CMakeLists.txt` is hashed into `policy_digest` across all 6 signed
-  Linux CI environments (`ci/environments/profiles.json`, enforced by
-  `tests/scripts/test_ci_reuse_lock_compatibility.py`). Updating it requires a
-  dedicated `.github/workflows/ci-environments.yml` requalification and
-  re-signing pass.
-- In that requalification PR, bump Vectorscan from 5.4.11 (`d29730e1`) to
-  5.4.12 (`b585ad466658624bb31fb1d194cdb168df34833c`, fixing upstream
-  AVX512VBMI Teddy OOB read #333), apply the rebased MSVC warning patch
-  (validated clean/patched tree SHA-256:
-  `19f26c692f1b1fe3fbf387a2b2df73a25ee20b35c7d092ae8eebaefbff813ea5` /
-  `44ba9af3533135e1e29ee3cdbc0323f91d6d8a5dc493952115c53d8cbdc31a09`), wire
-  `VECTORSCAN_BUILD_AVX512` to `KLOGG_VECTORSCAN_EXPERIMENTAL_AVX512`, and
-  export `KLOGG_VECTORSCAN_REQUIRES_AVX2` / `KLOGG_VECTORSCAN_REQUIRES_AVX512`.
 
 **Phase P1 (`VS-02`) -- Measurement and regression visibility:**
 1. Split benchmark timing into compile, single/block DB creation, scratch
