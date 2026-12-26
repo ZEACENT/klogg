@@ -813,8 +813,7 @@ void CrawlerWidget::jumpToMatchingLine( LineNumber filteredLineNb, LinesCount nL
 {
     const auto mainViewLine = logFilteredData_->getMatchingLineNumber( filteredLineNb );
 
-    logMainView_->selectPortionAndDisplayLine( mainViewLine, nLines, startCol,
-                                               nSymbols ); // FIXME: should be done with a signal.
+    logMainView_->selectPortionAndDisplayLine( mainViewLine, nLines, startCol, nSymbols );
 }
 
 void CrawlerWidget::updateLineNumberHandler( LineNumber line, LinesCount nLines,
@@ -1294,7 +1293,6 @@ void CrawlerWidget::setup()
 
     auto* visibilityView = new QListView( this );
     visibilityView->setMovement( QListView::Static );
-    // visibilityView->setMinimumWidth( 170 ); // Only needed with custom style-sheet
 
     visibilityBox_ = new QComboBox();
     visibilityBox_->setModel( visibilityModel_ );
@@ -1303,26 +1301,6 @@ void CrawlerWidget::setup()
     // Select "Marks and matches" by default (same default as the filtered view)
     visibilityBox_->setCurrentIndex( 0 );
     visibilityBox_->setContentsMargins( 2, 2, 2, 2 );
-
-    // TODO: Maybe there is some way to set the popup width to be
-    // sized-to-content (as it is when the stylesheet is not overriden) in the
-    // stylesheet as opposed to setting a hard min-width on the view above.
-    /*visibilityBox_->setStyleSheet( " \
-        QComboBox:on {\
-            padding: 1px 2px 1px 6px;\
-            width: 19px;\
-        } \
-        QComboBox:!on {\
-            padding: 1px 2px 1px 7px;\
-            width: 19px;\
-            height: 16px;\
-            border: 1px solid gray;\
-        } \
-        QComboBox::drop-down::down-arrow {\
-            width: 0px;\
-            border-width: 0px;\
-        } \
-" );*/
 
     // Construct the Search Info line
     searchInfoLine_ = new InfoLine();

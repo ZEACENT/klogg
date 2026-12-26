@@ -106,8 +106,9 @@ A new `ChartPanelModel` (in `src/ui/include/chartpanelmodel.h`) owns:
     or p99 per bucket)
 
 **Data flow.**  The model subscribes to the existing
-`LogFilteredData::searchProgressed` signal (after TASK-001's generation gate,
-so it benefits from the same staleness protection).  On each progress event
+`LogFilteredData::searchResultsChanged` signal (after TASK-001's generation gate
+split result publication from `searchProgressed`, so it benefits from the same
+staleness protection).  On each result publication event
 it pulls newly-discovered matches from `LogFilteredData::getMatchingLineNumber`
 and accumulates them into bucket counts.  No re-scanning of the file; we
 piggyback on the existing search results.
@@ -220,7 +221,7 @@ and pinning.
 
 - Adding new filter capabilities.  The data path is unchanged; this is a
   presentation refactor.
-- Replacing `HighlightersDialog`.  The dialog stays for create / edit
+- Replacing `PredefinedFiltersDialog`.  The dialog stays for create / edit
   workflows; the dock is for activation / toggle.
 - Server-synced filter library / community sharing.  Out of scope.
 
@@ -251,7 +252,7 @@ nodes and individual filters as leaves.
 - Each group has its own pin toggle; pinned groups (and their checked filters)
   auto-apply to every newly opened tab.
 - Right-click on a filter -> context menu with `Edit...` (opens
-  `HighlightersDialog` scoped to that filter), `Delete`, `Move to group...`.
+  `PredefinedFiltersDialog` scoped to that filter), `Delete`, `Move to group...`.
 - Right-click on a group -> `Rename`, `Delete (filters move to Default)`,
   `Add filter...`.
 - Empty state: a default `Default` group exists if no others are configured.
@@ -265,12 +266,17 @@ nodes and individual filters as leaves.
 struct PredefinedFilter {
     QString name;
     QString pattern;
-    bool isRegex;
+    bool useRegex = false;
     QString group;   // NEW: empty string == "Default"
     bool pinned;     // NEW: per-group; stored on representative filter,
                      // computed at load time
 };
 ```
+
+*Note on ordering:* `PredefinedFiltersCollection` currently normalizes stored
+filters into strict alphabetical order (`sortedByName`). Phase 2 drag-drop
+reordering must define an explicit ordering policy (for example, per-group
+manual order vs alphabetical-within-group).
 
 **Activation state** (which filters are checked for the current tab) is
 session-scoped state on `CrawlerWidget`, not part of the persisted filter

@@ -1,11 +1,14 @@
 # Local CLI control and transactional log review
 
-**Status: accepted product/architecture design; implementation in progress.**
-Developer builds provide the initial local endpoint, `kloggctl`, GUI observations
-and label transactions. This document describes the full target, not a claim that
-all illustrated commands are available. Verified slices, usable scope and
-outstanding command/installer/package gates are tracked in the
-[implementation record](AGENT_CONTROL_IMPLEMENTATION.md).
+**Status: accepted product/architecture design; core 30-method surface shipped (see status column below).**
+Current builds ship `kloggctl`, the local leased IPC service (enabled by default
+with a global disable toggle), payload-free observation, bounded asynchronous
+snapshot reads, implicit and staged `documents.open`/`documents.close`,
+`filter.apply` (including kept panes), source-backed marks, color labels,
+global highlighter replacement, `pane.navigate`, and reversible shell
+integration. Verified slices and remaining gaps are tracked in the
+[implementation record](AGENT_CONTROL_IMPLEMENTATION.md) and
+[backlog](BACKLOG.md).
 
 ## 1. Product decisions
 
@@ -90,7 +93,7 @@ inside this feature.
 
 ## 3. Runtime pipeline and ownership
 
-Follow the existing [pipeline ownership guidance](MATCH_SELECTION_PIPELINE_PLAN.md#3-pipeline-and-ownership):
+Follow explicit pipeline ownership boundaries:
 stages are responsibility boundaries, not a mandate for one class, thread, queue,
 or source-file pair per stage. Keep common behavior on one path and isolate
 single-file, folder, and live differences at their source boundaries.
@@ -326,21 +329,21 @@ UTF-16/code-point/byte offsets have their own tested contract.
 
 ### Command groups
 
-| Group | Proposed operations | Priority |
-| --- | --- | --- |
-| Discovery | `version`, `doctor`, `capabilities`, `schema`, `instance list` | Essential |
-| Workspace | `window list`, `tab list/get/open/close/select` | Essential; file/folder close included |
-| Observation | `state get`, `source describe/read`, `view get` | Essential; bounded explicit content reads |
-| Navigation | `view goto/set`, follow state | Essential; never OS activation |
-| Filters | `filter get/set/clear`, `result list` | Essential; explicit pane, mode, options |
-| Marks | `mark list/add/remove/replace/clear` | Essential; same marks as GUI, explicit source/model scope |
-| Highlighters | `highlight list/get/upsert/remove`, set activation | Essential; expose global-definition and effective-tab scopes |
-| Color labels | `label list/set/remove/clear`, options | Essential; same per-tab controller, not mark colors |
-| Transactions | `transaction begin/get/commit/abort/apply` | Essential; standalone writes autocommit |
-| Async work | `operation get/wait/cancel` | Essential |
-| Change events | `events watch` with bounded queues and resnapshot after gaps | High priority; polling snapshots suffice initially |
-| Recipe replay | Export/import versioned command documents | Useful convenience over transactions, not a separate evidence subsystem |
-| Capture lifecycle | Device connect/start/stop/reconnect/save | Deferred |
+| Group | Proposed operations | Priority | Current status |
+| --- | --- | --- | --- |
+| Discovery | `version`, `doctor`, `capabilities`, `schema`, `instance list` | Essential | Partial (`version`, `instance list`, RPC `capabilities.get`/`schema.get` shipped; `doctor` and offline CLI `schema` tracked in `CLI-01`) |
+| Workspace | `window list`, `tab list/get/open/close/select` | Essential; file/folder close included | Partial (`state.get`, `tab.get`, `documents.open`/`close` shipped; `tab.select` tracked in `CLI-02`) |
+| Observation | `state get`, `source describe/read`, `view get` | Essential; bounded explicit content reads | Shipped (`state.get`, `pane.list`/`get`, `source.capture`/`read`/`release`) |
+| Navigation | `view goto/set`, follow state | Essential; never OS activation | Partial (`pane.navigate` and `follow` observation/`open` flag shipped; `view.set` tracked in `CLI-02`) |
+| Filters | `filter get/set/clear`, `result list` | Essential; explicit pane, mode, options | Shipped (`filter.apply`, `pane.get.applied_filter`, `tab.get.filter_draft`, `source.capture`/`read`; live/file requires unchanged snapshot) |
+| Marks | `mark list/add/remove/replace/clear` | Essential; same marks as GUI, explicit source/model scope | Shipped (all 5 RPCs; visible mark writes cannot mix with visible open/filter in one transaction) |
+| Highlighters | `highlight list/get/upsert/remove`, set activation | Essential; expose global-definition and effective-tab scopes | Partial (`highlighter.list` and optimistic whole-collection `highlighter.replace` shipped; granular upsert deferred to `CLI-04`) |
+| Color labels | `label list/set/remove/clear`, options | Essential; same per-tab controller, not mark colors | Shipped (all 4 RPCs) |
+| Transactions | `transaction begin/get/commit/abort/apply` | Essential; standalone writes autocommit | Partial (`begin`/`get`/`commit`/`abort` shipped, max 1 visible doc/filter participant; `transaction.apply` tracked in `CLI-03`) |
+| Async work | `operation get/wait/cancel` | Essential | Partial (`operation.get`/`cancel` shipped; client-side `--wait` tracked in `CLI-01`) |
+| Change events | `events watch` with bounded queues and resnapshot after gaps | High priority; polling snapshots suffice initially | Deferred (`CLI-04`) |
+| Recipe replay | Export/import versioned command documents | Useful convenience over transactions, not a separate evidence subsystem | Open (`CLI-03`, depends on `transaction.apply`) |
+| Capture lifecycle | Device connect/start/stop/reconnect/save | Deferred | Deferred (`CLI-04`) |
 
 Color labels currently derive quick-highlighter entries from selected text, one
 entry per selected line, through `ColorLabelsController`. Expose explicit text and
@@ -554,19 +557,16 @@ results must be verified on their own runners, not inferred from macOS tests.
 
 ## 9. Documentation and validation status
 
-The README, documentation hub, and technical architecture link here and explicitly
-mark the control CLI as unimplemented. On delivery, update `DOCUMENTATION.md`
-(embedded Help), generate the CLI/schema reference, and ship a provider-neutral
-recipe: discover -> read -> stage -> commit -> observe. Keep one canonical
-transaction/security contract rather than copies per harness.
-
-This revision changes documentation only. Validate repository hygiene, relative
-links, JSON examples, and consistency with accepted D1-D6 decisions. No behavioral
-RED/GREEN or platform runtime verification is claimed for a proposal.
+User-facing local control and `kloggctl` usage are documented in
+[DOCUMENTATION.md](../DOCUMENTATION.md) (embedded Help) and [README.md](../README.md).
+The live method catalog and schemas are served by `capabilities.get` and
+`schema.get`. Remaining CLI, packaging, and deferred surface items are tracked
+in [BACKLOG.md](BACKLOG.md) (`CLI-01`-`CLI-04`) and the
+[implementation record](AGENT_CONTROL_IMPLEMENTATION.md).
 
 ### References
 
 - [Existing match-selection contract](MATCH_SELECTION.md)
-- [Pipeline stage ownership](MATCH_SELECTION_PIPELINE_PLAN.md#3-pipeline-and-ownership)
+- [Implementation record](AGENT_CONTROL_IMPLEMENTATION.md)
 - [Qt QLocalServer](https://doc.qt.io/qt-6/qlocalserver.html)
 - [JSON-RPC 2.0 specification](https://www.jsonrpc.org/specification)

@@ -224,8 +224,9 @@ class KloggApp : public QApplication {
     void sendFilesToPrimaryInstance( std::vector<QString> filenames )
     {
 #ifdef Q_OS_WIN
-        // TODO: fix pid passing
-        ::AllowSetForegroundWindow( static_cast<DWORD>( primaryPid() ) );
+        if ( const auto pid = primaryPid(); pid > 0 ) {
+            ::AllowSetForegroundWindow( static_cast<DWORD>( pid ) );
+        }
 #endif
 
         QTimer::singleShot( 100, [ files = std::move( filenames ), this ] {

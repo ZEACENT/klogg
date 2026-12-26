@@ -18,11 +18,13 @@
     * [Disconnecting and restoring live sessions](#disconnecting-and-restoring-live-sessions)
     * [Integrity warnings and closing](#integrity-warnings-and-closing)
 1. [Settings](#settings)
+    * [Local command-line control](#local-command-line-control)
     * [Live Source](#live-source)
 1. [Crash reporting](#crash-reporting)
 1. [Keyboard commands](#keyboard-commands)
 1. [Mouse navigation](#mouse-navigation)
 1. [Command line options](#command-line-options)
+    * [Local control CLI (`kloggctl`)](#local-control-cli)
 
 
 <a name="getting-started"></a>
@@ -553,6 +555,28 @@ once per week.
 Stable builds will check if a new stable version is available and pop a dialogue about it.
 Testing builds will check for new testing versions.
 
+<a name="local-command-line-control"></a>
+
+#### Local command-line control
+
+Local control allows the bundled `kloggctl` command-line client to inspect and
+update a running *klogg* GUI instance over a private local socket or named pipe
+without opening any network/TCP port.
+
+*   **Enable local command-line control** -- enabled by default. Disabling this
+    option shuts down the local endpoint for all windows in the running
+    instance and discards pending transactions.
+*   **Shell integration (`Check`, `Install / repair`, `Remove`)** -- optional,
+    explicit, and reversible helper to make `kloggctl` available on your shell
+    `PATH`. Opening settings or enabling local control never modifies shell
+    configuration automatically; planned file changes are previewed and require
+    confirmation before writing.
+
+**Security model:** Any program running under your operating-system user
+account shares the same workspace review state as the GUI, with no per-client
+authorization prompts. Ordinary inventory queries omit log line content;
+requested filter and label values remain visible to callers.
+
 ### View
 
 #### Font
@@ -787,3 +811,44 @@ For example:
 The debug option takes a number; repeated letters such as `-dddd` are not the
 supported syntax. To save a device capture, use `Edit -> Save Live Log As`,
 not the diagnostic `--log` option.
+
+<a name="local-control-cli"></a>
+
+### Local control CLI (`kloggctl`)
+
+*klogg* bundles a local, provider-neutral control client (`kloggctl`) for
+scripting and agent-assisted log review against a running GUI instance.
+
+Common commands:
+
+```sh
+kloggctl instance list
+kloggctl --instance INSTANCE call capabilities.get --params '{}'
+kloggctl --instance INSTANCE call schema.get --params '{"method":"filter.apply"}'
+kloggctl --instance INSTANCE state get
+kloggctl --instance INSTANCE tab get --tab TAB
+kloggctl --instance INSTANCE call filter.apply --params \
+  '{"tab_id":"TAB","filter":{"text":"ERROR","keep_results":false}}'
+kloggctl --instance INSTANCE call operation.get --params '{"operation_id":"OPERATION"}'
+```
+
+Key behaviors:
+
+*   **Discovery & metadata safety:** `instance list` inspects live kernel
+    leases without connecting to stale endpoints. `state get`, `tab get`, and
+    `pane get` return window/tab/pane IDs and applied filter metadata without
+    reading log text; use explicit `source.capture` and `source.read` for
+    bounded log content reads.
+*   **Shared review operations:** Supports opening and closing files or folders
+    (`documents.open`, `documents.close`, never deleting files on disk),
+    applying or resetting filters (`filter.apply`, including kept panes),
+    managing marks (`mark.*`), color labels (`label.*`), global highlighter
+    sets (`highlighter.*`), and navigating to a row without activating a tab
+    (`pane.navigate`).
+*   **Staged transactions:** Use `transaction begin`, pass `transaction_id` to
+    stage private opens, filters, and annotations without interrupting active
+    views, then publish atomically with `transaction commit` or discard with
+    `transaction abort`.
+*   **Out of scope:** Device/capture lifecycle control, event subscriptions,
+    and durable transactions are not part of the local control API. Run
+    `kloggctl --help` for full CLI usage.

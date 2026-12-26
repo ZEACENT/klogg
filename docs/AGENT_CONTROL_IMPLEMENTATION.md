@@ -1,22 +1,23 @@
 # Local control implementation record
 
-Status: experimental developer CLI and initial GUI service implemented; the full
-control surface and packaged release acceptance are not complete.
+Status: core 30-method GUI control service, `kloggctl` CLI, reversible shell
+integration, and embedded Help documentation are implemented (Slices 1-51);
+remaining bounded gaps are tracked in [BACKLOG.md](BACKLOG.md) (`CLI-01`-`CLI-04`).
 The accepted product/architecture contract is in
 [AGENT_CONTROL_PROPOSAL.md](AGENT_CONTROL_PROPOSAL.md).
 
 ## Delivery gates
 
-- [ ] P0: characterize GUI command owners and scope.
-- [ ] P1: shared typed mutations and coherent state observation.
-- [ ] P2: staged transactions, dependency validation, atomic publication.
-- [ ] P3: asynchronous open/filter/close and file/folder/live parity.
-- [ ] P4: local endpoint and CLI, default-on setting, global disable.
-- [ ] P5: shell integration, final-package acceptance, user documentation.
+- [x] P0: characterize GUI command owners and scope.
+- [x] P1: shared typed mutations and coherent state observation.
+- [ ] P2: staged transactions, dependency validation, atomic publication *(mostly done; bounded to 1 visible doc/filter participant, no visible mark+doc/filter mix, no `transaction.apply` — see `CLI-03`/`CLI-04`)*.
+- [ ] P3: asynchronous open/filter/close and file/folder/live parity *(mostly done; file/live `filter.apply` requires unchanged snapshot, no `tab.select`/`view.set` — see `CLI-02`/`CLI-04`)*.
+- [x] P4: local endpoint and CLI, default-on setting, global disable.
+- [ ] P5: shell integration, final-package acceptance, user documentation *(shell installer, macOS/AppImage/Windows packaging, and `DOCUMENTATION.md` shipped; DEB `kloggctl` smoke, `OptionsDialog` Copy button, and native Windows/Linux packaged IPC acceptance remain — see `CLI-02`)*.
 
-Do not treat passing tests for one owner as completion of an entire gate. There
-is no control listener until the application operation contract and endpoint
-boundary have their own tests.
+The slice log below preserves the historical TDD implementation record for
+Slices 1-51. See [Developer CLI walkthrough](#developer-cli-walkthrough-implemented-surface-only)
+at the end of this file for current usage examples.
 
 ## Slice 1: color-label command owner
 
