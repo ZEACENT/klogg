@@ -5,8 +5,10 @@
 #include <functional>
 
 #include <QByteArray>
+#include <QString>
 #include <QStringList>
 
+#include "controlinstall.h"
 #include "controltransport.h"
 
 class QIODevice;
@@ -28,11 +30,15 @@ struct CliResult {
     QByteArray standardError;
 };
 
-// Only the two external effects are replaceable; parsing and bounded file/stdin
-// reads use the same path in tests and the console entrypoint.
+// External effects are replaceable so parsing, schema lookup, doctor checks,
+// and wait loops use the same path in tests and the console entrypoint.
 struct CliServices {
     std::function<DiscoveryResult( const RuntimeOptions& )> discover = discoverInstances;
     std::function<ClientResult( const InstanceDescriptor&, const RpcRequest&, int )> call = callLocal;
+    std::function<QString()> executablePath = {};
+    std::function<InstallResult( const QString& )> checkInstall = {};
+    std::function<void( int )> sleepMs = {};
+    std::function<qint64()> monotonicMs = {};
 };
 
 // Arguments exclude argv[0]. Help is text; every other command emits one JSON

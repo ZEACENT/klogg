@@ -208,15 +208,24 @@ Object buildCatalog()
         object( { { "method", identifier}, { "description", text }, { "params", anySchema }, { "result", anySchema } } ) );
     return methods;
 }
+const Object& schemaCatalog()
+{
+    static const Object catalog = buildCatalog();
+    return catalog;
+}
 } // namespace
+
+QStringList advertisedMethodNames()
+{
+    return schemaCatalog().keys();
+}
 
 DecodedResponse methodSchema( const RpcRequest& request )
 {
     const auto target = request.params.value( "method" );
     if ( request.params.size() != 1 || !target.isString() || target.toString().isEmpty() || target.toString().size() > 128 )
         return RpcError{ request.id, -32602, "Expected one method name", Object{ { "code", "INVALID_PARAMS" } }, true, false };
-    static const Object catalog = buildCatalog();
-    auto schema = catalog.value( target.toString() );
+    auto schema = schemaCatalog().value( target.toString() );
     if ( schema.isUndefined() )
         return RpcError{ request.id, -32601, "Unknown method", Object{ { "code", "METHOD_NOT_FOUND" } }, true, false };
     return schema;

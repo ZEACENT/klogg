@@ -365,3 +365,200 @@ TEST_CASE( "Control CLI distinguishes rejection unsent and unknown without retry
     }
     CHECK( f.calls == 1 );
 }
+
+TEST_CASE( "Control CLI schema serves advertised method catalog offline", "[controlcli][cli-01]" )
+{
+    Fixture f;
+    SECTION( "list all methods offline" ) {
+        const auto result = f.run( { "schema" } );
+        CHECK( result.exit == CliExit::Success );
+        const auto methods = object( result ).value( "result" ).toObject().value( "methods" ).toArray();
+        CHECK( methods.size() >= 30 );
+        CHECK( methods.contains( QStringLiteral( "filter.apply" ) ) );
+        CHECK( methods.contains( QStringLiteral( "schema.get" ) ) );
+        CHECK( f.discoveries == 0 );
+        CHECK( f.calls == 0 );
+    }
+    SECTION( "inspect single method offline" ) {
+        const auto result = f.run( { "schema", "filter.apply" } );
+        CHECK( result.exit == CliExit::Success );
+        const auto schema = object( result ).value( "result" ).toObject();
+        CHECK( schema.value( "method" ) == "filter.apply" );
+        CHECK( schema.value( "params" ).isObject() );
+        CHECK( schema.value( "result" ).isObject() );
+        CHECK( f.discoveries == 0 );
+        CHECK( f.calls == 0 );
+    }
+    SECTION( "unknown method fails offline without discovery" ) {
+        const auto result = f.run( { "schema", "does.not.exist" } );
+        CHECK( result.exit == CliExit::Rejected );
+        CHECK( errorCode( result ) == "METHOD_NOT_FOUND" );
+        CHECK( f.discoveries == 0 );
+        CHECK( f.calls == 0 );
+    }
+    SECTION( "rejects transport flags on offline schema" ) {
+        CHECK( f.run( { "schema", "--instance", "one" } ).exit == CliExit::InvalidArguments );
+        CHECK( f.run( { "schema", "--timeout-ms", "5000" } ).exit == CliExit::InvalidArguments );
+        CHECK( f.run( { "schema", "filter.apply", "--wait" } ).exit == CliExit::InvalidArguments );
+        CHECK( f.discoveries == 0 );
+    }
+}
+
+TEST_CASE( "Control CLI doctor reports public discovery and read-only shell status", "[controlcli][cli-01]" )
+{
+    Fixture f;
+    InstallResult installCheck;
+    installCheck.status = InstallStatus::Installed;
+    installCheck.commandPath = "/home/user/.local/bin/kloggctl";
+    installCheck.pathDirectory = "/home/user/.local/bin";
+    installCheck.configFiles = { "/home/user/.zshrc" };
+    installCheck.restartRequired = false;
+    f.services.executablePath = []() { return QStringLiteral( "/Applications/klogg.app/Contents/MacOS/kloggctl" ); };
+    f.services.checkInstall = [ installCheck ]( const QString& ) { return installCheck; };
+
+    SECTION( "healthy discovery omits private secrets" ) {
+        const auto result = f.run( { "doctor" } );
+        CHECK( result.exit == CliExit::Success );
+        const auto body = object( result ).value( "result" ).toObject();
+        CHECK( body.value( "version" ) == "test-version" );
+        CHECK( body.value( "protocol_version" ).toInt() == ControlProtocolVersion );
+        CHECK( body.value( "executable" ) == "/Applications/klogg.app/Contents/MacOS/kloggctl" );
+        CHECK( body.value( "discovery_ok" ).toBool() );
+        CHECK( body.value( "instance_count" ).toInt() == 1 );
+        CHECK( body.value( "instances" ).toArray().size() == 1 );
+        const auto shell = body.value( "shell_integration" ).toObject();
+        CHECK( shell.value( "status" ) == "installed" );
+        CHECK( shell.value( "command_path" ) == "/home/user/.local/bin/kloggctl" );
+        CHECK_FALSE( result.standardOutput.contains( "private-handshake-nonce" ) );
+        CHECK_FALSE( result.standardOutput.contains( "/private/endpoint" ) );
+        CHECK( f.discoveries == 1 );
+        CHECK( f.calls == 0 );
+    }
+    SECTION( "discovery failure is sanitized and non-fatal" ) {
+        f.discovery.instances.clear();
+        f.discovery.error = "private-handshake-nonce";
+        const auto result = f.run( { "doctor" } );
+        CHECK( result.exit == CliExit::Success );
+        const auto body = object( result ).value( "result" ).toObject();
+        CHECK_FALSE( body.value( "discovery_ok" ).toBool() );
+        CHECK( body.value( "discovery_error" ) == "DISCOVERY_FAILED" );
+        CHECK( body.value( "instance_count" ).toInt() == 0 );
+        CHECK_FALSE( result.standardOutput.contains( "private-handshake-nonce" ) );
+        CHECK( f.calls == 0 );
+    }
+    SECTION( "rejects instance or wait flags" ) {
+        CHECK( f.run( { "doctor", "--instance", "one" } ).exit == CliExit::InvalidArguments );
+        CHECK( f.run( { "doctor", "--wait" } ).exit == CliExit::InvalidArguments );
+    }
+}
+
+TEST_CASE( "Control CLI operation wait and --wait poll read-only status without replaying writes",
+           "[controlcli][cli-01]" )
+{
+    Fixture f;
+    std::vector<RpcRequest> sent;
+    std::vector<ClientResult> replies;
+    qint64 fakeNow = 1000;
+    int sleeps = 0;
+    f.services.call = [ & ]( const InstanceDescriptor& target, const RpcRequest& req, int budget ) {
+        ++f.calls;
+        f.selected = target.instanceId;
+        f.request = req;
+        f.timeout = budget;
+        sent.push_back( req );
+        REQUIRE( static_cast<size_t>( f.calls ) <= replies.size() );
+        return replies[ static_cast<size_t>( f.calls - 1 ) ];
+    };
+    f.services.sleepMs = [ & ]( int ms ) {
+        ++sleeps;
+        fakeNow += ms;
+    };
+    f.services.monotonicMs = [ & ]() { return fakeNow; };
+
+    SECTION( "operation wait polls operation.get until terminal" ) {
+        replies = {
+            { ClientStatus::Success, DecodedResponse{ QJsonObject{ { "operation_id", "op-1" }, { "status", "pending" } } }, {} },
+            { ClientStatus::Success, DecodedResponse{ QJsonObject{ { "operation_id", "op-1" }, { "status", "completed" }, { "result", QJsonObject{ { "updated", true } } } } }, {} }
+        };
+        const auto result = f.run( { "operation", "wait", "--operation", "op-1", "--poll-ms", "25", "--timeout-ms", "500" } );
+        CHECK( result.exit == CliExit::Success );
+        REQUIRE( sent.size() == 2 );
+        CHECK( sent[ 0 ].method == "operation.get" );
+        CHECK( sent[ 0 ].params == QJsonObject{ { "operation_id", "op-1" } } );
+        CHECK( sent[ 1 ].method == "operation.get" );
+        CHECK( sleeps == 1 );
+        CHECK( object( result ).value( "result" ).toObject().value( "status" ) == "completed" );
+    }
+    SECTION( "operation wait times out with WAIT_TIMEOUT" ) {
+        replies = {
+            { ClientStatus::Success, DecodedResponse{ QJsonObject{ { "operation_id", "op-1" }, { "status", "pending" } } }, {} },
+            { ClientStatus::Success, DecodedResponse{ QJsonObject{ { "operation_id", "op-1" }, { "status", "pending" } } }, {} },
+            { ClientStatus::Success, DecodedResponse{ QJsonObject{ { "operation_id", "op-1" }, { "status", "pending" } } }, {} }
+        };
+        const auto result = f.run( { "operation", "wait", "--operation", "op-1", "--poll-ms", "60", "--timeout-ms", "100" } );
+        CHECK( result.exit == CliExit::OutcomeUnknown );
+        CHECK( errorCode( result ) == "WAIT_TIMEOUT" );
+    }
+    SECTION( "call filter.apply --wait polls operation.get without transaction_id" ) {
+        replies = {
+            { ClientStatus::Success, DecodedResponse{ QJsonObject{ { "operation_id", "op-2" }, { "status", "pending" } } }, {} },
+            { ClientStatus::Success, DecodedResponse{ QJsonObject{ { "operation_id", "op-2" }, { "status", "completed" } } }, {} }
+        };
+        const auto result = f.run( { "call", "filter.apply", "--params",
+            R"({"tab_id":"t1","transaction_id":"tx-1","filter":{"text":"ERR"}})", "--wait", "--poll-ms", "10" } );
+        CHECK( result.exit == CliExit::Success );
+        REQUIRE( sent.size() == 2 );
+        CHECK( sent[ 0 ].method == "filter.apply" );
+        CHECK( sent[ 1 ].method == "operation.get" );
+        CHECK( sent[ 1 ].params == QJsonObject{ { "operation_id", "op-2" } } );
+    }
+    SECTION( "call source.read --wait forwards transaction_id to operation.get" ) {
+        replies = {
+            { ClientStatus::Success, DecodedResponse{ QJsonObject{ { "operation_id", "op-3" }, { "status", "pending" } } }, {} },
+            { ClientStatus::Success, DecodedResponse{ QJsonObject{ { "operation_id", "op-3" }, { "status", "completed" } } }, {} }
+        };
+        const auto result = f.run( { "call", "source.read", "--params",
+            R"({"snapshot_id":"s1","transaction_id":"tx-1","start_row":"0","count":1})", "--wait", "--poll-ms", "10" } );
+        CHECK( result.exit == CliExit::Success );
+        REQUIRE( sent.size() == 2 );
+        CHECK( sent[ 1 ].method == "operation.get" );
+        CHECK( sent[ 1 ].params == QJsonObject{ { "operation_id", "op-3" }, { "transaction_id", "tx-1" } } );
+    }
+    SECTION( "transaction commit --wait polls transaction.get while preparing" ) {
+        replies = {
+            { ClientStatus::Success, DecodedResponse{ QJsonObject{ { "transaction_id", "tx-1" }, { "status", "preparing" } } }, {} },
+            { ClientStatus::Success, DecodedResponse{ QJsonObject{ { "transaction_id", "tx-1" }, { "status", "committed" } } }, {} }
+        };
+        const auto result = f.run( { "transaction", "commit", "--transaction", "tx-1", "--wait", "--poll-ms", "10" } );
+        CHECK( result.exit == CliExit::Success );
+        REQUIRE( sent.size() == 2 );
+        CHECK( sent[ 0 ].method == "transaction.commit" );
+        CHECK( sent[ 1 ].method == "transaction.get" );
+        CHECK( sent[ 1 ].params == QJsonObject{ { "transaction_id", "tx-1" } } );
+        CHECK( object( result ).value( "result" ).toObject().value( "status" ) == "committed" );
+    }
+    SECTION( "initial outcome unknown with --wait never retries the write" ) {
+        replies = {
+            { ClientStatus::OutcomeUnknown, {}, "timeout" }
+        };
+        const auto result = f.run( { "transaction", "commit", "--transaction", "tx-1", "--wait" } );
+        CHECK( result.exit == CliExit::OutcomeUnknown );
+        CHECK( errorCode( result ) == "OUTCOME_UNKNOWN" );
+        CHECK( sent.size() == 1 );
+    }
+    SECTION( "already terminal response with --wait does not poll" ) {
+        replies = {
+            { ClientStatus::Success, DecodedResponse{ QJsonObject{ { "transaction_id", "tx-1" }, { "status", "committed" } } }, {} }
+        };
+        const auto result = f.run( { "transaction", "commit", "--transaction", "tx-1", "--wait" } );
+        CHECK( result.exit == CliExit::Success );
+        CHECK( sent.size() == 1 );
+        CHECK( sleeps == 0 );
+    }
+    SECTION( "rejects invalid wait and poll-ms flag combinations" ) {
+        CHECK( f.run( { "state", "get", "--wait" } ).exit == CliExit::InvalidArguments );
+        CHECK( f.run( { "call", "state.get", "--poll-ms", "10" } ).exit == CliExit::InvalidArguments );
+        CHECK( f.run( { "operation", "wait" } ).exit == CliExit::InvalidArguments );
+        CHECK( f.run( { "operation", "wait", "--operation", "op-1", "--poll-ms", "0" } ).exit == CliExit::InvalidArguments );
+    }
+}
