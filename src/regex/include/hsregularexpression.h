@@ -22,7 +22,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -92,7 +95,8 @@ struct HsMatcherContext {
 class HsMatcher {
   public:
     HsMatcher() = default;
-    HsMatcher( HsDatabase database, HsScratch scratch, std::size_t numberOfPatterns );
+    HsMatcher( HsDatabase database, HsScratch scratch,
+               klogg::vector<RegularExpressionPattern> patterns );
 
     HsMatcher( const HsMatcher& ) = delete;
     HsMatcher& operator=( const HsMatcher& ) = delete;
@@ -101,8 +105,12 @@ class HsMatcher {
     HsMatcher& operator=( HsMatcher&& other ) = default;
 
   protected:
+    MatchedPatterns fallbackMatch( const std::string_view& utf8Data ) const;
+
     HsDatabase database_;
     HsScratch scratch_;
+    klogg::vector<RegularExpressionPattern> patterns_;
+    mutable std::optional<DefaultRegularExpressionMatcher> fallbackMatcher_;
 
     mutable HsMatcherContext context_;
 };
@@ -110,7 +118,8 @@ class HsMatcher {
 class HsSingleMatcher : public HsMatcher {
   public:
     HsSingleMatcher() = default;
-    HsSingleMatcher( HsDatabase database, HsScratch scratch );
+    HsSingleMatcher( HsDatabase database, HsScratch scratch,
+                     klogg::vector<RegularExpressionPattern> patterns );
 
     MatchedPatterns match( const std::string_view& utf8Data ) const;
 };
@@ -118,7 +127,8 @@ class HsSingleMatcher : public HsMatcher {
 class HsMultiMatcher : public HsMatcher {
   public:
     HsMultiMatcher() = default;
-    HsMultiMatcher( HsDatabase database, HsScratch scratch, std::size_t numberOfPatterns );
+    HsMultiMatcher( HsDatabase database, HsScratch scratch,
+                    klogg::vector<RegularExpressionPattern> patterns );
 
     MatchedPatterns match( const std::string_view& utf8Data ) const;
 };
@@ -145,7 +155,8 @@ class HsPrefilterMatcher {
 class HsBufferScanner {
   public:
     HsBufferScanner() = default;
-    HsBufferScanner( HsDatabase database, HsScratch scratch, std::size_t numberOfPatterns );
+    HsBufferScanner( HsDatabase database, HsScratch scratch,
+                     klogg::vector<RegularExpressionPattern> patterns );
 
     HsBufferScanner( const HsBufferScanner& ) = delete;
     HsBufferScanner& operator=( const HsBufferScanner& ) = delete;
@@ -169,12 +180,15 @@ class HsBufferScanner {
                     const klogg::vector<qint64>& endOfLines,
                     std::vector<MatchedPatterns>& perLinePatterns ) const;
 
-    std::size_t numberOfPatterns() const { return numberOfPatterns_; }
+    std::size_t numberOfPatterns() const { return patterns_.size(); }
 
   private:
+    const DefaultRegularExpressionMatcher& ensureFallbackMatcher() const;
+
     HsDatabase database_;
     HsScratch scratch_;
-    std::size_t numberOfPatterns_ = 0;
+    klogg::vector<RegularExpressionPattern> patterns_;
+    mutable std::optional<DefaultRegularExpressionMatcher> fallbackMatcher_;
 };
 
 using MatcherVariant
@@ -204,6 +218,10 @@ class HsRegularExpression {
     std::unique_ptr<HsBufferScanner> createBufferScanner() const;
 
     bool hasBufferScanner() const;
+
+    static std::uint64_t scanErrorCount() noexcept;
+    static int lastScanError() noexcept;
+    static void resetScanErrorDiagnosticsForTest() noexcept;
 
   private:
     bool isHsValid() const;

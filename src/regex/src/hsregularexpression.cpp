@@ -19,12 +19,14 @@
 
 #include "containers.h"
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <iterator>
 #include <limits>
 #include <numeric>
 #include <qregularexpression.h>
 #include <string_view>
+#include <utility>
 
 #ifdef KLOGG_HAS_VECTORSCAN
 #include "hsregularexpression.h"
@@ -227,15 +229,57 @@ void HsMatcherContext::reset()
     matchingPatterns = matchingPatternsTemplate_;
 }
 
-HsMatcher::HsMatcher( HsDatabase db, HsScratch scratch, std::size_t numberOfPatterns )
+namespace {
+std::atomic<std::uint64_t> gHsScanErrorCount{ 0 };
+std::atomic<int> gHsLastScanError{ HS_SUCCESS };
+
+bool isAcceptableScanResult( hs_error_t scanResult ) noexcept
+{
+    return scanResult == HS_SUCCESS || scanResult == HS_SCAN_TERMINATED;
+}
+
+void recordHsScanFailure( const char* operationName, hs_error_t scanResult )
+{
+    gHsLastScanError.store( scanResult, std::memory_order_relaxed );
+    gHsScanErrorCount.fetch_add( 1, std::memory_order_relaxed );
+    LOG_ERROR << "Vectorscan " << operationName << " hs_scan failed with code " << scanResult
+              << "; falling back to Qt regular expression matcher";
+}
+
+std::string_view sliceBufferLine( const char* data, qint64 bufferSize, qint64 start, qint64 end )
+{
+    if ( start < 0 || end < start || start > bufferSize ) {
+        return {};
+    }
+    const auto clampedEnd = std::min( end, bufferSize );
+    auto length = clampedEnd - start;
+    if ( length > 0 && data[ start + length - 1 ] == '\n' ) {
+        --length;
+    }
+    return std::string_view{ data + start, static_cast<size_t>( length ) };
+}
+} // namespace
+
+HsMatcher::HsMatcher( HsDatabase db, HsScratch scratch,
+                      klogg::vector<RegularExpressionPattern> patterns )
     : database_{ std::move( db ) }
     , scratch_{ std::move( scratch ) }
-    , context_( numberOfPatterns )
+    , patterns_{ std::move( patterns ) }
+    , context_( patterns_.size() )
 {
 }
 
-HsSingleMatcher::HsSingleMatcher( HsDatabase db, HsScratch scratch )
-    : HsMatcher( db, std::move( scratch ), 1 )
+MatchedPatterns HsMatcher::fallbackMatch( const std::string_view& utf8Data ) const
+{
+    if ( !fallbackMatcher_ ) {
+        fallbackMatcher_.emplace( patterns_ );
+    }
+    return fallbackMatcher_->match( utf8Data );
+}
+
+HsSingleMatcher::HsSingleMatcher( HsDatabase db, HsScratch scratch,
+                                  klogg::vector<RegularExpressionPattern> patterns )
+    : HsMatcher( std::move( db ), std::move( scratch ), std::move( patterns ) )
 {
 }
 
@@ -243,14 +287,21 @@ MatchedPatterns HsSingleMatcher::match( const std::string_view& utf8Data ) const
 {
     context_.reset();
 
-    hs_scan( database_.get(), utf8Data.data(), static_cast<unsigned int>( utf8Data.size() ), 0,
-             scratch_.get(), matchSingleCallback, static_cast<void*>( &context_ ) );
+    const auto scanResult = hs_scan( database_.get(), utf8Data.data(),
+                                     static_cast<unsigned int>( utf8Data.size() ), 0,
+                                     scratch_.get(), matchSingleCallback,
+                                     static_cast<void*>( &context_ ) );
+    if ( !isAcceptableScanResult( scanResult ) ) {
+        recordHsScanFailure( "HsSingleMatcher::match", scanResult );
+        return fallbackMatch( utf8Data );
+    }
 
     return std::move( context_.matchingPatterns );
 }
 
-HsMultiMatcher::HsMultiMatcher( HsDatabase db, HsScratch scratch, std::size_t numberOfPatterns )
-    : HsMatcher( db, std::move( scratch ), numberOfPatterns )
+HsMultiMatcher::HsMultiMatcher( HsDatabase db, HsScratch scratch,
+                                klogg::vector<RegularExpressionPattern> patterns )
+    : HsMatcher( std::move( db ), std::move( scratch ), std::move( patterns ) )
 {
 }
 
@@ -258,8 +309,14 @@ MatchedPatterns HsMultiMatcher::match( const std::string_view& utf8Data ) const
 {
     context_.reset();
 
-    hs_scan( database_.get(), utf8Data.data(), static_cast<unsigned int>( utf8Data.size() ), 0,
-             scratch_.get(), matchMultiCallback, static_cast<void*>( &context_ ) );
+    const auto scanResult = hs_scan( database_.get(), utf8Data.data(),
+                                     static_cast<unsigned int>( utf8Data.size() ), 0,
+                                     scratch_.get(), matchMultiCallback,
+                                     static_cast<void*>( &context_ ) );
+    if ( !isAcceptableScanResult( scanResult ) ) {
+        recordHsScanFailure( "HsMultiMatcher::match", scanResult );
+        return fallbackMatch( utf8Data );
+    }
 
     return std::move( context_.matchingPatterns );
 }
@@ -294,18 +351,27 @@ MatchedPatterns HsPrefilterMatcher::match( const std::string_view& utf8Data ) co
 }
 
 HsBufferScanner::HsBufferScanner( HsDatabase database, HsScratch scratch,
-                                   std::size_t numberOfPatterns )
+                                  klogg::vector<RegularExpressionPattern> patterns )
     : database_( std::move( database ) )
     , scratch_( std::move( scratch ) )
-    , numberOfPatterns_( numberOfPatterns )
+    , patterns_( std::move( patterns ) )
 {
+}
+
+const DefaultRegularExpressionMatcher& HsBufferScanner::ensureFallbackMatcher() const
+{
+    if ( !fallbackMatcher_ ) {
+        fallbackMatcher_.emplace( patterns_ );
+    }
+    return *fallbackMatcher_;
 }
 
 void HsBufferScanner::scan( const char* data, unsigned int size,
                              const klogg::vector<qint64>& endOfLines,
                              klogg::vector<uint64_t>& matchedLineIndices ) const
 {
-    if ( !isValid() || size == 0 ) {
+    matchedLineIndices.clear();
+    if ( database_ == nullptr || size == 0 ) {
         return;
     }
 
@@ -321,13 +387,28 @@ void HsBufferScanner::scan( const char* data, unsigned int size,
     ctx.perLinePatterns = nullptr;
     ctx.seenLines = &seenLines;
 
-    hs_scan( database_.get(), data, size, 0, scratch_.get(), bufferScanSingleCallback,
-             static_cast<void*>( &ctx ) );
+    const auto scanResult = hs_scan( database_.get(), data, size, 0, scratch_.get(),
+                                     bufferScanSingleCallback, static_cast<void*>( &ctx ) );
+    if ( !isAcceptableScanResult( scanResult ) ) {
+        recordHsScanFailure( "HsBufferScanner::scan", scanResult );
+        const auto& fallback = ensureFallbackMatcher();
+        qint64 lineStart = 0;
+        for ( size_t lineIdx = 0; lineIdx < endOfLines.size(); ++lineIdx ) {
+            const auto lineView = sliceBufferLine( data, static_cast<qint64>( size ), lineStart,
+                                                   endOfLines[ lineIdx ] );
+            const auto matched = fallback.match( lineView );
+            if ( std::any_of( matched.cbegin(), matched.cend(),
+                              []( char flag ) { return flag != 0; } ) ) {
+                matchedLineIndices.push_back( static_cast<uint64_t>( lineIdx ) );
+            }
+            lineStart = endOfLines[ lineIdx ];
+        }
+        return;
+    }
 
     // Collect matched line indices in ascending order: sorted and deduped by
     // construction (one pass over the occupancy vector). Cheaper and simpler
     // than the old std::set, and gives callers a guaranteed-ordered result.
-    matchedLineIndices.clear();
     for ( size_t i = 0; i < seenLines.size(); ++i ) {
         if ( seenLines[ i ] ) {
             matchedLineIndices.push_back( static_cast<uint64_t>( i ) );
@@ -339,7 +420,7 @@ void HsBufferScanner::scanMulti( const char* data, unsigned int size,
                                   const klogg::vector<qint64>& endOfLines,
                                   std::vector<MatchedPatterns>& perLinePatterns ) const
 {
-    if ( !isValid() || size == 0 ) {
+    if ( database_ == nullptr || size == 0 ) {
         return;
     }
 
@@ -350,8 +431,20 @@ void HsBufferScanner::scanMulti( const char* data, unsigned int size,
     ctx.perLinePatterns = &perLinePatterns;
     ctx.seenLines = nullptr; // multi callback doesn't need dedup (idempotent set)
 
-    hs_scan( database_.get(), data, size, 0, scratch_.get(), bufferScanMultiCallback,
-             static_cast<void*>( &ctx ) );
+    const auto scanResult = hs_scan( database_.get(), data, size, 0, scratch_.get(),
+                                     bufferScanMultiCallback, static_cast<void*>( &ctx ) );
+    if ( !isAcceptableScanResult( scanResult ) ) {
+        recordHsScanFailure( "HsBufferScanner::scanMulti", scanResult );
+        const auto& fallback = ensureFallbackMatcher();
+        qint64 lineStart = 0;
+        const auto lineCount = std::min( endOfLines.size(), perLinePatterns.size() );
+        for ( size_t lineIdx = 0; lineIdx < lineCount; ++lineIdx ) {
+            const auto lineView = sliceBufferLine( data, static_cast<qint64>( size ), lineStart,
+                                                   endOfLines[ lineIdx ] );
+            perLinePatterns[ lineIdx ] = fallback.match( lineView );
+            lineStart = endOfLines[ lineIdx ];
+        }
+    }
 }
 
 HsRegularExpression::HsRegularExpression( const RegularExpressionPattern& pattern )
@@ -367,10 +460,9 @@ HsRegularExpression::HsRegularExpression( const klogg::vector<RegularExpressionP
         return;
     }
 
-    auto requiredInstructuins = CpuInstructions::SSE2;
-    requiredInstructuins |= CpuInstructions::SSSE3;
-
-    if ( hasRequiredInstructions( supportedCpuInstructions(), requiredInstructuins ) ) {
+    const auto requiredInstructions = requiredVectorscanCpuInstructions();
+    if ( hasRequiredInstructions( supportedCpuInstructions(), requiredInstructions )
+         && hs_valid_platform() == HS_SUCCESS ) {
         auto compileHsDatabase = []( const klogg::vector<RegularExpressionPattern>& expressions,
                                      QString& errorMessage, bool isPrefilter ) -> hs_database_t* {
             hs_database_t* db = nullptr;
@@ -606,7 +698,23 @@ std::unique_ptr<HsBufferScanner> HsRegularExpression::createBufferScanner() cons
     }
 
     return std::make_unique<HsBufferScanner>( blockDatabase_, std::move( scannerScratch ),
-                                               patterns_.size() );
+                                               patterns_ );
+}
+
+std::uint64_t HsRegularExpression::scanErrorCount() noexcept
+{
+    return gHsScanErrorCount.load( std::memory_order_relaxed );
+}
+
+int HsRegularExpression::lastScanError() noexcept
+{
+    return gHsLastScanError.load( std::memory_order_relaxed );
+}
+
+void HsRegularExpression::resetScanErrorDiagnosticsForTest() noexcept
+{
+    gHsScanErrorCount.store( 0, std::memory_order_relaxed );
+    gHsLastScanError.store( HS_SUCCESS, std::memory_order_relaxed );
 }
 
 QString HsRegularExpression::errorString() const
@@ -638,17 +746,21 @@ MatcherVariant HsRegularExpression::createMatcher() const
         },
         scratch_.get() );
 
+    if ( !matcherScratch ) {
+        return MatcherVariant{ DefaultRegularExpressionMatcher( patterns_ ) };
+    }
+
     if ( !isPrefilter_ ) {
         if ( patterns_.size() == 1 ) {
-            return HsSingleMatcher{ database_, std::move( matcherScratch ) };
+            return HsSingleMatcher{ database_, std::move( matcherScratch ), patterns_ };
         }
         else {
-            return HsMultiMatcher{ database_, std::move( matcherScratch ), patterns_.size() };
+            return HsMultiMatcher{ database_, std::move( matcherScratch ), patterns_ };
         }
     }
     else {
         return HsPrefilterMatcher(
-            patterns_, HsMultiMatcher{ database_, std::move( matcherScratch ), patterns_.size() } );
+            patterns_, HsMultiMatcher{ database_, std::move( matcherScratch ), patterns_ } );
     }
 }
 #endif

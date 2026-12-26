@@ -23,39 +23,42 @@
 enum class CpuInstructions : unsigned {
     /// Indicates that no SIMD instructions are supported
     NONE = 0,
-    SSE2 = 1 << 1,
-    SSE3 = 1 << 2,
-    SSSE3 = 1 << 3,
-    SSE41 = 1 << 4,
-    POPCNT = 1 << 5,
-    AVX = 1 << 6,
-    AVX2 = 1 << 7,
+    SSE2 = 1u << 1,
+    SSE3 = 1u << 2,
+    SSSE3 = 1u << 3,
+    SSE41 = 1u << 4,
+    POPCNT = 1u << 5,
+    AVX = 1u << 6,
+    AVX2 = 1u << 7,
+    AVX512F = 1u << 8,
+    AVX512VBMI = 1u << 9,
+    NEON = 1u << 10,
 };
 
-inline CpuInstructions& operator|=( CpuInstructions& x, const CpuInstructions& y )
+inline CpuInstructions& operator|=( CpuInstructions& lhs, const CpuInstructions& rhs )
 {
-    x = static_cast<CpuInstructions>( static_cast<unsigned>( x ) | static_cast<unsigned>( y ) );
-    return x;
+    lhs = static_cast<CpuInstructions>( static_cast<unsigned>( lhs )
+                                        | static_cast<unsigned>( rhs ) );
+    return lhs;
 }
 
-inline CpuInstructions operator&( const CpuInstructions& x, const CpuInstructions& y )
+inline CpuInstructions operator&( const CpuInstructions& lhs, const CpuInstructions& rhs )
 {
-    return static_cast<CpuInstructions>( static_cast<unsigned>( x ) & static_cast<unsigned>( y ) );
+    return static_cast<CpuInstructions>( static_cast<unsigned>( lhs )
+                                         & static_cast<unsigned>( rhs ) );
 }
 
-inline CpuInstructions operator~( const CpuInstructions& x )
+inline CpuInstructions operator~( const CpuInstructions& value )
 {
-    return static_cast<CpuInstructions>( ~static_cast<unsigned>( x ) );
+    return static_cast<CpuInstructions>( ~static_cast<unsigned>( value ) );
 }
 
 inline bool hasRequiredInstructions( CpuInstructions current, CpuInstructions required )
 {
-    if ( ( current & required ) == required ) {
-        return true;
-    }
-    return false;
+    return ( current & required ) == required;
 }
 
 CpuInstructions supportedCpuInstructions();
+CpuInstructions requiredVectorscanCpuInstructions() noexcept;
 
 #endif
