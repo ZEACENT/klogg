@@ -18,6 +18,9 @@ Do not attach private log data. Read the
 [security policy](https://github.com/ZEACENT/klogg/blob/master/SECURITY.md) before
 sharing a security concern.
 
+If you find klogg useful, you can optionally support maintenance on
+[Ko-fi](https://ko-fi.com/zeacent).
+
 ## Acknowledgements
 
 These inherited acknowledgements recognize upstream contributions; they do not
