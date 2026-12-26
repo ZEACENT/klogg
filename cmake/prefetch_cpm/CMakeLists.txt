@@ -103,8 +103,8 @@ cpmaddpackage(
 cpmaddpackage(
   NAME vectorscan
   GITHUB_REPOSITORY VectorCamp/vectorscan
-  GIT_TAG d29730e1cb9daaa66bda63426cdce83505d2c809
-  GIT_CONFIG core.autocrlf=false
+  GIT_TAG b585ad466658624bb31fb1d194cdb168df34833c
+  GIT_CONFIG core.autocrlf=false submodule.simde.update=none
   DOWNLOAD_ONLY YES
 )
 cpmaddpackage(

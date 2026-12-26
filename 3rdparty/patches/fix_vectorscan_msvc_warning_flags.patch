@@ -1,22 +1,27 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 1db128ba..969206a0 100644
+index 577f90e2..93528e2a 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -137,7 +137,12 @@ include (${CMAKE_MODULE_PATH}/archdetect.cmake)
+@@ -154,11 +154,17 @@ endif ()
+ # Detect Native arch flags if requested
+ include (${CMAKE_MODULE_PATH}/archdetect.cmake)
  
 +if (KLOGG_GENERIC_CPU AND (ARCH_IA32 OR ARCH_X86_64))
 +    set(GNUCC_ARCH x86-64)
 +    set(GNUCC_TUNE "")
++    set(TUNE_FLAG generic)
 +endif ()
 +
+ # Configure Compiler flags (Generic)
+ 
  include (${CMAKE_MODULE_PATH}/sanitize.cmake)
  
 -if (NOT FAT_RUNTIME)
 +if (NOT FAT_RUNTIME AND NOT MSVC)
      if (GNUCC_TUNE)
+         message(STATUS "GNUCC_TUNE is set")
          set(ARCH_C_FLAGS "-${ARCH_FLAG}=${GNUCC_ARCH} -${TUNE_FLAG}=${GNUCC_TUNE}")
-         set(ARCH_CXX_FLAGS "-${ARCH_FLAG}=${GNUCC_ARCH} -${TUNE_FLAG}=${GNUCC_TUNE}")
-@@ -191,7 +191,11 @@ if (CORRECT_PCRE_VERSION AND PCRE_BUILD_SOURCE AND BUILD_STATIC_LIBS)
+@@ -214,7 +220,11 @@ if (CORRECT_PCRE_VERSION AND PCRE_BUILD_SOURCE AND BUILD_STATIC_LIBS)
      set(BUILD_CHIMERA TRUE)
  endif()
  
@@ -29,10 +34,10 @@ index 1db128ba..969206a0 100644
  
  set_source_files_properties(
      src/parser/Parser.cpp
-@@ -918,8 +922,13 @@ else ()
-         if (NOT BUILD_AVX512VBMI)
-             set (DISPATCHER_DEFINE "${DISPATCHER_DEFINE} -DDISABLE_AVX512VBMI_DISPATCH")
-         endif (NOT BUILD_AVX512VBMI)
+@@ -967,8 +977,13 @@ else ()
+         if(BUILD_SSE2_SIMDE)
+             set (DISPATCHER_DEFINE "${DISPATCHER_DEFINE} -DVS_SIMDE_BACKEND -DVS_SIMDE_NATIVE -march=core2 -msse2")
+         endif(BUILD_SSE2_SIMDE)
 -        set_source_files_properties(src/dispatcher.c PROPERTIES
 -            COMPILE_FLAGS "-Wno-unused-parameter -Wno-unused-function ${DISPATCHER_DEFINE}")
 +        if (MSVC)
@@ -42,15 +47,15 @@ index 1db128ba..969206a0 100644
 +            set_source_files_properties(src/dispatcher.c PROPERTIES
 +                COMPILE_FLAGS "-Wno-unused-parameter -Wno-unused-function ${DISPATCHER_DEFINE}")
 +        endif()
- 
-         if (BUILD_STATIC_LIBS)
-             add_library(hs_exec_core2 OBJECT ${hs_exec_SRCS})
+         if(BUILD_SSE2_SIMDE AND NOT BUILD_AVX2 AND NOT BUILD_AVX512 AND NOT BUILD_AVX512VBMI)
+             set_source_files_properties(src/crc32.c PROPERTIES
+                 COMPILE_FLAGS "-DVS_SIMDE_BACKEND -DVS_SIMDE_NATIVE -march=core2 -msse2")
 diff --git a/cmake/cflags-generic.cmake b/cmake/cflags-generic.cmake
-index 4eabcdb5..018ad872 100644
+index 28a05493..d7fc6559 100644
 --- a/cmake/cflags-generic.cmake
 +++ b/cmake/cflags-generic.cmake
-@@ -43,6 +43,14 @@ if (NOT(ARCH_IA32 AND RELEASE_BUILD))
-     set(EXTRA_CXX_FLAGS "${EXTRA_CXX_FLAGS} -fno-omit-frame-pointer")
+@@ -23,6 +23,14 @@ if(CMAKE_COMPILER_IS_GNUCXX)
+     set(EXTRA_CXX_FLAGS "${EXTRA_CXX_FLAGS} -Wno-maybe-uninitialized -Wno-uninitialized")
  endif()
  
 +if (MSVC)
@@ -65,12 +70,12 @@ index 4eabcdb5..018ad872 100644
  CHECK_FUNCTION_EXISTS(posix_memalign HAVE_POSIX_MEMALIGN)
  CHECK_FUNCTION_EXISTS(_aligned_malloc HAVE__ALIGNED_MALLOC)
 diff --git a/cmake/cflags-x86.cmake b/cmake/cflags-x86.cmake
-index 7b9cbf81..79600d65 100644
+index 4e2b8a7d..598dc5b9 100644
 --- a/cmake/cflags-x86.cmake
 +++ b/cmake/cflags-x86.cmake
-@@ -4,6 +4,12 @@ option(BUILD_AVX512VBMI "Enabling support for AVX512VBMI" OFF)
- set(SKYLAKE_FLAG "-march=skylake-avx512")
- set(ICELAKE_FLAG "-march=icelake-server")
+@@ -6,6 +6,12 @@ set(ICELAKE_ARCH "icelake-server")
+ set(SKYLAKE_FLAG "-march=${SKYLAKE_ARCH}")
+ set(ICELAKE_FLAG "-march=${ICELAKE_ARCH}")
  
 +if (MSVC)
 +    # MSVC does not support -march variants; /arch:AVX2 is the closest supported flag.
@@ -81,9 +86,9 @@ index 7b9cbf81..79600d65 100644
  if (NOT FAT_RUNTIME)
      if (BUILD_AVX512VBMI)
          message (STATUS "AVX512VBMI implies AVX512, enabling BUILD_AVX512")
-@@ -19,15 +25,30 @@ if (NOT FAT_RUNTIME)
-     endif ()
-     if (BUILD_AVX2)
+@@ -22,20 +28,35 @@ if (NOT FAT_RUNTIME)
+         set(X86_ARCH "${SKYLAKE_ARCH}")
+     elseif (BUILD_AVX2)
          message (STATUS "Enabling BUILD_AVX2")
 -        set(ARCH_C_FLAGS "-mavx2")
 -        set(ARCH_CXX_FLAGS "-mavx2")
@@ -94,7 +99,10 @@ index 7b9cbf81..79600d65 100644
 +            set(ARCH_C_FLAGS "-mavx2")
 +            set(ARCH_CXX_FLAGS "-mavx2")
 +        endif()
-+    else()
+         set(X86_ARCH "core-avx2")
+     else()
+-        set(ARCH_C_FLAGS "-msse4.2")
+-        set(ARCH_CXX_FLAGS "-msse4.2")
 +        if (MSVC)
 +            set(ARCH_C_FLAGS "")
 +            set(ARCH_CXX_FLAGS "")
@@ -102,22 +110,25 @@ index 7b9cbf81..79600d65 100644
 +            set(ARCH_C_FLAGS "-msse4.2")
 +            set(ARCH_CXX_FLAGS "-msse4.2")
 +        endif()
-+    endif()
-+else()
+         set(X86_ARCH "x86-64-v2")
+     endif()
+ else()
+     set(BUILD_AVX512VBMI ON)
+     set(BUILD_AVX512 ON)
+     set(BUILD_AVX2 ON)
+-    set(ARCH_C_FLAGS "-msse4.2")
+-    set(ARCH_CXX_FLAGS "-msse4.2")
 +    if (MSVC)
 +        set(ARCH_C_FLAGS "")
 +        set(ARCH_CXX_FLAGS "")
-     else()
-         set(ARCH_C_FLAGS "-msse4.2")
-         set(ARCH_CXX_FLAGS "-msse4.2")
-     endif()
--else()
--    set(ARCH_C_FLAGS "-msse4.2")
--    set(ARCH_CXX_FLAGS "-msse4.2")
++    else()
++        set(ARCH_C_FLAGS "-msse4.2")
++        set(ARCH_CXX_FLAGS "-msse4.2")
++    endif()
+     set(X86_ARCH "x86-64-v2")
  endif()
  
- set(CMAKE_REQUIRED_FLAGS "${ARCH_C_FLAGS}")
-@@ -66,7 +87,11 @@ int main() {
+@@ -75,7 +96,11 @@ int main() {
  }" HAVE_SSE42)
  
  # now look for AVX2
@@ -130,17 +141,11 @@ index 7b9cbf81..79600d65 100644
  CHECK_C_SOURCE_COMPILES("#include <${INTRIN_INC_H}>
  #if !defined(__AVX2__)
  #error no avx2
-@@ -129,5 +154,3 @@ else (NOT FAT_RUNTIME)
-         message(FATAL_ERROR "A minimum of SSE4.2 compiler support is required")
-     endif ()
- endif ()
--
--
 diff --git a/src/nfa/nfa_internal.h b/src/nfa/nfa_internal.h
-index 8cc701b6..604358b4 100644
+index 544867bc..7032953b 100644
 --- a/src/nfa/nfa_internal.h
 +++ b/src/nfa/nfa_internal.h
-@@ -244,6 +244,11 @@ int isMultiTopType(u8 t) {
+@@ -253,6 +253,11 @@ int isMultiTopType(u8 t) {
   * engine. */
  
  /* Use for functions that return an integer. */
@@ -152,7 +157,7 @@ index 8cc701b6..604358b4 100644
  #define NFA_API_NO_IMPL(...)                                                   \
      ({                                                                         \
          assert(!"not implemented for this engine!");                           \
-@@ -256,6 +261,7 @@ int isMultiTopType(u8 t) {
+@@ -265,6 +270,7 @@ int isMultiTopType(u8 t) {
          assert(!"not implemented for this engine!");                           \
          NFA_ZOMBIE_NO;                                                         \
      })
@@ -161,10 +166,10 @@ index 8cc701b6..604358b4 100644
  
  #ifdef __cplusplus
 diff --git a/src/rose/program_runtime.c b/src/rose/program_runtime.c
-index 87dc0c4d..a6a5ed82 100644
+index 3e7752c7..b53b55f2 100644
 --- a/src/rose/program_runtime.c
 +++ b/src/rose/program_runtime.c
-@@ -2116,6 +2116,24 @@ hwlmcb_rv_t checkPurelyNegatives(const struct RoseEngine *t,
+@@ -2118,6 +2118,24 @@ hwlmcb_rv_t checkPurelyNegatives(const struct RoseEngine *t,
      return HWLM_CONTINUE_MATCHING;
  }
  
@@ -189,7 +194,7 @@ index 87dc0c4d..a6a5ed82 100644
  #define PROGRAM_CASE(name)                                                     \
      case ROSE_INSTR_##name: {                                                  \
      LABEL_ROSE_INSTR_##name:                                                   \
-@@ -2131,6 +2149,7 @@ hwlmcb_rv_t checkPurelyNegatives(const struct RoseEngine *t,
+@@ -2133,6 +2151,7 @@ hwlmcb_rv_t checkPurelyNegatives(const struct RoseEngine *t,
  
  #define PROGRAM_NEXT_INSTRUCTION_JUMP                                          \
      goto *(next_instr[*(const u8 *)pc]);
@@ -197,7 +202,7 @@ index 87dc0c4d..a6a5ed82 100644
  
  hwlmcb_rv_t roseRunProgram(const struct RoseEngine *t,
                             struct hs_scratch *scratch, u32 programOffset,
-@@ -2162,6 +2181,7 @@ hwlmcb_rv_t roseRunProgram(const struct RoseEngine *t,
+@@ -2164,6 +2183,7 @@ hwlmcb_rv_t roseRunProgram(const struct RoseEngine *t,
  
      assert(*(const u8 *)pc != ROSE_INSTR_END);
  
@@ -205,7 +210,7 @@ index 87dc0c4d..a6a5ed82 100644
      static const void *next_instr[] = {
          &&LABEL_ROSE_INSTR_END,               //!< End of program.
          &&LABEL_ROSE_INSTR_ANCHORED_DELAY,    //!< Delay until after anchored matcher.
-@@ -2237,6 +2257,7 @@ hwlmcb_rv_t roseRunProgram(const struct RoseEngine *t,
+@@ -2239,6 +2259,7 @@ hwlmcb_rv_t roseRunProgram(const struct RoseEngine *t,
          &&LABEL_ROSE_INSTR_CHECK_MASK_64     //!< 64-bytes and/cmp/neg mask check.
  #endif
      };
@@ -214,7 +219,7 @@ index 87dc0c4d..a6a5ed82 100644
      for (;;) {
          assert(ISALIGNED_N(pc, ROSE_INSTR_MIN_ALIGN));
 diff --git a/src/ue2common.h b/src/ue2common.h
-index b8300dc7..d9fc1db1 100644
+index 525fb26c..2ab90d69 100644
 --- a/src/ue2common.h
 +++ b/src/ue2common.h
 @@ -36,6 +36,37 @@
@@ -276,7 +281,7 @@ index b8300dc7..d9fc1db1 100644
  
  // We use C99-style "restrict".
 diff --git a/src/util/arch/common/bitutils.h b/src/util/arch/common/bitutils.h
-index e5ff5bc1..1080a015 100644
+index 897c9197..f03fcf2c 100644
 --- a/src/util/arch/common/bitutils.h
 +++ b/src/util/arch/common/bitutils.h
 @@ -38,6 +38,17 @@
@@ -314,7 +319,7 @@ index c1bbdc66..dbeabf65 100644
  #define CPUID_H_
  #endif
 diff --git a/src/util/arch/x86/bitutils.h b/src/util/arch/x86/bitutils.h
-index 5c15ee91..bc40d727 100644
+index 485b6512..a0f9b510 100644
 --- a/src/util/arch/x86/bitutils.h
 +++ b/src/util/arch/x86/bitutils.h
 @@ -103,7 +103,7 @@ u32 findAndClearLSB_64_impl(u64a *v) {
@@ -353,7 +358,7 @@ index 92c297b8..08598165 100644
  u64a cpuid_flags(void) {
      u64a cap = 0;
 diff --git a/src/util/arch/x86/cpuid_inline.h b/src/util/arch/x86/cpuid_inline.h
-index d5ff210c..439f59db 100644
+index fdbd893c..1426b8c0 100644
 --- a/src/util/arch/x86/cpuid_inline.h
 +++ b/src/util/arch/x86/cpuid_inline.h
 @@ -34,7 +34,11 @@
@@ -404,7 +409,7 @@ index d5ff210c..439f59db 100644
  
  static inline
 diff --git a/src/util/arch/x86/simd_utils.h b/src/util/arch/x86/simd_utils.h
-index ba2bf26f..240dc4cf 100644
+index 3fbe3f16..5634a0be 100644
 --- a/src/util/arch/x86/simd_utils.h
 +++ b/src/util/arch/x86/simd_utils.h
 @@ -42,6 +42,12 @@
@@ -417,10 +422,10 @@ index ba2bf26f..240dc4cf 100644
 +#define CAST_M128(x) (m128)(x)
 +#endif
 +
+ 
  #define ZEROES_8 0, 0, 0, 0, 0, 0, 0, 0
  #define ZEROES_31 ZEROES_8, ZEROES_8, ZEROES_8, 0, 0, 0, 0, 0, 0, 0
- #define ZEROES_32 ZEROES_8, ZEROES_8, ZEROES_8, ZEROES_8
-@@ -72,12 +78,12 @@ static really_inline m128 ones128(void) {
+@@ -73,12 +79,12 @@ static really_inline m128 ones128(void) {
  }
  
  static really_inline m128 zeroes128(void) {
@@ -435,25 +440,25 @@ index ba2bf26f..240dc4cf 100644
  }
  
  /** \brief Return 1 if a and b are different otherwise 0 */
-@@ -165,7 +171,7 @@ m128 load_m128_from_u64a(const u64a *p) {
+@@ -178,7 +184,7 @@ m128 load_m128_from_u64a(const u64a *p) {
      return _mm_set_epi64x(0LL, *p);
  }
  
 -#define CASE_RSHIFT_VECTOR(a, count)  case count: return _mm_srli_si128((m128)(a), (count)); break;
 +#define CASE_RSHIFT_VECTOR(a, count)  case count: return _mm_srli_si128(CAST_M128(a), (count)); break;
  
- static really_inline
- m128 rshiftbyte_m128(const m128 a, int count_immed) {
-@@ -196,7 +202,7 @@ m128 rshiftbyte_m128(const m128 a, int count_immed) {
- }
+ // we encounter cases where an argument slips past __builtin_constant_p but 
+ // still fails to meet the (stricter) criteria demanded by the underlying 
+@@ -218,7 +224,7 @@ m128 rshiftbyte_m128(const m128 a, int count_immed) {
+ 
  #undef CASE_RSHIFT_VECTOR
  
 -#define CASE_LSHIFT_VECTOR(a, count)  case count: return _mm_slli_si128((m128)(a), (count)); break;
 +#define CASE_LSHIFT_VECTOR(a, count)  case count: return _mm_slli_si128(CAST_M128(a), (count)); break;
  
- static really_inline
- m128 lshiftbyte_m128(const m128 a, int count_immed) {
-@@ -354,7 +360,7 @@ m128 pshufb_m128(m128 a, m128 b) {
+ // we encounter cases where an argument slips past __builtin_constant_p but 
+ // still fails to meet the (stricter) criteria demanded by the underlying 
+@@ -388,7 +394,7 @@ m128 pshufb_m128(m128 a, m128 b) {
      return _mm_shuffle_epi8(a, b);
  }
  
@@ -463,10 +468,10 @@ index ba2bf26f..240dc4cf 100644
  static really_really_inline
  m128 palignr_sw(m128 r, m128 l, int offset) {
 diff --git a/src/util/popcount.h b/src/util/popcount.h
-index d90a0d50..36f0ac35 100644
+index bca787db..d287fa2a 100644
 --- a/src/util/popcount.h
 +++ b/src/util/popcount.h
-@@ -37,9 +37,18 @@
+@@ -37,10 +37,19 @@
  #include "ue2common.h"
  #include "util/arch.h"
  
@@ -479,6 +484,7 @@ index d90a0d50..36f0ac35 100644
 +#define hs_popcount64(x)  __builtin_popcountll(x)
 +#endif
 +
+ #ifndef HAVE_BUILTIN_POPCOUNT
  static really_inline
  u32 popcount32(u32 x) {
 -    return __builtin_popcount(x);
@@ -486,8 +492,8 @@ index d90a0d50..36f0ac35 100644
  // #if defined(HAVE_POPCOUNT_INSTR)
  //     // Single-instruction builtin.
  //     return _mm_popcnt_u32(x);
-@@ -63,7 +72,7 @@ u32 popcount32x4(u32 const *x) {
- 
+@@ -66,7 +75,7 @@ u32 popcount32x4(u32 const *x) {
+ #ifndef HAVE_BUILTIN_POPCOUNT
  static really_inline
  u32 popcount64(u64a x) {
 -    return __builtin_popcountll(x);

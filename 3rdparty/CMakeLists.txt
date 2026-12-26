@@ -346,12 +346,22 @@ if(KLOGG_USE_VECTORSCAN)
   if(KLOGG_GENERIC_CPU)
     set(VECTORSCAN_BUILD_AVX2 OFF)
     set(VECTORSCAN_BUILD_AVX512 OFF)
+  elseif(KLOGG_IS_ARM64)
+    set(VECTORSCAN_BUILD_AVX2 OFF)
+    set(VECTORSCAN_BUILD_AVX512 OFF)
   elseif(MSVC)
     set(VECTORSCAN_BUILD_AVX2 ON)
     set(VECTORSCAN_BUILD_AVX512 OFF)
   else()
     set(VECTORSCAN_BUILD_AVX2 ON)
-    set(VECTORSCAN_BUILD_AVX512 ON)
+    set(VECTORSCAN_BUILD_AVX512 ${KLOGG_VECTORSCAN_EXPERIMENTAL_AVX512})
+  endif()
+
+  if(VECTORSCAN_BUILD_AVX2)
+    target_compile_definitions(project_options INTERFACE KLOGG_VECTORSCAN_REQUIRES_AVX2)
+  endif()
+  if(VECTORSCAN_BUILD_AVX512)
+    target_compile_definitions(project_options INTERFACE KLOGG_VECTORSCAN_REQUIRES_AVX512)
   endif()
 
   message(
@@ -378,18 +388,19 @@ if(KLOGG_USE_VECTORSCAN)
     GITHUB_REPOSITORY
     VectorCamp/vectorscan
     GIT_TAG
-    d29730e1cb9daaa66bda63426cdce83505d2c809
+    b585ad466658624bb31fb1d194cdb168df34833c
     GIT_CONFIG
     core.autocrlf=false
+    submodule.simde.update=none
     DOWNLOAD_ONLY
     YES
   )
   klogg_apply_pinned_patch_series(
     vectorscan
     ${vectorscan_SOURCE_DIR}
-    d29730e1cb9daaa66bda63426cdce83505d2c809
-    04357c577d094b3ea8760c3635c776789fb671c1bff010c66a43f479f442eefd
-    505337c394bf0b6ed954a62a865e6814eccab821e4fd22bba5ecbbdd3fb57e8d
+    b585ad466658624bb31fb1d194cdb168df34833c
+    19f26c692f1b1fe3fbf387a2b2df73a25ee20b35c7d092ae8eebaefbff813ea5
+    44ba9af3533135e1e29ee3cdbc0323f91d6d8a5dc493952115c53d8cbdc31a09
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/fix_vectorscan_msvc_warning_flags.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/fix_vectorscan_msvc_aligned_free.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/fix_vectorscan_null_history_ubsan.patch
