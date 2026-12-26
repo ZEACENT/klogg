@@ -88,3 +88,78 @@ TEST_CASE( "ANSI processor leaves escape text untouched in plain mode" )
     REQUIRE( processed.text == source );
     REQUIRE( processed.colorSpans.empty() );
 }
+
+TEST_CASE( "UTF-8 byte-level ANSI stripping matches QString processor bit-for-bit",
+           "[text-normalization][perf-01]" )
+{
+    const std::vector<QByteArray> inputs{
+        QByteArrayLiteral( "" ),
+        QByteArrayLiteral( "plain ascii without escapes" ),
+        QByteArrayLiteral( "\x1b[31mred\x1b[0m plain \x1b[38;2;1;2;3mtrue\x1b[K" ),
+        QByteArray::fromStdString( "\x1b[32mcaf\xC3\xA9 \xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x9A\x80\x1b[0m tail" ),
+        QByteArrayLiteral( "bare esc \x1b and unterminated \x1b[31;1" ),
+        QByteArrayLiteral( "nested \x1b[12\x1b[31mred\x1b[0m end" ),
+        QByteArrayLiteral( "csi with utf8 before final \x1b[31\xC3\xA9mrest" ),
+        QByteArrayLiteral( "\x1b[0m\x1b[31m\x1b[K" ),
+    };
+
+    for ( const auto& input : inputs ) {
+        klogg::vector<char> stripped;
+        appendStrippedAnsiUtf8( std::string_view{ input.constData(), static_cast<size_t>( input.size() ) },
+                                stripped );
+        const auto expected = processAnsiSequences( QString::fromUtf8( input ), AnsiProcessingMode::Strip )
+                                  .text.toUtf8();
+        CHECK( QByteArray( stripped.data(), static_cast<int>( stripped.size() ) ) == expected );
+    }
+}
+
+TEST_CASE( "RawLines buildUtf8Block ANSI fast path matches decodeLinesStrict",
+           "[text-normalization][perf-01]" )
+{
+    const auto mode = GENERATE( AnsiProcessingMode::Strip, AnsiProcessingMode::Render );
+    const auto crPolicy = GENERATE( SearchableLogData::RawLines::TrailingCrPolicy::StripFramingCr,
+                                    SearchableLogData::RawLines::TrailingCrPolicy::Preserve );
+
+    const auto assertParity = [ mode, crPolicy ]( const QByteArray& rawBytes ) {
+        SearchableLogData::RawLines lines;
+        lines.buffer.assign( rawBytes.begin(), rawBytes.end() );
+        for ( int index = 0; index < rawBytes.size(); ++index ) {
+            if ( rawBytes.at( index ) == '\n' ) {
+                lines.endOfLines.push_back( index + 1 );
+            }
+        }
+        lines.textDecoder = TextCodecHolder{ QTextCodec::codecForName( "UTF-8" ) }.makeDecoder();
+        lines.ansiProcessingMode = mode;
+        lines.trailingCrPolicy = crPolicy;
+
+        const auto block = lines.buildUtf8Block();
+        const auto strict = lines.decodeLinesStrict();
+        REQUIRE( block.lines.size() == strict.size() );
+        REQUIRE( block.endOfLines.size() == strict.size() );
+        for ( size_t row = 0; row < strict.size(); ++row ) {
+            const auto expected = strict[ row ].toUtf8();
+            const std::string_view expectedView{ expected.constData(),
+                                                 static_cast<size_t>( expected.size() ) };
+            CHECK( block.lines[ row ] == expectedView );
+        }
+    };
+
+    SECTION( "valid UTF-8 with CRLF, Unicode, and unterminated escapes" ) {
+        assertParity( QByteArray::fromStdString(
+            "\x1b[31mERROR\x1b[0m caf\xC3\xA9\r\n"
+            "plain line\n"
+            "\x1b[38;2;10;20;30m\xE4\xB8\xAD\xE6\x96\x87\x1b[K\r\n"
+            "unterminated \x1b[31;2\n"
+            "\n" ) );
+    }
+
+    SECTION( "UTF-8 BOM header falls back cleanly to strict decoder" ) {
+        assertParity( QByteArray::fromStdString(
+            "\xEF\xBB\xBF\x1b[31mBOM ERROR\x1b[0m\r\n"
+            "\x1b[32mSECOND\x1b[0m\n" ) );
+    }
+
+    SECTION( "malformed UTF-8 bytes fall back cleanly to strict decoder" ) {
+        assertParity( QByteArray( "\x1b[31mbad\xFF" "byte\x1b[0m\n", 18 ) );
+    }
+}

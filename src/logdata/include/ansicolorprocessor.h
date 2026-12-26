@@ -2,6 +2,7 @@
 #define ANSICOLORPROCESSOR_H
 
 #include <optional>
+#include <string_view>
 
 #include <QString>
 #include <QRegularExpression>
@@ -29,6 +30,9 @@ struct ProcessedAnsiLine {
 };
 
 ProcessedAnsiLine processAnsiSequences( QString line, AnsiProcessingMode mode );
+// Byte-level UTF-8 CSI stripping matching processAnsiSequences(Strip/Render)
+// without UTF-16 conversion. Caller must supply valid UTF-8 bytes.
+void appendStrippedAnsiUtf8( std::string_view line, klogg::vector<char>& output );
 // Common decoded-text normalization: ANSI first, then prefilter removal, with
 // color coordinates expressed in the resulting text (before Tab expansion).
 ProcessedAnsiLine processLogLine( QString line, AnsiProcessingMode mode,

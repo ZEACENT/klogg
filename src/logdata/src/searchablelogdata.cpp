@@ -221,22 +221,32 @@ SearchableLogData::RawLines::Utf8Block SearchableLogData::RawLines::buildUtf8Blo
     const auto inspected = inspectUtf8( rawView, textDecoder.encodingParams, trailingCrPolicy );
     const bool plainUtf8 = interpretationPolicy().isPlainPassThrough( rawView )
                            && inspected.compatible;
+    const bool ansiUtf8FastPath = !plainUtf8 && inspected.compatible && !inspected.hasRecordHeader
+                                  && ansiProcessingMode != AnsiProcessingMode::Plain
+                                  && prefilterPattern.pattern().isEmpty();
+
+    const auto sliceValidatedRecord = [ this, rawData ]( qint64 start, qint64 end ) {
+        const auto length = end - start - 1;
+        if ( length < 0 || start > klogg::ssize( buffer )
+             || length > klogg::ssize( buffer ) - start ) {
+            throw klogg::SnapshotError{ "UTF8 snapshot has invalid row boundaries" };
+        }
+        std::string_view line{ rawData + start, static_cast<size_t>( length ) };
+        if ( trailingCrPolicy == TrailingCrPolicy::StripFramingCr && !line.empty()
+             && line.back() == '\r' ) {
+            line.remove_suffix( 1 );
+        }
+        return line;
+    };
+
     bool directlyFramed = plainUtf8 && !inspected.hasRecordHeader && !inspected.hasTerminalCr;
     if ( plainUtf8 ) {
         qint64 start = 0;
         for ( const auto end : endOfLines ) {
-            const auto length = end - start - 1;
-            if ( length < 0 || start > klogg::ssize( buffer )
-                 || length > klogg::ssize( buffer ) - start ) {
-                throw klogg::SnapshotError{ "UTF8 snapshot has invalid row boundaries" };
-            }
-            std::string_view line{ rawData + start, static_cast<size_t>( length ) };
-            if ( trailingCrPolicy == TrailingCrPolicy::StripFramingCr
-                 && !line.empty() && line.back() == '\r' ) {
-                line.remove_suffix( 1 );
-                directlyFramed = false;
-            }
-            if ( end > klogg::ssize( buffer ) || buffer[ static_cast<size_t>( end - 1 ) ] != '\n' ) {
+            const auto line = sliceValidatedRecord( start, end );
+            if ( static_cast<qint64>( line.size() ) != end - start - 1
+                 || end > klogg::ssize( buffer )
+                 || buffer[ static_cast<size_t>( end - 1 ) ] != '\n' ) {
                 directlyFramed = false;
             }
             result.lines.push_back( line );
@@ -257,11 +267,25 @@ SearchableLogData::RawLines::Utf8Block SearchableLogData::RawLines::buildUtf8Blo
     };
     if ( plainUtf8 && !inspected.hasRecordHeader ) {
         // Only framing/CR normalization changed; retain already valid UTF8 bytes.
+        utf8Data_.reserve( rawView.size() + endOfLines.size() );
         for ( const auto line : result.lines ) append( line );
+    }
+    else if ( ansiUtf8FastPath ) {
+        // Valid UTF-8 without BOM or prefilter: strip CSI sequences directly on
+        // bytes, avoiding per-line UTF-16 decoding and re-encoding.
+        utf8Data_.reserve( rawView.size() + endOfLines.size() );
+        qint64 start = 0;
+        for ( const auto end : endOfLines ) {
+            const auto line = sliceValidatedRecord( start, end );
+            appendStrippedAnsiUtf8( line, utf8Data_ );
+            utf8Data_.push_back( '\n' );
+            result.endOfLines.push_back( static_cast<qint64>( utf8Data_.size() ) );
+            start = end;
+        }
     }
     else {
         // The display decoder is authoritative for malformed input, codec
-        // conversion, ANSI processing, and per-record anchored prefilters.
+        // conversion, BOM stripping, and per-record anchored prefilters.
         for ( const auto& line : decodeLinesStrict() ) {
             const auto encoded = line.toUtf8();
             append( std::string_view{ encoded.constData(), static_cast<size_t>( encoded.size() ) } );

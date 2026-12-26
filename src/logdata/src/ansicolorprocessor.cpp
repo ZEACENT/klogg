@@ -2,6 +2,7 @@
 
 #include <QChar>
 #include <algorithm>
+#include <cstring>
 
 ProcessedAnsiLine processLogLine( QString line, AnsiProcessingMode mode,
                                   const QRegularExpression& prefilter )
@@ -298,4 +299,52 @@ ProcessedAnsiLine processAnsiSequences( QString line, AnsiProcessingMode mode )
     }
 
     return processed;
+}
+
+void appendStrippedAnsiUtf8( std::string_view line, klogg::vector<char>& output )
+{
+    if ( line.empty() ) {
+        return;
+    }
+
+    const char* const data = line.data();
+    const size_t totalSize = line.size();
+    size_t cursor = 0;
+
+    while ( cursor < totalSize ) {
+        const auto* escPtr = static_cast<const char*>(
+            std::memchr( data + cursor, static_cast<int>( Escape ), totalSize - cursor ) );
+        if ( escPtr == nullptr ) {
+            output.insert( output.end(), data + cursor, data + totalSize );
+            return;
+        }
+
+        const auto escPos = static_cast<size_t>( escPtr - data );
+        if ( escPos > cursor ) {
+            output.insert( output.end(), data + cursor, data + escPos );
+        }
+
+        if ( escPos + 1 >= totalSize || data[ escPos + 1 ] != static_cast<char>( Csi ) ) {
+            output.push_back( data[ escPos ] );
+            cursor = escPos + 1;
+            continue;
+        }
+
+        size_t endPos = escPos + 2;
+        while ( endPos < totalSize ) {
+            const auto byteVal = static_cast<unsigned char>( data[ endPos ] );
+            if ( byteVal >= 0x40u && byteVal <= 0x7Eu ) {
+                break;
+            }
+            ++endPos;
+        }
+
+        if ( endPos >= totalSize ) {
+            output.push_back( data[ escPos ] );
+            cursor = escPos + 1;
+            continue;
+        }
+
+        cursor = endPos + 1;
+    }
 }
