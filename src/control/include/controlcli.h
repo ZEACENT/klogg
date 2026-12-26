@@ -35,10 +35,10 @@ struct CliResult {
 struct CliServices {
     std::function<DiscoveryResult( const RuntimeOptions& )> discover = discoverInstances;
     std::function<ClientResult( const InstanceDescriptor&, const RpcRequest&, int )> call = callLocal;
-    std::function<QString()> executablePath = {};
-    std::function<InstallResult( const QString& )> checkInstall = {};
-    std::function<void( int )> sleepMs = {};
-    std::function<qint64()> monotonicMs = {};
+    std::function<QString()> executablePath;
+    std::function<InstallResult( const QString& )> checkInstall;
+    std::function<void( int )> sleepMs;
+    std::function<qint64()> monotonicMs;
 };
 
 // Arguments exclude argv[0]. Help is text; every other command emits one JSON

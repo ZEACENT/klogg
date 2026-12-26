@@ -44,7 +44,11 @@ struct Fixture {
             request = value;
             timeout = budget;
             return reply;
-        }
+        },
+        {},
+        {},
+        {},
+        {}
     };
 
     Fixture() { REQUIRE( input.open( QIODevice::ReadOnly ) ); }

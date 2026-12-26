@@ -58,7 +58,7 @@ template <typename OnMatch>
 void matchUtf8Block( const PatternMatcher& matcher, std::string_view buffer,
                      const klogg::vector<qint64>& endOfLines,
                      const klogg::vector<std::string_view>* lines, bool useBlockScan,
-                     OnMatch&& onMatch )
+                     OnMatch onMatch )
 {
     const auto lineViewAt = [ & ]( size_t index ) -> std::string_view {
         if ( lines != nullptr ) {

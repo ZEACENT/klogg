@@ -80,7 +80,7 @@ constexpr ContextOptions resolveContextOptions( ContextLinesMode mode, int count
 // clamping and overlap merging cannot diverge between modes.
 template <typename SeedRange, typename OnRange>
 void expandContextRanges( const SeedRange& sortedSeeds, ContextOptions options, uint64_t totalLines,
-                          OnRange&& onRange )
+                          OnRange onRange )
 {
     const auto clamped = options.clamped();
     if ( totalLines == 0 ) {
