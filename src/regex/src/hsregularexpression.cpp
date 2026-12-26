@@ -260,9 +260,9 @@ std::string_view sliceBufferLine( const char* data, qint64 bufferSize, qint64 st
 }
 } // namespace
 
-HsMatcher::HsMatcher( HsDatabase db, HsScratch scratch,
+HsMatcher::HsMatcher( HsDatabase database, HsScratch scratch,
                       klogg::vector<RegularExpressionPattern> patterns )
-    : database_{ std::move( db ) }
+    : database_{ std::move( database ) }
     , scratch_{ std::move( scratch ) }
     , patterns_{ std::move( patterns ) }
     , context_( patterns_.size() )
@@ -277,9 +277,9 @@ MatchedPatterns HsMatcher::fallbackMatch( const std::string_view& utf8Data ) con
     return fallbackMatcher_->match( utf8Data );
 }
 
-HsSingleMatcher::HsSingleMatcher( HsDatabase db, HsScratch scratch,
+HsSingleMatcher::HsSingleMatcher( HsDatabase database, HsScratch scratch,
                                   klogg::vector<RegularExpressionPattern> patterns )
-    : HsMatcher( std::move( db ), std::move( scratch ), std::move( patterns ) )
+    : HsMatcher( std::move( database ), std::move( scratch ), std::move( patterns ) )
 {
 }
 
@@ -299,9 +299,9 @@ MatchedPatterns HsSingleMatcher::match( const std::string_view& utf8Data ) const
     return std::move( context_.matchingPatterns );
 }
 
-HsMultiMatcher::HsMultiMatcher( HsDatabase db, HsScratch scratch,
+HsMultiMatcher::HsMultiMatcher( HsDatabase database, HsScratch scratch,
                                 klogg::vector<RegularExpressionPattern> patterns )
-    : HsMatcher( std::move( db ), std::move( scratch ), std::move( patterns ) )
+    : HsMatcher( std::move( database ), std::move( scratch ), std::move( patterns ) )
 {
 }
 

@@ -231,6 +231,9 @@ std::pair<qint64, qint64> ScannedFileContent::lineByteRange( LineNumber line ) c
     const qint64 length = first ? BoundaryWidth : 2 * BoundaryWidth;
     const auto encoded = readSpans( rowEnds_, rowSpans_, rowBytes( lineCount_.get() ),
                                     offset, length, bytesRead_ );
+    if ( encoded.size() != length ) {
+        throw SnapshotError( "Folder retained row boundaries are truncated" );
+    }
     std::array<qint64, 2> ends{};
     std::memcpy( ends.data(), encoded.constData(), static_cast<size_t>( length ) );
     const auto start = first ? 0 : ends[ 0 ];
