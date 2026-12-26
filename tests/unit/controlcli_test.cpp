@@ -411,7 +411,7 @@ TEST_CASE( "Control CLI doctor reports public discovery and read-only shell stat
     installCheck.status = InstallStatus::Installed;
     installCheck.commandPath = "/home/user/.local/bin/kloggctl";
     installCheck.pathDirectory = "/home/user/.local/bin";
-    installCheck.configFiles = { "/home/user/.zshrc" };
+    installCheck.configFiles = QStringList{ QStringLiteral( "/home/user/.zshrc" ) };
     installCheck.restartRequired = false;
     f.services.executablePath = []() { return QStringLiteral( "/Applications/klogg.app/Contents/MacOS/kloggctl" ); };
     f.services.checkInstall = [ installCheck ]( const QString& ) { return installCheck; };
