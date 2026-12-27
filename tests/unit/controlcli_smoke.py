@@ -43,6 +43,15 @@ def main():
     assert version["result"]["version"]
     assert version["result"]["protocol_version"] == 1
     run(["version"], 0)
+    methods = run(["schema"], 0)
+    assert "filter.apply" in methods["result"]["methods"]
+    schema = run(["schema", "filter.apply"], 0)
+    assert schema["result"]["method"] == "filter.apply"
+    missing_schema = run(["schema", "nonexistent.method"], 4)
+    assert missing_schema["error"]["data"]["code"] == "METHOD_NOT_FOUND"
+    doctor = run(["doctor"], 0)
+    assert doctor["result"]["protocol_version"] == 1
+    assert "shell_integration" in doctor["result"]
     run([], 2)
     run(["state", "get", "--unknown"], 2)
     run(["state", "get", "--timeout-ms", "-1"], 2)

@@ -267,15 +267,9 @@ class FolderCrawlerWidget : public QWidget,
     // CrawlerDecreaseTopViewSize shortcuts drive this).
     void changeTopViewSize( int delta );
 
-    // Edit-menu dispatch (AbstractCrawlerWidget): copy/selectAll delegate to the
-    // focused view, so MainWindow::copy/selectAll work on folder tabs instead of
-    // being enabled no-ops (currentCrawlerWidget() is null for a folder tab).
-    QString getSelectedText() const override;
-    bool canUseSelectionAsSearchOperand() const override;
-    void selectAll() override;
+    // Edit-menu dispatch (AbstractCrawlerWidget): copy/selectAll/match-selection
+    // delegate through AbstractCrawlerWidget::activeLogView().
     bool canSelectAllMatches( bool quickFind = false ) const override;
-    bool selectAllMatches( bool quickFind = false, bool copy = false ) override;
-    bool deferCopyUntilMatchSelection() override;
     // Apply the chosen encoding to the file currently open in the main view
     // (no-op until a file is opened). Overrides AbstractCrawlerWidget.
     void setEncoding( std::optional<int> mib ) override;
@@ -288,19 +282,14 @@ class FolderCrawlerWidget : public QWidget,
 
     // Document-level actions MainWindow dispatches polymorphically to every
     // tab kind (single-file tabs are reached via the same virtuals).
-    void focusSearchEdit() override;
     void goToLine() override;
     void textWrapSet( bool checked ) override;
-    bool isTextWrapEnabled() const override;
     // View -> Go to top / Follow file, applied to the file shown in the MAIN
     // view only: the results view is a cross-file static snapshot, so topping
     // or following it is meaningless (the folder-specific variation of
     // CrawlerWidget, which drives both views).
     void jumpToTop() override;
     void followSet( bool checked ) override;
-    bool isFollowEnabled() const override;
-    void enteringQuickFind() override;
-    void exitingQuickFind() override;
     void setPresentationActive( bool active ) override;
 
   Q_SIGNALS:
@@ -328,6 +317,10 @@ class FolderCrawlerWidget : public QWidget,
     void followModeChanged( bool follow );
 
   protected:
+    AbstractLogView* mainLogView() const override;
+    AbstractLogView* activeFilteredLogView() const override;
+    AbstractLogView* defaultActiveLogView() const override;
+    SearchToolbar* crawlerSearchToolbar() const override { return searchToolbar_; }
     const AbstractLogView* reviewPane( Pane pane ) const override;
     std::vector<PaneReference> reviewPanes() const override;
 
@@ -369,9 +362,6 @@ class FolderCrawlerWidget : public QWidget,
     void onHeaderClicked( LineNumber line );
 
   private:
-    // Copy/selectAll/quickfind use the focused view, then the saved QuickFind
-    // origin, then the active results view (the primary folder surface).
-    AbstractLogView* activeView() const;
     void openFileInMainView( const QString& filePath, LineNumber localLine,
                              LinesCount nLines = LinesCount( 1 ),
                              LineColumn startCol = LineColumn( 0 ),
@@ -402,12 +392,6 @@ class FolderCrawlerWidget : public QWidget,
     // loaded into currentMainData_. Folder mode uses an explicit match-line list
     // (no LogFilteredData), so this is a pure else-branch on the Overview.
     void refreshFileOverview( const QString& filePath );
-    void updatePredefinedFiltersWidget();
-    // Search-history context-menu actions (parity with CrawlerWidget): the
-    // toolbar emits clearHistoryRequested / editHistoryRequested; the host owns
-    // the shared SavedSearches + dialogs.
-    void clearSearchHistory();
-    void editSearchHistory();
     // Sync the main view's display codec to the indexer-detected encoding for
     // the file currently in the main view (parity with
     // CrawlerWidget::updateEncoding). Without it a non-UTF-8 file is indexed
@@ -528,9 +512,6 @@ class FolderCrawlerWidget : public QWidget,
     // whole load window, and canceling that open must find its override still
     // pinned.
     std::optional<int> encodingMibOverride_;
-    // Origin of the current Quick Find interaction; restored once on exit and
-    // retired when its pane stops being active. Never a command-routing cache.
-    QPointer<QWidget> qfSavedFocus_;
     // Last finished search's result text ("No matches" / "N match(es)");
     // re-shown with the stale hint when an option toggle invalidates it.
     QString lastResultStatusText_;

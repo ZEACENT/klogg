@@ -12,7 +12,7 @@ on:
         required: true
         type: string
       needs-json:
-        description: GitHub-controlled toJSON(needs) from the nine required parent jobs
+        description: GitHub-controlled toJSON(needs) from the eight required parent jobs
         required: true
         type: string
     outputs:
@@ -67,8 +67,7 @@ jobs:
           expected = {
               'DependencyModePreflight', 'BuildAdbHelperLegalAssets',
               'BuildAdbLinuxX64', 'BuildAdbLinuxArm64', 'BuildAdbWindowsX64',
-              'BuildAdbMacX64', 'BuildAdbMacArm64', 'BuildIosNativeX64',
-              'BuildIosNativeArm64',
+              'BuildAdbMacX64', 'BuildIosNativeX64', 'BuildNativeMacArm64',
           }
           def unique_pairs(pairs):
               result = {}
@@ -79,7 +78,7 @@ jobs:
               return result
           needs = json.loads(os.environ['KLOGG_PARENT_NEEDS_JSON'], object_pairs_hook=unique_pairs)
           if not isinstance(needs, dict) or set(needs) != expected:
-              raise SystemExit('expected exactly nine independent parent jobs')
+              raise SystemExit('expected exactly eight independent parent jobs')
           for name, job in needs.items():
               if not isinstance(job, dict) or job.get('result') != 'success' or not isinstance(job.get('outputs'), dict):
                   raise SystemExit('parent job missing successful result or outputs: ' + name)

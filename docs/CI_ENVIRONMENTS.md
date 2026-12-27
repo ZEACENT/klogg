@@ -7,20 +7,19 @@
 All six Linux environment families have independently verified digest pins and
 detached evidence in `ci/environments/lock.json` and `ci/environments/evidence/`.
 Their original qualification source is
-`9e3c09ec1d93a437f26c0fa660370a9ee2ad6a1b`, run
-[38853661268](https://github.com/ZEACENT/klogg/actions/runs/38853661268), attempt 1.
-The complete flow passed 55 checks: 25 successful and 30 mode-specific skips;
-all 55 annotation endpoints were empty. Six candidates, ten qualification
-roles, the strict Gate, protected Publisher and anonymous verifier actually
-succeeded in that same source/run/attempt.
+`4caddfd8830734fccb0bb82dd8fe9c628ce35b40`, run
+[52067882386](https://github.com/ZEACENT/klogg/actions/runs/52067882386), attempt 1.
+Six candidates, ten qualification roles, isolated CodeQL SARIF upload, the
+strict Gate, protected Publisher, and anonymous verifier actually succeeded in
+that same source/run/attempt.
 
 Independent verification checked six anonymous OCI manifest/config pairs and
 12 detached signatures. All 31 original pin/evidence proposals were adopted
 byte-for-byte; their source bindings were not rewritten. This replaces the
-earlier source `50b9db1e` authority, not its historical outcome. Metadata and
-signature verification does not claim independent execution of image layers.
-The publication environment uses branch policy; its empty run review history
-is not human PR approval or native-core qualification.
+earlier source `c05fa12c` (run `52005301408`) authority, not its historical
+outcome. Metadata and signature verification does not claim independent
+execution of image layers. The publication environment uses branch policy; its
+empty run review history is not human PR approval or native-core qualification.
 
 Ordinary Linux application CI consumes these locked environments rather than
 rebuilding them on a cold BuildKit cache. It still rejects changed declared

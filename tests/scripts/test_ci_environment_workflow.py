@@ -295,8 +295,13 @@ class EnvironmentBootstrapTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", selected[index])
         self.assertIn("17F113", QUALITY.active_script_content(selected[index].get("run", "")))
         self.assertNotIn("sudo xcode-select", text)
-        for job in ("MacArmPackages", "MacSanitizers"):
-            self.assertEqual([QUALITY.workflow_step_fields(step)[0] for step in steps[job]], selected)
+        self.assertEqual([QUALITY.workflow_step_fields(step)[0] for step in steps["MacSanitizers"]], selected)
+        arm_steps = [QUALITY.workflow_step_fields(step)[0] for step in steps["MacArmPackages"]]
+        handoff = next(i for i, step in enumerate(arm_steps)
+                       if step.get("name") == QUALITY.CI_BUILD_ARM64_HANDOFF_STEP)
+        self.assertEqual(arm_steps[0], selected[0])
+        self.assertEqual(arm_steps[handoff + 1:], selected[1:])
+        self.assertEqual(arm_steps[handoff + 1].get("name"), "Select verified Xcode 26.6")
 
     def test_registered_dispatch_exposes_explicit_environment_mode_and_source_pins(self):
         text = CI_BUILD.read_text()

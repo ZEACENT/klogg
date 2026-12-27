@@ -35,7 +35,14 @@ def lifecycle(text, job, event, failed_stage=None, own_pr=True):
     """Project actual step predicates with Actions' implicit success() gating."""
     successful = True
     saves = []
-    for fields, children in rows(text, job):
+    job_rows = rows(text, job)
+    if job == "MacArmPackages":
+        # Scope application ccache lifecycle checks to the package phase after
+        # the folded native producers complete and hand off their artifacts.
+        handoff = next(i for i, (fields, _) in enumerate(job_rows)
+                       if fields.get("name") == LINT.CI_BUILD_ARM64_HANDOFF_STEP)
+        job_rows = job_rows[handoff + 1:]
+    for fields, children in job_rows:
         name = fields.get("name", "")
         uses = fields.get("uses", "")
         stage = None
@@ -99,8 +106,8 @@ class CacheSaveLifecycleTest(unittest.TestCase):
     def test_lint_rejects_late_unconditional_or_spoofed_saves(self):
         text = WORKFLOW.read_text()
         self.assertEqual(LINT.ccache_workflow_issues(text), [])
-        start = text.index("      - name: Bound macOS ccache before save")
-        end = text.index("      - uses: ./.github/actions/upload-release-artifact", start)
+        start = text.index("      - &mac_bound_macos_ccache_before_save\n")
+        end = text.index("      - &mac_upload_release_artifact_packages\n", start)
         block = text[start:end]
         bad = text[:start] + text[end:]
         boundary = bad.index("\n  MacArmPackages:")

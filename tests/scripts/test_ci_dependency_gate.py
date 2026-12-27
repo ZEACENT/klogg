@@ -17,7 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import ci_dependency_gate as gate
 import publish_ci_dependency as publisher
-from ci_dependency_pipeline import BUILDER_JOBS
+from ci_dependency_pipeline import BUILDER_JOB_NAMES, BUILDER_JOBS, BUILDER_SLOTS
 
 
 def zipped(files):
@@ -42,9 +42,13 @@ class FakeAPI:
             candidate = (target + " candidate").encode()
             core = (target + " core").encode()
             tar = (target + " full").encode()
-            needs[job_id] = {"result": "success", "outputs": {
-                "artifact_id": str(candidate_id), "candidate_sha256": hashlib.sha256(candidate).hexdigest(),
-                "archive_sha256": hashlib.sha256(core).hexdigest(), "full_artifact_id": str(full_id)}}
+            # Both macOS arm64 targets share one job with namespaced outputs.
+            prefix = BUILDER_SLOTS[target][1]
+            needs.setdefault(job_id, {"result": "success", "outputs": {}})["outputs"].update({
+                prefix + "artifact_id": str(candidate_id),
+                prefix + "candidate_sha256": hashlib.sha256(candidate).hexdigest(),
+                prefix + "archive_sha256": hashlib.sha256(core).hexdigest(),
+                prefix + "full_artifact_id": str(full_id)})
             self.responses[f"/actions/artifacts/{candidate_id}/zip"] = zipped({"candidate.json": candidate, archive: core})
             self.responses[f"/actions/artifacts/{full_id}/zip"] = zipped({
                 (f"adb-helper-{row['target']}" if target.startswith("adb-") else f"ios-native-{row['target']}") + ".tar.gz": tar})
@@ -55,11 +59,17 @@ class FakeAPI:
                                "expired": False, "workflow_run": ancestor}])
             steps = [{"name": "Attest exact full native tar provenance", "status": "completed", "conclusion": "success"}]
             if target.startswith("ios-"):
-                steps.extend({"name": name, "status": "completed", "conclusion": "success"}
-                             for name in ("Verify pinned iOS producer toolchain",
-                                          "Observe unreviewed iOS host tool inputs"))
+                steps = [{"name": name, "status": "completed", "conclusion": "success"}
+                         for name in ("Attest exact full iOS native tar provenance",
+                                      "Verify pinned iOS producer toolchain",
+                                      "Observe unreviewed iOS host tool inputs")]
+            name = BUILDER_JOB_NAMES.get(job_id, f"Source-built ADB helper {row['target']}" if target.startswith("adb-") else f"iOS native stack {row['target']}")
+            shared = next((job for job in self.jobs if job["name"] == name), None)
+            if shared is not None:
+                shared["steps"].extend(steps)
+                continue
             self.jobs.append({"id": 300 + number, "run_id": source["run_id"], "run_attempt": source["run_attempt"],
-                              "head_sha": source["sha"], "name": f"Source-built ADB helper {row['target']}" if target.startswith("adb-") else f"iOS native stack {row['target']}",
+                              "head_sha": source["sha"], "name": name,
                               "status": "completed", "conclusion": "success", "labels": [row["runner"]],
                               "runner_name": "GitHub Actions 1", "steps": steps})
         self.responses[f"/actions/runs/{source['run_id']}"] = {
@@ -67,7 +77,7 @@ class FakeAPI:
             "head_branch": "master", "event": "workflow_dispatch", "path": source["workflow"],
             "repository": {"full_name": source["repository"]}, "status": "in_progress", "conclusion": None}
         self.responses[f"/actions/runs/{source['run_id']}/attempts/{source['run_attempt']}/jobs?per_page=100&page=1"] = {
-            "total_count": 8, "jobs": self.jobs}
+            "total_count": len(self.jobs) + 1, "jobs": self.jobs}
         self.needs = needs
         needs[gate.LEGAL_JOB] = {"result": "success", "outputs": {
             "support_artifact_id": "501", "full_release_artifact_id": "502"}}

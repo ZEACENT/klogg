@@ -68,9 +68,10 @@ namespace {
 class IndexedReadSnapshot final : public SearchableLogData::ReadSnapshot {
   public:
     IndexedReadSnapshot( IndexedContentSnapshot::Ptr content, QTextCodec* codec,
-                         const QString& prefilter, AnsiProcessingMode mode )
-        : content_( std::move( content ) ), codec_( codec ),
-          prefilter_( prefilter, QRegularExpression::CaseInsensitiveOption ), mode_( mode )
+                         klogg::LineInterpretationPolicy policy )
+        : content_( std::move( content ) )
+        , codec_( codec )
+        , policy_( std::move( policy ) )
     {}
 
     LinesCount lineCount() const override { return content_->lineCount(); }
@@ -83,15 +84,15 @@ class IndexedReadSnapshot final : public SearchableLogData::ReadSnapshot {
     std::optional<CacheKey> cacheKey() const override
     {
         return CacheKey{ klogg::LogRowId::Origin::IndexedFile, content_->incarnation(),
-                         content_->version(), codec_.codec()->name(), prefilter_, mode_ };
+                         content_->version(), codec_.codec()->name(), policy_.prefilterPattern,
+                         policy_.ansiMode };
     }
     bool isAppendOf( const ReadSnapshot& previous ) const override
     {
         const auto* old = dynamic_cast<const IndexedReadSnapshot*>( &previous );
         return old && content_->incarnation() == old->content_->incarnation()
                && byteSize() >= old->byteSize() && lineCount() >= old->lineCount()
-               && codec_.mibEnum() == old->codec_.mibEnum()
-               && prefilter_ == old->prefilter_ && mode_ == old->mode_;
+               && codec_.mibEnum() == old->codec_.mibEnum() && policy_ == old->policy_;
     }
 
     klogg::SnapshotRow row( LineNumber index ) const override
@@ -118,8 +119,7 @@ class IndexedReadSnapshot final : public SearchableLogData::ReadSnapshot {
             return lines;
         }
         lines.textDecoder = codec_.makeDecoder();
-        lines.prefilterPattern = prefilter_;
-        lines.ansiProcessingMode = mode_;
+        lines.setInterpretationPolicy( policy_ );
         const auto firstByte = first == 0_lnum ? 0 : content_->lineEnd( first - 1_lcount ).get();
         const auto ends = content_->lineEnds( first, count );
         const bool syntheticEnd = ends.back().get() > byteSize();
@@ -145,17 +145,22 @@ class IndexedReadSnapshot final : public SearchableLogData::ReadSnapshot {
   private:
     IndexedContentSnapshot::Ptr content_;
     TextCodecHolder codec_;
-    QRegularExpression prefilter_;
-    AnsiProcessingMode mode_;
+    klogg::LineInterpretationPolicy policy_;
 };
 } // namespace
 
 SearchableLogData::ReadSnapshot::Ptr LogData::searchableSnapshot() const
 {
     auto content = indexedContentSnapshot();
-    return content ? std::make_shared<IndexedReadSnapshot>( std::move( content ), codec_.codec(),
-                                                          prefilterPattern_, ansiProcessingMode_ )
-                   : nullptr;
+    if ( !content ) {
+        return nullptr;
+    }
+    const QRegularExpression prefilter( prefilterPattern_, QRegularExpression::CaseInsensitiveOption );
+    return std::make_shared<IndexedReadSnapshot>(
+        std::move( content ), codec_.codec(),
+        klogg::LineInterpretationPolicy{
+            ansiProcessingMode_, prefilter,
+            klogg::LineInterpretationPolicy::TrailingCrPolicy::StripFramingCr } );
 }
 
 klogg::LogSnapshot::Ptr LogData::createReadSnapshot( klogg::SnapshotScope ) const
@@ -310,6 +315,28 @@ void LogData::setAnsiProcessingMode( AnsiProcessingMode mode )
         ansiProcessingMode_ = mode;
     }
     notifyInterpretationChanged();
+}
+
+void LogData::setInterpretationPolicy( const klogg::LineInterpretationPolicy& policy )
+{
+    {
+        IndexingData::MutateAccessor scopedAccessor{ indexing_data_.get() };
+        const auto nextPrefilter = policy.prefilterPattern.pattern();
+        if ( ansiProcessingMode_ == policy.ansiMode && prefilterPattern_ == nextPrefilter ) {
+            return;
+        }
+        ansiProcessingMode_ = policy.ansiMode;
+        prefilterPattern_ = nextPrefilter;
+    }
+    notifyInterpretationChanged();
+}
+
+klogg::LineInterpretationPolicy LogData::interpretationPolicy() const
+{
+    IndexingData::ConstAccessor scopedAccessor{ indexing_data_.get() };
+    return { ansiProcessingMode_,
+             QRegularExpression( prefilterPattern_, QRegularExpression::CaseInsensitiveOption ),
+             klogg::LineInterpretationPolicy::TrailingCrPolicy::StripFramingCr };
 }
 
 void LogData::attachFile( const QString& fileName )

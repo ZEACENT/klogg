@@ -2632,8 +2632,6 @@ void MainWindow::handleLoadingFinished( LoadingStatus status )
             closeTab( mainTabWidget_.indexOf( failingCrawler ), ActionInitiator::App );
         }
     }
-
-    // mainTabWidget_.setEnabled( true );
 }
 
 void MainWindow::handleFilteredViewChanged()
@@ -3174,10 +3172,8 @@ void MainWindow::loadFileNonInteractive( const QString& file_name )
 
     loadFile( file_name );
 
-    // Try to get the window to the front
-    // This is a bit of a hack but has been tested on:
-    // Qt 5.3 / Gnome / Linux
-    // Qt 5.11 / Win10
+    // Raise and activate the window across platforms (X11/WM focus-stealing
+    // prevention requires briefly toggling WindowStaysOnTopHint on non-Windows).
 #ifdef Q_OS_WIN
     const auto isMaximized = isMaximized_;
 
@@ -3635,13 +3631,7 @@ bool MainWindow::loadFile( const QString& fileName, bool followFile )
                 crawler_widget->setViewContext( previousViewContext );
             }
 
-            // We disable the tab widget to avoid having someone switch
-            // tab during loading. (maybe FIXME)
-            // mainTabWidget_.setEnabled( false );
-
             int index = mainTabWidget_.addCrawler( crawler_widget, fileName, {}, fileName );
-            // Setting the new tab, the user will see a blank page for the duration
-            // of the loading, with no way to switch to another tab
             mainTabWidget_.setCurrentIndex( index );
 
             addRecentFile( fileName );
@@ -4538,13 +4528,6 @@ void MainWindow::scheduleSessionPersistence()
 // Read settings from permanent storage
 void MainWindow::readSettings()
 {
-    // Get and restore the session
-    // auto& session = SessionInfo::getSynced();
-    /*
-     * FIXME: should be in the session
-    crawlerWidget->restoreState( session.crawlerState() );
-    */
-
     // History of recent files
     RecentFiles::getSynced();
     updateRecentFileActions();

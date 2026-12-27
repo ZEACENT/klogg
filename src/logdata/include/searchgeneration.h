@@ -29,7 +29,7 @@ namespace klogg {
 // generation. Used as the staleness gate for CrawlerWidget's independent
 // result-presentation and progress/status consumers after the
 // disconnect/reconnect-around-replaceCurrentSearch hack was retired
-// (see TASK-001 in README.md backlog and docs/PORTABILITY.md).
+// (see TASK-001 in docs/BACKLOG.md and docs/PORTABILITY.md).
 //
 // Both ordering directions are considered stale -- a newer generation arriving
 // at a receiver that hasn't observed the corresponding runSearch() yet is just

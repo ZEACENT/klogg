@@ -25,6 +25,8 @@
 
 #include "configuration.h"
 #include "containers.h"
+#include "cpu_info.h"
+#include "hsregularexpression.h"
 #include "matchercache.h"
 #include "regularexpression.h"
 #include "test_utils.h"
@@ -787,3 +789,191 @@ TEST_CASE( "User-reported lookbehind scenario", "[patternmatcher][lookaround]" )
         REQUIRE( matcher->hasMatch( std::string_view{ logLine } ) );
     }
 }
+
+TEST_CASE( "CPU instruction flags cover x86 AVX512/VBMI and ARM NEON without overlap",
+           "[vs-01][cpu-info]" )
+{
+    const auto allFlags = { CpuInstructions::SSE2,      CpuInstructions::SSE3,
+                            CpuInstructions::SSSE3,     CpuInstructions::SSE41,
+                            CpuInstructions::POPCNT,    CpuInstructions::AVX,
+                            CpuInstructions::AVX2,      CpuInstructions::AVX512F,
+                            CpuInstructions::AVX512VBMI, CpuInstructions::NEON };
+    unsigned combined = 0;
+    for ( const auto flag : allFlags ) {
+        const auto bits = static_cast<unsigned>( flag );
+        CHECK( bits != 0u );
+        CHECK( ( combined & bits ) == 0u );
+        combined |= bits;
+    }
+
+    const auto required = requiredVectorscanCpuInstructions();
+    CHECK( static_cast<unsigned>( required ) != 0u );
+    CHECK( hasRequiredInstructions( supportedCpuInstructions(), required ) );
+}
+
+#ifdef KLOGG_HAS_VECTORSCAN
+TEST_CASE( "Vectorscan hs_scan failures are recorded and recover via Qt fallback",
+           "[vs-01][hs-scan-error]" )
+{
+    const RegularExpressionPattern pattern( QStringLiteral( "ERR_[0-9]+" ), true, false, false,
+                                            false );
+    const klogg::vector<RegularExpressionPattern> singlePatterns{ pattern };
+    const klogg::vector<RegularExpressionPattern> multiPatterns{
+        pattern, RegularExpressionPattern( QStringLiteral( "WARN_[A-Z]+" ), true, false, false,
+                                           false )
+    };
+
+    hs_database_t* rawSingleDb = nullptr;
+    hs_compile_error_t* compileErr = nullptr;
+    REQUIRE( hs_compile( "ERR_[0-9]+", HS_FLAG_UTF8 | HS_FLAG_UCP | HS_FLAG_SINGLEMATCH,
+                         HS_MODE_BLOCK, nullptr, &rawSingleDb, &compileErr )
+             == HS_SUCCESS );
+    HsDatabase singleDb( rawSingleDb, hs_free_database );
+
+    hs_database_t* rawMultiDb = nullptr;
+    const char* rawExprs[] = { "ERR_[0-9]+", "WARN_[A-Z]+" };
+    const unsigned rawFlags[] = { HS_FLAG_UTF8 | HS_FLAG_UCP | HS_FLAG_SINGLEMATCH,
+                                  HS_FLAG_UTF8 | HS_FLAG_UCP | HS_FLAG_SINGLEMATCH };
+    const unsigned rawIds[] = { 0u, 1u };
+    REQUIRE( hs_compile_multi( rawExprs, rawFlags, rawIds, 2, HS_MODE_BLOCK, nullptr, &rawMultiDb,
+                               &compileErr )
+             == HS_SUCCESS );
+    HsDatabase multiDb( rawMultiDb, hs_free_database );
+
+    SECTION( "HsSingleMatcher records hs_scan failure and falls back to Qt" )
+    {
+        HsRegularExpression::resetScanErrorDiagnosticsForTest();
+        HsSingleMatcher broken( singleDb, HsScratch{}, singlePatterns );
+        const auto hit = broken.match( "prefix ERR_42 suffix" );
+        REQUIRE( hit.size() == 1 );
+        CHECK( hit[ 0 ] != 0 );
+        CHECK( HsRegularExpression::scanErrorCount() >= 1 );
+        CHECK( HsRegularExpression::lastScanError() == HS_INVALID );
+
+        const auto miss = broken.match( "prefix OK suffix" );
+        REQUIRE( miss.size() == 1 );
+        CHECK( miss[ 0 ] == 0 );
+    }
+
+    SECTION( "HsMultiMatcher records hs_scan failure and falls back to Qt" )
+    {
+        HsRegularExpression::resetScanErrorDiagnosticsForTest();
+        HsMultiMatcher broken( multiDb, HsScratch{}, multiPatterns );
+        const auto hit = broken.match( "WARN_IO and ERR_7" );
+        REQUIRE( hit.size() == 2 );
+        CHECK( hit[ 0 ] != 0 );
+        CHECK( hit[ 1 ] != 0 );
+        CHECK( HsRegularExpression::scanErrorCount() >= 1 );
+        CHECK( HsRegularExpression::lastScanError() == HS_INVALID );
+    }
+
+    SECTION( "HsBufferScanner records hs_scan failure and falls back to Qt on scan and scanMulti" )
+    {
+        const std::string buf = "ok line\nERR_99 line\nWARN_DISK line\n";
+        const klogg::vector<qint64> ends{ 8, 20, 35 };
+
+        HsRegularExpression::resetScanErrorDiagnosticsForTest();
+        HsBufferScanner brokenSingle( singleDb, HsScratch{}, singlePatterns );
+        klogg::vector<uint64_t> matchedLines;
+        brokenSingle.scan( buf.data(), static_cast<unsigned int>( buf.size() ), ends,
+                           matchedLines );
+        REQUIRE( matchedLines.size() == 1 );
+        CHECK( matchedLines[ 0 ] == 1u );
+        CHECK( HsRegularExpression::scanErrorCount() >= 1 );
+        CHECK( HsRegularExpression::lastScanError() == HS_INVALID );
+
+        HsRegularExpression::resetScanErrorDiagnosticsForTest();
+        HsBufferScanner brokenMulti( multiDb, HsScratch{}, multiPatterns );
+        std::vector<MatchedPatterns> perLine( ends.size(), MatchedPatterns( 2, 0 ) );
+        brokenMulti.scanMulti( buf.data(), static_cast<unsigned int>( buf.size() ), ends,
+                               perLine );
+        CHECK( perLine[ 0 ][ 0 ] == 0 );
+        CHECK( perLine[ 0 ][ 1 ] == 0 );
+        CHECK( perLine[ 1 ][ 0 ] != 0 );
+        CHECK( perLine[ 1 ][ 1 ] == 0 );
+        CHECK( perLine[ 2 ][ 0 ] == 0 );
+        CHECK( perLine[ 2 ][ 1 ] != 0 );
+        CHECK( HsRegularExpression::scanErrorCount() >= 1 );
+        CHECK( HsRegularExpression::lastScanError() == HS_INVALID );
+    }
+}
+
+TEST_CASE( "Three-way differential parity: Qt per-line vs Vectorscan per-line vs Vectorscan block",
+           "[vs-01][differential]" )
+{
+    const std::vector<std::string> lines{
+        "",
+        "ERROR start",
+        "plain caf\xC3\xA9 line",
+        "CAF\xC3\x89 uppercase",
+        "word boundary ERROR here",
+        "subERRORword",
+        "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 123",
+        "\xE4\xB8\xAD\xE6\x96\x87 ERROR tail",
+        "   ",
+        "end-without-lf",
+    };
+
+    struct DiffCase {
+        QString pattern;
+        bool caseSensitive;
+    };
+    const std::vector<DiffCase> cases{
+        { QStringLiteral( "ERROR" ), true },
+        { QStringLiteral( "^$" ), true },
+        { QStringLiteral( "^" ), true },
+        { QStringLiteral( "\\bERROR\\b" ), true },
+        { QStringLiteral( "caf\xC3\xA9" ), false },
+        { QStringLiteral( "\\p{L}+\\s+123" ), true },
+        { QStringLiteral( "end-without-lf$" ), true },
+    };
+
+    for ( const auto& diffCase : cases ) {
+        INFO( diffCase.pattern.toStdString() );
+        const RegularExpressionPattern spec( diffCase.pattern, diffCase.caseSensitive, false, false,
+                                             false );
+        const DefaultRegularExpressionMatcher qtOracle( { spec } );
+        const HsRegularExpression hsExpr( spec );
+        REQUIRE( hsExpr.isValid() );
+        const auto hsPerLine = hsExpr.createMatcher();
+        const auto hsBlock = hsExpr.createBufferScanner();
+
+        std::vector<uint64_t> expectedLines;
+        std::vector<uint64_t> hsPerLineMatched;
+        for ( size_t row = 0; row < lines.size(); ++row ) {
+            const auto qtHit = qtOracle.match( lines[ row ] )[ 0 ] != 0;
+            const auto hsHit
+                = std::visit( [ & ]( const auto& m ) { return m.match( lines[ row ] )[ 0 ] != 0; },
+                              hsPerLine );
+            if ( qtHit ) expectedLines.push_back( static_cast<uint64_t>( row ) );
+            if ( hsHit ) hsPerLineMatched.push_back( static_cast<uint64_t>( row ) );
+        }
+        CHECK( hsPerLineMatched == expectedLines );
+
+        if ( hsBlock ) {
+            for ( const size_t chunkLines : { size_t{ 1 }, size_t{ 2 }, size_t{ 3 }, size_t{ 5 },
+                                              lines.size() } ) {
+                std::vector<uint64_t> blockMatched;
+                for ( size_t base = 0; base < lines.size(); base += chunkLines ) {
+                    const size_t endRow = std::min( base + chunkLines, lines.size() );
+                    std::string chunk;
+                    klogg::vector<qint64> ends;
+                    for ( size_t row = base; row < endRow; ++row ) {
+                        chunk.append( lines[ row ] );
+                        const bool emitLf = ( row + 1 < lines.size() );
+                        if ( emitLf ) chunk.push_back( '\n' );
+                        ends.push_back( static_cast<qint64>( chunk.size() ) );
+                    }
+                    klogg::vector<uint64_t> localMatches;
+                    hsBlock->scan( chunk.data(), static_cast<unsigned int>( chunk.size() ), ends,
+                                   localMatches );
+                    for ( const auto localIdx : localMatches ) {
+                        blockMatched.push_back( static_cast<uint64_t>( base ) + localIdx );
+                    }
+                }
+                CHECK( blockMatched == expectedLines );
+            }
+        }
+    }
+}
+#endif

@@ -173,8 +173,9 @@ QStringList ScannedFileContent::spillFileNamesForTesting() const
     return names;
 }
 
-QString ScannedFileContent::readRecord( qint64 offset, qint64 length,
-                                       const QByteArray& displayCodec ) const
+SearchableLogData::RawLines ScannedFileContent::makeRecordRawLines(
+    qint64 offset, qint64 length, const QByteArray& displayCodec,
+    const klogg::LineInterpretationPolicy& policy ) const
 {
     const auto bytes = readBytes( offset, length );
     bool hasSeparator = false;
@@ -195,8 +196,29 @@ QString ScannedFileContent::readRecord( qint64 offset, qint64 length,
     raw.buffer.assign( bytes.constData(), bytes.constData() + contentSize );
     raw.endOfLines.push_back( static_cast<qint64>( contentSize ) + decoderParams.lineFeedWidth );
     raw.textDecoder = { std::make_unique<QTextDecoder>( codec ), decoderParams };
+    raw.setInterpretationPolicy( policy );
+    return raw;
+}
+
+QString ScannedFileContent::readRecord( qint64 offset, qint64 length,
+                                        const QByteArray& displayCodec,
+                                        const klogg::LineInterpretationPolicy& policy ) const
+{
+    const auto raw = makeRecordRawLines( offset, length, displayCodec, policy );
     auto decoded = raw.decodeLinesStrict();
     return std::move( decoded.front() );
+}
+
+klogg::vector<AnsiColorSpan> ScannedFileContent::readRecordAnsiColors(
+    qint64 offset, qint64 length, const QByteArray& displayCodec,
+    const klogg::LineInterpretationPolicy& policy ) const
+{
+    if ( policy.ansiMode != AnsiProcessingMode::Render ) {
+        return {};
+    }
+    const auto raw = makeRecordRawLines( offset, length, displayCodec, policy );
+    auto colors = raw.decodeLineAnsiColors();
+    return colors.empty() ? klogg::vector<AnsiColorSpan>{} : std::move( colors.front() );
 }
 
 std::pair<qint64, qint64> ScannedFileContent::lineByteRange( LineNumber line ) const
@@ -209,6 +231,9 @@ std::pair<qint64, qint64> ScannedFileContent::lineByteRange( LineNumber line ) c
     const qint64 length = first ? BoundaryWidth : 2 * BoundaryWidth;
     const auto encoded = readSpans( rowEnds_, rowSpans_, rowBytes( lineCount_.get() ),
                                     offset, length, bytesRead_ );
+    if ( encoded.size() != length ) {
+        throw SnapshotError( "Folder retained row boundaries are truncated" );
+    }
     std::array<qint64, 2> ends{};
     std::memcpy( ends.data(), encoded.constData(), static_cast<size_t>( length ) );
     const auto start = first ? 0 : ends[ 0 ];
@@ -224,10 +249,22 @@ uint64_t ScannedFileContent::sourceBytesForLine( LineNumber line ) const
     return static_cast<uint64_t>( lineByteRange( line ).second );
 }
 
-QString ScannedFileContent::readLine( LineNumber line, const QByteArray& displayCodec ) const
+QString ScannedFileContent::readLine( LineNumber line, const QByteArray& displayCodec,
+                                      const klogg::LineInterpretationPolicy& policy ) const
 {
     const auto range = lineByteRange( line );
-    return readRecord( range.first, range.second, displayCodec );
+    return readRecord( range.first, range.second, displayCodec, policy );
+}
+
+klogg::vector<AnsiColorSpan> ScannedFileContent::readLineAnsiColors(
+    LineNumber line, const QByteArray& displayCodec,
+    const klogg::LineInterpretationPolicy& policy ) const
+{
+    if ( policy.ansiMode != AnsiProcessingMode::Render ) {
+        return {};
+    }
+    const auto range = lineByteRange( line );
+    return readRecordAnsiColors( range.first, range.second, displayCodec, policy );
 }
 
 } // namespace klogg::folder

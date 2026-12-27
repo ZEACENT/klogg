@@ -25,8 +25,10 @@
 #include "encodingdetector.h"
 #include "foldersearchengine.h"
 #include "foldersearchtypes.h"
+#include "logdata.h"
 #include "regularexpression.h"
 #include "regularexpressionpattern.h"
+#include "singlefilesearch.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
@@ -1445,9 +1447,12 @@ TEST_CASE( "Folder snapshot retains consumed streaming bytes rather than reopeni
         }
         return false;
     };
-    // Context disables speculative readAll; the first stop callback runs after
+    // Explicitly exercise the streaming path: the first stop callback runs after
     // matching a line in the raw block that must already have been retained.
-    const auto group = FolderSearchEngine::scanFile( path, *matcher, 1024, stop, { 1, 1 } );
+    FolderSearchEngine::ScanSettings streamingSettings = FolderSearchEngine::ScanSettings::capture();
+    streamingSettings.search.useBlockScan = false;
+    const auto group = FolderSearchEngine::scanFileWithSettings(
+        path, *matcher, streamingSettings, 1024, stop, { 1, 1 } );
     REQUIRE( rewritten );
     REQUIRE( group.content );
     REQUIRE( group.content->readBytes( 0, original.size() ) == original );
@@ -1635,6 +1640,280 @@ TEST_CASE( "Folder retained row locator crosses scanner boundary batches",
         for ( const auto row : { size_t{ 0 }, batch - 1, batch, 2 * batch, totalRows - 1 } ) {
             REQUIRE( group.content->readLine( LineNumber( row ), "UTF-8" )
                      == QString::number( static_cast<qulonglong>( row ) ) );
+        }
+    }
+}
+
+TEST_CASE( "klogg::search::matchRawLines matches block-scan and per-line modes identically",
+           "[folder][single-file-parity]" )
+{
+    const QByteArray payload = QByteArrayLiteral( "alpha\r\n\x1b[31mERROR\x1b[0m\r\nfoo\x1b[32m bar\x1b[0m\n" );
+    auto* utf8Codec = QTextCodec::codecForName( "UTF-8" );
+    REQUIRE( utf8Codec != nullptr );
+    const EncodingParameters utf8Params( utf8Codec );
+    klogg::LineInterpretationPolicy renderPolicy;
+    renderPolicy.ansiMode = AnsiProcessingMode::Render;
+    klogg::LineInterpretationPolicy stripPolicy;
+    stripPolicy.ansiMode = AnsiProcessingMode::Strip;
+    klogg::LineInterpretationPolicy prefilterPolicy;
+    prefilterPolicy.prefilterPattern
+        = QRegularExpression( QStringLiteral( "^\\[\\d+\\]\\s*" ),
+                              QRegularExpression::CaseInsensitiveOption );
+    CHECK( klogg::search::canBorrowNormalizedUtf8( "plain utf8 line\n", utf8Params,
+                                                   renderPolicy ) );
+    CHECK( klogg::search::canBorrowNormalizedUtf8( "plain utf8 line\n", utf8Params,
+                                                   stripPolicy ) );
+    CHECK_FALSE( klogg::search::canBorrowNormalizedUtf8( "\x1b[31mred\x1b[0m\n", utf8Params,
+                                                         renderPolicy ) );
+    CHECK_FALSE( klogg::search::canBorrowNormalizedUtf8( "\x1b[31mred\x1b[0m\n", utf8Params,
+                                                         stripPolicy ) );
+    CHECK_FALSE( klogg::search::canBorrowNormalizedUtf8( "[12] plain\n", utf8Params,
+                                                         prefilterPolicy ) );
+
+    for ( const auto ansiMode : { AnsiProcessingMode::Plain, AnsiProcessingMode::Strip,
+                                  AnsiProcessingMode::Render } ) {
+        for ( const auto& patternStr : { QStringLiteral( "^ERROR" ), QStringLiteral( "foo bar" ) } ) {
+            CAPTURE( static_cast<int>( ansiMode ), patternStr.toStdString() );
+            SearchableLogData::RawLines raw;
+            raw.startLine = 0_lnum;
+            raw.buffer.assign( payload.constData(), payload.constData() + payload.size() );
+            raw.endOfLines = { 7, 23, payload.size() };
+            raw.textDecoder = { std::make_unique<QTextDecoder>( utf8Codec ),
+                                EncodingParameters( utf8Codec ) };
+            raw.ansiProcessingMode = ansiMode;
+
+            RegularExpression expression{ RegularExpressionPattern{ patternStr } };
+            auto matcher = expression.createMatcher();
+
+            std::vector<std::pair<uint64_t, LineLength>> blockMatches;
+            std::vector<std::pair<uint64_t, LineLength>> lineMatches;
+            klogg::search::matchRawLines(
+                *matcher, raw, true,
+                [ & ]( uint64_t idx, LineLength len ) { blockMatches.emplace_back( idx, len ); } );
+            klogg::search::matchRawLines(
+                *matcher, raw, false,
+                [ & ]( uint64_t idx, LineLength len ) { lineMatches.emplace_back( idx, len ); } );
+
+            REQUIRE( blockMatches == lineMatches );
+            const bool expectMatch = ( ansiMode != AnsiProcessingMode::Plain );
+            REQUIRE( blockMatches.size() == ( expectMatch ? 1u : 0u ) );
+        }
+    }
+}
+
+TEST_CASE( "FolderSearchEngine inherits single-file ANSI processing in fast and streaming paths",
+           "[folder][single-file-parity][ansi]" )
+{
+    ScopedFastPathConfig restore;
+    const bool prevRender = Configuration::get().renderAnsiColorSequences();
+    const bool prevHide = Configuration::get().hideAnsiColorSequences();
+    struct RestoreAnsi {
+        bool render;
+        bool hide;
+        ~RestoreAnsi()
+        {
+            Configuration::get().setRenderAnsiColorSequences( render );
+            Configuration::get().setHideAnsiColorSequences( hide );
+        }
+    } restoreAnsi{ prevRender, prevHide };
+
+    QTemporaryDir dir;
+    REQUIRE( dir.isValid() );
+    const QByteArray content = QByteArrayLiteral(
+        "prefix\n\x1b[31mERROR\x1b[0m\n\x1b[32mfoo\x1b[0m bar\nsuffix\n" );
+    const auto path = writeFile( dir, "ansi.log", content );
+
+    for ( const auto ansiMode : { AnsiProcessingMode::Plain, AnsiProcessingMode::Strip,
+                                  AnsiProcessingMode::Render } ) {
+        for ( const bool blockScan : { true, false } ) {
+            for ( const auto contextAfter : { 0, 1 } ) {
+                CAPTURE( static_cast<int>( ansiMode ), blockScan, contextAfter );
+                FolderSearchEngine::ScanSettings settings;
+                settings.search.useBlockScan = blockScan;
+                settings.search.backend = RegexpEngine::QRegularExpression;
+                settings.search.interpretation.ansiMode = ansiMode;
+                settings.defaultEncodingMib = 106;
+
+                RegularExpression exprError{ RegularExpressionPattern{ QStringLiteral( "^ERROR" ) } };
+                auto matcherError = exprError.createMatcher();
+                const auto groupError = FolderSearchEngine::scanFileWithSettings(
+                    path, *matcherError, settings, FolderSearchEngine::DefaultBlockSize, {},
+                    klogg::folder::ContextOptions{ 0, contextAfter } );
+
+                RegularExpression exprFoo{ RegularExpressionPattern{ QStringLiteral( "foo bar" ) } };
+                auto matcherFoo = exprFoo.createMatcher();
+                const auto groupFoo = FolderSearchEngine::scanFileWithSettings(
+                    path, *matcherFoo, settings, FolderSearchEngine::DefaultBlockSize, {},
+                    klogg::folder::ContextOptions{ 0, contextAfter } );
+
+                if ( ansiMode == AnsiProcessingMode::Plain ) {
+                    CHECK( groupError.matches.empty() );
+                    CHECK( groupFoo.matches.empty() );
+                }
+                else {
+                    REQUIRE( !groupError.matches.empty() );
+                    CHECK( groupError.matches.front().localLine == 1_lnum );
+                    CHECK( groupError.matches.front().lineLength == 5_length );
+                    if ( contextAfter == 1 ) {
+                        REQUIRE( groupError.matches.size() == 2u );
+                        CHECK( groupError.matches[ 1 ].role == klogg::folder::RecordRole::Context );
+                    }
+
+                    REQUIRE( !groupFoo.matches.empty() );
+                    CHECK( groupFoo.matches.front().localLine == 2_lnum );
+                    CHECK( groupFoo.matches.front().lineLength == 7_length );
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE( "klogg::search::scanSingleFile and FolderSearchEngine inherit ANSI and prefilter policy",
+           "[folder][single-file-parity][ansi][prefilter]" )
+{
+    QTemporaryDir dir;
+    REQUIRE( dir.isValid() );
+
+    const QByteArray payload = QByteArrayLiteral(
+        "[100] info\n[200] \x1b[31mERROR\x1b[0m boom\n[300] tail\n" );
+    const auto path = writeFile( dir, "prefilter.log", payload );
+
+    const QRegularExpression prefilter( QStringLiteral( "^\\[\\d+\\]\\s*" ),
+                                        QRegularExpression::CaseInsensitiveOption );
+
+    RegularExpression expr{ RegularExpressionPattern{ QStringLiteral( "^ERROR" ) } };
+    auto matcher = expr.createMatcher();
+
+    for ( const bool blockScan : { true, false } ) {
+        for ( const int contextBefore : { 0, 1 } ) {
+            CAPTURE( blockScan, contextBefore );
+
+            klogg::search::SingleFileScanOptions options;
+            options.search.useBlockScan = blockScan;
+            options.search.backend = RegexpEngine::QRegularExpression;
+            options.search.interpretation.ansiMode = AnsiProcessingMode::Render;
+            options.search.interpretation.prefilterPattern = prefilter;
+            options.defaultEncodingMib = 106;
+            options.context = { contextBefore, 0 };
+
+            std::vector<klogg::search::SingleFileMatchRecord> records;
+            klogg::search::SingleFileScanHooks hooks;
+            hooks.onMatch = [ &records ]( const klogg::search::SingleFileMatchRecord& rec ) {
+                records.push_back( rec );
+            };
+
+            const auto summary = klogg::search::scanSingleFile( path, *matcher, options, hooks );
+            CHECK_FALSE( summary.unreadable );
+            CHECK_FALSE( summary.skippedBinary );
+            CHECK_FALSE( summary.readError );
+            CHECK( summary.totalLines == 3_lcount );
+            REQUIRE( records.size() == static_cast<size_t>( contextBefore + 1 ) );
+            CHECK( records.back().localLine == 1_lnum );
+            CHECK( records.back().lineLength == 10_length ); // "ERROR boom"
+
+            FolderSearchEngine::ScanSettings folderSettings;
+            folderSettings.search = options.search;
+            folderSettings.defaultEncodingMib = 106;
+            const auto group = FolderSearchEngine::scanFileWithSettings(
+                path, *matcher, folderSettings, FolderSearchEngine::DefaultBlockSize, {},
+                klogg::folder::ContextOptions{ contextBefore, 0 } );
+            REQUIRE( group.matches.size() == records.size() );
+            CHECK( group.matches.back().localLine == 1_lnum );
+            CHECK( group.matches.back().lineLength == 10_length );
+        }
+    }
+
+    // Binary sample short-circuits cleanly.
+    const auto binaryPath = writeFile( dir, "bin.dat", QByteArrayLiteral( "abc\0def\n" ) );
+    klogg::search::SingleFileScanOptions binOptions;
+    binOptions.defaultEncodingMib = 106;
+    const auto binSummary = klogg::search::scanSingleFile( binaryPath, *matcher, binOptions, {} );
+    CHECK( binSummary.skippedBinary );
+}
+
+TEST_CASE( "klogg::search::resolveContextOptions and expandContextRanges align single-file and folder context",
+           "[folder][single-file-parity][context]" )
+{
+    using klogg::search::ContextLinesMode;
+    using klogg::search::ContextOptions;
+    using klogg::search::expandContextRanges;
+    using klogg::search::resolveContextOptions;
+
+    CHECK( resolveContextOptions( ContextLinesMode::None, 5 ) == ContextOptions{ 0, 0 } );
+    CHECK( resolveContextOptions( ContextLinesMode::Before, 3 ) == ContextOptions{ 3, 0 } );
+    CHECK( resolveContextOptions( ContextLinesMode::After, 4 ) == ContextOptions{ 0, 4 } );
+    CHECK( resolveContextOptions( ContextLinesMode::Around, 2 ) == ContextOptions{ 2, 2 } );
+    CHECK( resolveContextOptions( ContextLinesMode::Around, -7 ) == ContextOptions{ 0, 0 } );
+    CHECK( resolveContextOptions( 99, 5 ) == ContextOptions{ 0, 0 } );
+
+    // Overlapping + boundary clamping + out-of-bounds seed ignored.
+    const std::vector<uint64_t> seeds = { 0, 2, 7, 15 };
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    expandContextRanges( seeds, ContextOptions{ 1, 2 }, 8,
+                         [ &ranges ]( uint64_t start, uint64_t end ) {
+                             ranges.emplace_back( start, end );
+                         } );
+    REQUIRE( ranges.size() == 2u );
+    CHECK( ranges[ 0 ] == std::pair<uint64_t, uint64_t>{ 0, 5 } );
+    CHECK( ranges[ 1 ] == std::pair<uint64_t, uint64_t>{ 6, 8 } );
+}
+
+TEST_CASE( "scanSingleFile fast path and streaming path match with overlapping context and ANSI policy",
+           "[folder][single-file-parity][context][ansi]" )
+{
+    QTemporaryDir dir;
+    REQUIRE( dir.isValid() );
+
+    const QByteArray payload = QByteArrayLiteral(
+        "line0\n"
+        "\x1b[31mHIT\x1b[0m one\n"
+        "line2\n"
+        "HIT two\n"
+        "line4\n"
+        "line5\n"
+        "HIT last" );
+    const auto path = writeFile( dir, "context_parity.log", payload );
+
+    RegularExpression expr{ RegularExpressionPattern{ QStringLiteral( "^HIT" ) } };
+    auto matcher = expr.createMatcher();
+
+    for ( const auto ansiMode : { AnsiProcessingMode::Plain, AnsiProcessingMode::Render } ) {
+        for ( const auto context : { klogg::search::ContextOptions{ 1, 0 },
+                                     klogg::search::ContextOptions{ 0, 2 },
+                                     klogg::search::ContextOptions{ 1, 1 },
+                                     klogg::search::ContextOptions{ -2, 1 } } ) {
+            CAPTURE( static_cast<int>( ansiMode ), context.before, context.after );
+
+            auto runScan = [ & ]( bool useBlockScan ) {
+                klogg::search::SingleFileScanOptions options;
+                options.search.useBlockScan = useBlockScan;
+                options.search.interpretation.ansiMode = ansiMode;
+                options.defaultEncodingMib = 106;
+                options.context = context;
+
+                std::vector<klogg::search::SingleFileMatchRecord> records;
+                klogg::search::SingleFileScanHooks hooks;
+                hooks.onMatch = [ &records ]( const klogg::search::SingleFileMatchRecord& rec ) {
+                    records.push_back( rec );
+                };
+                const auto summary = klogg::search::scanSingleFile( path, *matcher, options, hooks );
+                REQUIRE_FALSE( summary.unreadable );
+                REQUIRE_FALSE( summary.skippedBinary );
+                REQUIRE_FALSE( summary.readError );
+                REQUIRE( summary.totalLines == 7_lcount );
+                return records;
+            };
+
+            const auto fastRecords = runScan( true );
+            const auto streamingRecords = runScan( false );
+            REQUIRE( fastRecords.size() == streamingRecords.size() );
+            for ( size_t index = 0; index < fastRecords.size(); ++index ) {
+                CHECK( fastRecords[ index ].localLine == streamingRecords[ index ].localLine );
+                CHECK( fastRecords[ index ].lineStartByte == streamingRecords[ index ].lineStartByte );
+                CHECK( fastRecords[ index ].lineEndByte == streamingRecords[ index ].lineEndByte );
+                CHECK( fastRecords[ index ].lineLength == streamingRecords[ index ].lineLength );
+                CHECK( fastRecords[ index ].role == streamingRecords[ index ].role );
+            }
         }
     }
 }

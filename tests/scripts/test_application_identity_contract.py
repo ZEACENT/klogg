@@ -694,13 +694,13 @@ class ApplicationIdentityContractTest(unittest.TestCase):
             "source/author links, or known matching dependency forks",
         )
 
-    def test_funding_uses_canonical_github_sponsors_only(self):
+    def test_funding_uses_canonical_ko_fi_sponsor(self):
         funding_lines = [
             line.strip()
             for line in read(ROOT / ".github" / "FUNDING.yml").splitlines()
             if line.strip() and not line.lstrip().startswith("#")
         ]
-        self.assertEqual(funding_lines, [f"github: {CANONICAL_OWNER}"])
+        self.assertEqual(funding_lines, ["ko_fi: zeacent"])
 
         sidebar_after = read(
             ROOT

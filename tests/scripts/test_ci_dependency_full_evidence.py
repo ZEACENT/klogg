@@ -19,7 +19,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import ci_dependency_full_evidence as evidence
 from ci_dependency_core import ADB_RUNTIME, package_core
-from ci_dependency_pipeline import BUILDER_JOBS, compute_identities
+from ci_dependency_pipeline import BUILDER_JOBS, BUILDER_OUTPUTS, BUILDER_SLOTS, compute_identities
 import test_ios_native_release_contract as ios_contract
 
 
@@ -114,18 +114,27 @@ class FullEvidenceTest(unittest.TestCase):
                 cls.artifacts.append({"id": index + 100, "name": artifact_name,
                                       "expired": False, "workflow_run": {"id": 45, "head_sha": "a" * 40,
                                                                        "head_branch": "master"}})
-                steps = [{"name": "Attest exact full native tar provenance", "status": "completed", "conclusion": "success"}]
-                if row["component"] == "ios-native":
-                    steps.extend({"name": name, "status": "completed", "conclusion": "success"}
-                                 for name in (evidence.STEP_IOS_PREFLIGHT, evidence.STEP_IOS_HOST_PROBE))
-                job_name = (f"Source-built ADB helper {row['target']}" if row["component"] == "adb-helper"
-                            else f"iOS native stack {row['target']}")
-                cls.jobs.append({"id": index + 200, "run_id": 45, "run_attempt": 2,
-                                 "head_sha": "a" * 40, "name": job_name,
-                                 "status": "completed", "conclusion": "success",
-                                 "labels": [row["runner"]], "runner_name": "GitHub Actions 1", "steps": steps})
-                cls.needs[BUILDER_JOBS[target_id]] = {"result": "success", "outputs": {
-                    "full_artifact_id": str(index + 100)}}
+                step_names = ((evidence.STEP_IOS_ATTESTATION, evidence.STEP_IOS_PREFLIGHT,
+                               evidence.STEP_IOS_HOST_PROBE) if row["component"] == "ios-native"
+                              else (evidence.STEP_ATTESTATION,))
+                steps = [{"name": name, "status": "completed", "conclusion": "success"} for name in step_names]
+                job_name = evidence._job_names(cls.catalog["targets"])[target_id]
+                # Both macOS arm64 producers share one real Actions job.
+                shared = next((job for job in cls.jobs if job["name"] == job_name), None)
+                if shared is None:
+                    cls.jobs.append({"id": index + 200, "run_id": 45, "run_attempt": 2,
+                                     "head_sha": "a" * 40, "name": job_name,
+                                     "status": "completed", "conclusion": "success",
+                                     "labels": [row["runner"]], "runner_name": "GitHub Actions 1", "steps": steps})
+                else:
+                    shared["steps"].extend(steps)
+                prefix = BUILDER_SLOTS[target_id][1]
+                outputs = cls.needs.setdefault(BUILDER_JOBS[target_id], {"result": "success", "outputs": {}})["outputs"]
+                outputs[prefix + "full_artifact_id"] = str(index + 100)
+                if prefix:
+                    # A shared job must expose its complete namespaced output set.
+                    outputs.update({prefix + field: str(index + 300) for field in BUILDER_OUTPUTS
+                                    if field != "full_artifact_id"})
 
     def inputs(self):
         return dict(repo_root=ROOT, source=copy.deepcopy(self.source), run=copy.deepcopy(self.run_metadata),
@@ -649,7 +658,7 @@ class FullEvidenceTest(unittest.TestCase):
             elif field == "empty-bundle":
                 values["bundles"]["ios-arm64"] = b""
             else:
-                values["needs"]["BuildIosNativeArm64"]["outputs"].pop(field)
+                values["needs"]["BuildNativeMacArm64"]["outputs"].pop("ios_" + field)
             with self.subTest(field=field), self.assertRaises(evidence.FullEvidenceError):
                 self.run_gate(values)
 
@@ -658,7 +667,7 @@ class FullEvidenceTest(unittest.TestCase):
                         "attempt", "job-result", "step", "ref", "event", "repo", "needs"):
             values = self.inputs()
             if variant == "artifact-id":
-                values["needs"]["BuildIosNativeArm64"]["outputs"]["full_artifact_id"] = "999"
+                values["needs"]["BuildNativeMacArm64"]["outputs"]["ios_full_artifact_id"] = "999"
             elif variant == "artifact-name":
                 values["artifacts"][0]["name"] = "unreviewed"
             elif variant == "artifact-run":
@@ -680,15 +689,15 @@ class FullEvidenceTest(unittest.TestCase):
             elif variant == "repo":
                 values["run"]["repository"]["full_name"] = "fake/klogg"
             else:
-                values["needs"]["BuildIosNativeArm64"]["result"] = "failure"
+                values["needs"]["BuildNativeMacArm64"]["result"] = "failure"
             with self.subTest(variant=variant), self.assertRaises(evidence.FullEvidenceError):
                 self.run_gate(values)
 
     def test_runner_mapping_and_toolchain_report_fail_closed(self):
         values = self.inputs()
         values["workflow_text"] = values["workflow_text"].replace(
-            "  BuildIosNativeArm64:\n    needs:",
-            "  BuildIosNativeArm64:\n    runs-on: self-hosted\n    needs:", 1)
+            "  BuildNativeMacArm64:\n    needs:",
+            "  BuildNativeMacArm64:\n    runs-on: self-hosted\n    needs:", 1)
         with self.assertRaises(evidence.FullEvidenceError):
             self.run_gate(values)
         values = self.inputs()
@@ -696,12 +705,12 @@ class FullEvidenceTest(unittest.TestCase):
         with self.assertRaises(evidence.FullEvidenceError):
             self.run_gate(values)
         values = self.inputs()
-        ios_job = next(job for job in values["attempt_jobs"] if job["name"] == "iOS native stack arm64")
+        ios_job = next(job for job in values["attempt_jobs"] if job["name"] == evidence.BUILDER_JOB_NAMES["BuildNativeMacArm64"])
         next(step for step in ios_job["steps"] if step["name"] == evidence.STEP_IOS_PREFLIGHT)["conclusion"] = "failure"
         with self.assertRaises(evidence.FullEvidenceError):
             self.run_gate(values)
         values = self.inputs()
-        ios_job = next(job for job in values["attempt_jobs"] if job["name"] == "iOS native stack arm64")
+        ios_job = next(job for job in values["attempt_jobs"] if job["name"] == evidence.BUILDER_JOB_NAMES["BuildNativeMacArm64"])
         next(step for step in ios_job["steps"] if step["name"] == evidence.STEP_IOS_HOST_PROBE)["conclusion"] = "skipped"
         with self.assertRaises(evidence.FullEvidenceError):
             self.run_gate(values)
@@ -745,7 +754,7 @@ class FullEvidenceTest(unittest.TestCase):
 
     def test_commented_out_host_probe_cannot_spoof_successful_step(self):
         values = self.inputs()
-        marker = "      - name: Observe unreviewed iOS host tool inputs\n"
+        marker = "        name: Observe unreviewed iOS host tool inputs\n"
         before, separator, after = values["workflow_text"].partition(marker)
         self.assertTrue(separator)
         self.assertIn("          python3 scripts/ci_dependency_toolchain.py \\\n", after)

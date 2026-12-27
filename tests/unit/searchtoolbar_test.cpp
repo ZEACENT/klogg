@@ -1314,3 +1314,37 @@ TEST_CASE( "SearchToolbar custom search context actions use exact labels",
     REQUIRE( actionTexts.contains( QStringLiteral( "Edit Search History..." ) ) );
     REQUIRE( actionTexts.contains( QStringLiteral( "Clear Search History" ) ) );
 }
+
+TEST_CASE( "SearchToolbar validates patterns, applies defaults, and handles predefined filters",
+           "[searchtoolbar][single-file-parity]" )
+{
+    SearchToolbar toolbar( nullptr, nullptr );
+
+    // Pattern validation (valid plain text vs invalid regex).
+    toolbar.setUseRegexp( false );
+    toolbar.searchLineEdit()->setEditText( QStringLiteral( "[literal" ) );
+    const auto plainValidation = toolbar.validateCurrentPattern();
+    CHECK( plainValidation.isValid );
+    CHECK( plainValidation.pattern.isPlainText );
+
+    toolbar.setUseRegexp( true );
+    const auto invalidValidation = toolbar.validateCurrentPattern();
+    CHECK_FALSE( invalidValidation.isValid );
+    CHECK_FALSE( invalidValidation.errorString.isEmpty() );
+
+    // Predefined filter application updates regex toggle and escapes literal patterns.
+    toolbar.applyPredefinedFilters( { PredefinedFilter{ QStringLiteral( "Lit" ),
+                                                        QStringLiteral( "foo.bar" ), false } } );
+    CHECK_FALSE( toolbar.isUseRegexp() );
+    CHECK( toolbar.currentSearchText() == QStringLiteral( "foo.bar" ) );
+
+    toolbar.applyPredefinedFilters( { PredefinedFilter{ QStringLiteral( "Rx" ),
+                                                        QStringLiteral( "^ERR.*" ), true } } );
+    CHECK( toolbar.isUseRegexp() );
+    CHECK( toolbar.currentSearchText() == QStringLiteral( "^ERR.*" ) );
+
+    // Clear history is safe with null SavedSearches and empties the combo.
+    toolbar.clearSearchHistory();
+    CHECK( toolbar.currentSearchText().isEmpty() );
+    CHECK( toolbar.searchLineEdit()->count() == 0 );
+}

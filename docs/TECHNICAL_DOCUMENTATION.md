@@ -90,9 +90,9 @@ The following view hierarchy illustrates a file/live tab. Folder tabs use
    - FilteredView: Search results view
 
 2. **Data Layer** (`src/logdata/`)
-   - LogData: File indexing and line access
+   - LogData: File indexing, zero-spill file-backed snapshots, and line access
    - LogFilteredData: Search results management
-   - StreamingLogData / CaptureStore: Searchable live records and segment storage
+   - LiveStreamFileSink: Managed file-backed sink feeding live streams into `LogData`
    - FileHolder: Platform-specific file I/O
 
    Live source protocol adapters and managed infrastructure live in
@@ -117,14 +117,14 @@ historically named shared source controller. Legacy process-backed sessions
 restore read-only; process compatibility classes are not a generic arbitrary
 process capture product.
 
-Adapters feed `StreamingLogData` and its `CaptureStore`; views and search read
-that capture independently of optional saved output. The default store has a
-1 MiB segment target and 256 MiB resident payload budget. Bound output flushes
-at 1 MiB or 1,000 lines, plus a 1-second timer, not once per line.
-`LiveLogExportService` asynchronously stages a capture snapshot and concurrent
-tail, then publishes and binds future output. Rolling output and stopped
-session restore are supported; restoring an existing output binding appends
-rather than truncating or replaying the snapshot. See
+Adapters feed `LiveStreamFileSink`, which writes managed live-stream files
+indexed by the unified `LogData` pipeline; views and search read the indexed
+file-backed snapshot independently of optional saved output. Bound output
+flushes at 1 MiB or 1,000 lines, plus a 1-second timer, not once per line.
+`LiveLogExportService` asynchronously stages a snapshot and concurrent tail,
+then publishes and binds future output. Rolling output and stopped session
+restore are supported; restoring an existing output binding appends rather than
+truncating or replaying the snapshot. See
 [ADB Logcat Live Source Architecture](ADB_LOGCAT_ARCHITECTURE.md) for lifecycle,
 failure, and save semantics.
 
@@ -158,20 +158,16 @@ flowchart TB
     AdbDialog --> AdbSource
     AdbSource --> LiveTransport
     LiveTransport -->|bytesReceived| AdbSource
-    AdbSource --> StreamingLogData[StreamingLogData<br/>live append data]
+    AdbSource --> LiveSink[LiveStreamFileSink<br/>managed file-backed stream]
+    LiveSink --> LogData
 
     subgraph Data[Log data and indexing layer]
         LogData --> FileHolder[FileHolder<br/>portable file IO]
         LogData --> LogDataWorker[LogDataWorker<br/>background indexing]
-        LogDataWorker --> LineIndex[LinePositionArray<br/>line offsets]
+        LogDataWorker --> LineIndex[BoundedLinePositionStorage<br/>adaptive line index]
         LogDataWorker --> Encoding[EncodingDetector<br/>uchardet/simdutf]
-        StreamingLogData --> CaptureStore[CaptureStore<br/>memory segments + temp spill]
-        CaptureStore --> LiveSegments[Live segment metadata<br/>line offsets, lengths, partial line]
-        StreamingLogData --> RawCache[Recent raw append cache<br/>fast live search reads]
-        StreamingLogData --> AnsiCache[Recent ANSI display cache<br/>text + color spans]
-        StreamingLogData -->|fileChanged / loadingFinished| CW
+        LogData -->|fileChanged / loadingFinished| CW
         LogData --> Searchable[SearchableLogData]
-        StreamingLogData --> Searchable
     end
 
     Searchable --> FilteredData[LogFilteredData<br/>filtered AbstractLogData]
@@ -188,17 +184,14 @@ flowchart TB
         Regex --> QtRegex[QRegularExpression<br/>fallback engine]
         Regex --> VectorScan[HsRegularExpression<br/>Vectorscan engine]
         Operation --> BoolEval[BooleanEvaluator<br/>AND/OR/NOT filters]
-        Operation --> RawCache
-        Operation --> CaptureStore
-        Operation --> Matches[Roaring bitmaps<br/>match/mark line sets]
+        Operation --> Matches[Paged Roaring bitmaps<br/>match/mark line sets]
         SearchWorker --> Perf[SearchPerformanceCounters]
     end
 
     FilteredData --> FilterView
-    SearchWorker -->|searchProgressed queued signal| FilteredData
-    FilteredData -->|searchProgressed queued signal| CW
+    SearchWorker -->|searchResultsChanged / searchProgressed| FilteredData
+    FilteredData -->|searchResultsChanged / searchProgressed| CW
     UiRefresh --> MainView
-    AnsiCache --> MainView
     CW --> Overview
     Searchable --> MainView
 
@@ -227,7 +220,7 @@ flowchart TB
     end
 
     Bench -.-> LogData
-    Bench -.-> StreamingLogData
+    Bench -.-> LiveSink
     Bench -.-> FilteredData
     Tests -.-> UI
     Tests -.-> Data
@@ -235,7 +228,22 @@ flowchart TB
     Bench -.-> Docs
 ```
 
-The hot runtime path starts with `SearchableLogData` implementations (`LogData` for files and `StreamingLogData` for live sources), flows through `LogFilteredDataWorker`, and returns match bitmaps to both the filtered view and overview. Incremental visual publication has one common cadence: live append notifications, filtered-result publication, and folder-result pane presentation use a fixed-first-deadline 33 ms window (about 30 FPS). Search progress/status is independent and remains on a 100 ms window; terminal completion publishes the final result and then terminal status immediately, with no residual callback. `CrawlerWidget` separately coalesces live auto-refresh search requests while a tab is presentable, and `LogFilteredDataWorker` coalesces target end lines before dispatching update operations. Hidden, background-tab, and minimized views keep their data and search models authoritative but suspend expensive view publication; activation consumes all accumulated dirtiness in one latest-state catch-up. A visible but unfocused window remains presentable. ANSI render mode has a separate recent-line display cache in `StreamingLogData` so the main view can reuse stripped text and color spans across repeated paints. UI components own interaction state and presentation scheduling; data and search components own indexing, matching, and thread-side counters.
+The hot runtime path starts with `SearchableLogData` (`LogData`, serving both
+regular files and `LiveStreamFileSink`-backed live sources), flows through
+`LogFilteredDataWorker`, and returns match bitmaps to both the filtered view
+and overview. Incremental visual publication has one common cadence: live append
+notifications, filtered-result publication, and folder-result pane presentation
+use a fixed-first-deadline 33 ms window (about 30 FPS). Search progress/status
+is independent and remains on a 100 ms window; terminal completion publishes
+the final result and then terminal status immediately, with no residual
+callback. `CrawlerWidget` separately coalesces live auto-refresh search
+requests while a tab is presentable, and `LogFilteredDataWorker` coalesces
+target end lines before dispatching update operations. Hidden, background-tab,
+and minimized views keep their data and search models authoritative but suspend
+expensive view publication; activation consumes all accumulated dirtiness in
+one latest-state catch-up. A visible but unfocused window remains presentable.
+UI components own interaction state and presentation scheduling; data and search
+components own indexing, matching, and thread-side counters.
 
 ---
 
@@ -712,14 +720,14 @@ Supports:
 ### File Reading Performance
 
 **Current Implementation**:
-- Block size: 64KB (`IndexingBlockSize`)
-- Prefetching: 3 blocks ahead
-- Index-based line access: O(1) line lookup
+- Block size: 5 MiB (`IndexingBlockSize` in `logdataworker.cpp`)
+- Configurable TBB prefetch pipeline: `indexReadBufferSizeMb` (default 16 blocks / 80 MiB)
+- Linux sequential indexing releases page cache beyond 64 MiB via `POSIX_FADV_DONTNEED`
+- Adaptive bounded line index (`BoundedLinePositionStorage`, default 16 MiB cap) with a 4-slot LRU window cache
 
 **Potential experiments, not a committed roadmap**:
-- Memory-mapped files
-- Larger read buffers for large files
-- Read-ahead optimization
+- Optional OS sequential read-ahead hints (`POSIX_FADV_SEQUENTIAL` / `FILE_FLAG_SEQUENTIAL_SCAN`)
+- *(Note: memory-mapped file I/O (`mmap`) is intentionally not pursued due to `SIGBUS` hazards on truncating/network files and Windows shared-delete/log-rotation semantics.)*
 
 ### Search Performance
 
@@ -745,8 +753,7 @@ Supports:
 
 Incremental result/live presentation is already implemented at 33 ms cadence,
 with independent progress/status publication and activity-aware catch-up as
-described above. The historical wrap analysis is not a current optimization
-roadmap.
+described above.
 
 ### Memory Management
 
@@ -756,8 +763,8 @@ roadmap.
 - No public CMake switch selects a different allocator
 
 **Data Structures**:
-- Roaring Bitmaps: Efficient match storage
-- `LinePositionArray`: Compressed line offsets
+- Paged Roaring Bitmaps: Efficient match storage (64 MiB resident budget)
+- `BoundedLinePositionStorage`: Adaptive bounded line offsets (16 MiB default cap)
 - Pixmap cache: Limited by viewport size
 
 ---
@@ -1104,10 +1111,8 @@ lifecycle control remains outside the protocol. Launcher, headless search and
 test-runner entrypoints remain separate. The single-instance
 file-forwarding channel is not reused as a general control API.
 The Chart Panel and persistent Filters Panel are proposed features, not
-shipped UI. [WRAP_TEXT_ANALYSIS.md](WRAP_TEXT_ANALYSIS.md) preserves historical
-investigation, not the current rendering contract. Current search dispatch,
-coalescing, and matcher paths are described in
-[INCREMENTAL_SEARCH_ARCHITECTURE.md](INCREMENTAL_SEARCH_ARCHITECTURE.md).
+shipped UI. Current search dispatch, coalescing, and matcher paths are
+described in [INCREMENTAL_SEARCH_ARCHITECTURE.md](INCREMENTAL_SEARCH_ARCHITECTURE.md).
 
 ---
 
@@ -1120,6 +1125,5 @@ coalescing, and matcher paths are described in
 - [Live Source Architecture](ADB_LOGCAT_ARCHITECTURE.md)
 - [Incremental / Streaming Search Architecture](INCREMENTAL_SEARCH_ARCHITECTURE.md)
 - [Regex Search Benchmarks](REGEX_BENCHMARKS.md)
-- [Historical Wrap Text Analysis](WRAP_TEXT_ANALYSIS.md)
 
 Document history is tracked in Git rather than a manually maintained date.

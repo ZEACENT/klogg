@@ -149,6 +149,8 @@ class LogData : public SearchableLogData {
 
     void setPrefilter( const QString& prefilterPattern ) override;
     void setAnsiProcessingMode( AnsiProcessingMode mode ) override;
+    void setInterpretationPolicy( const klogg::LineInterpretationPolicy& policy ) override;
+    klogg::LineInterpretationPolicy interpretationPolicy() const;
 
     RawLines getLinesRaw( LineNumber first, LinesCount number ) const override;
 

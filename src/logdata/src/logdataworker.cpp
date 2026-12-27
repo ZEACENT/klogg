@@ -677,11 +677,10 @@ void IndexOperation::doIndex( OffsetInFile initialPosition )
     if ( initialPosition.get() != 0 && !previousContent ) {
         throw IndexedContentError( "Indexed bytes are unavailable for append continuation" );
     }
-    if ( !( file.isOpen()
-            || klogg::platform::openFileSharedForReplacement( file, QIODevice::ReadOnly ) ) ) {
-        // TODO: Check that the file is seekable?
-        // If the file cannot be open, we do as if it was empty
-        LOG_WARNING << "Cannot open file " << fileName_.toStdString();
+    const auto openResult = klogg::platform::openRegularFileReadOnly( file );
+    if ( openResult.status != klogg::platform::ReadOnlyFileOpenStatus::Opened ) {
+        LOG_WARNING << "Cannot open seekable regular file " << fileName_.toStdString() << ": "
+                    << openResult.error.toStdString();
 
         IndexingData::MutateAccessor scopedAccessor{ indexing_data_.get() };
 
@@ -1159,9 +1158,10 @@ MonitoredFileStatus CheckFileChangesOperation::doCheckFileChanges()
 
         bool isFileModified = false;
 
-        if ( !file.isOpen()
-             && !klogg::platform::openFileSharedForReplacement( file, QIODevice::ReadOnly ) ) {
-            LOG_INFO << "File failed to open";
+        const auto openResult = klogg::platform::openRegularFileReadOnly( file );
+        if ( openResult.status != klogg::platform::ReadOnlyFileOpenStatus::Opened ) {
+            LOG_INFO << "File failed to open as a seekable regular file: "
+                     << openResult.error.toStdString();
             return MonitoredFileStatus::Truncated;
         }
 

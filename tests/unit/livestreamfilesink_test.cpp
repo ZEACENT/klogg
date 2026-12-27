@@ -1287,3 +1287,165 @@ TEST_CASE( "Snapshot sync on verified growth preserves complete-row identities",
     CHECK( logData->getNbLine() == 3_lcount );
     CHECK( logData->rowForIdentity( rowZeroId ) == 0_lnum );
 }
+
+TEST_CASE( "LiveStreamFileSink initializes generation separator when restoring unterminated capture.log",
+           "[live-sink][generation][restore]" )
+{
+    QTemporaryDir root;
+    REQUIRE( root.isValid() );
+
+    const QString captureId = QStringLiteral( "restore-unterminated-capture" );
+    const QString captureLogPath = QDir( QDir( root.path() ).filePath( captureId ) )
+                                       .filePath( QStringLiteral( "capture.log" ) );
+
+    {
+        auto firstLog = std::make_shared<LogData>();
+        LiveStreamFileSink firstSink( captureId, firstLog, root.path() );
+        firstSink.appendUtf8( QByteArrayLiteral( "old-partial" ) );
+        firstSink.finishInput();
+    }
+    REQUIRE( readAllBytes( captureLogPath ) == QByteArrayLiteral( "old-partial" ) );
+
+    auto restoredLog = std::make_shared<LogData>();
+    LiveStreamFileSink restoredSink( captureId, restoredLog, root.path() );
+
+    // Restoring must preserve original file bytes until the next append arrives.
+    CHECK( readAllBytes( captureLogPath ) == QByteArrayLiteral( "old-partial" ) );
+    REQUIRE( restoredLog->getNbLine() == 1_lcount );
+    CHECK( restoredLog->getLineString( 0_lnum ) == QStringLiteral( "old-partial" ) );
+
+    const auto appendRes = restoredSink.appendUtf8( QByteArrayLiteral( "new-record\n" ) );
+    CHECK( appendRes.acceptedBytes == 11 );
+    CHECK( appendRes.committedLines == 1_lcount );
+    CHECK( readAllBytes( captureLogPath ) == QByteArrayLiteral( "old-partial\nnew-record\n" ) );
+    REQUIRE( restoredLog->getNbLine() == 2_lcount );
+    CHECK( restoredLog->getLineString( 0_lnum ) == QStringLiteral( "old-partial" ) );
+    CHECK( restoredLog->getLineString( 1_lnum ) == QStringLiteral( "new-record" ) );
+}
+
+TEST_CASE( "LiveStreamFileSink Restore bind separates unterminated ANSI tail in Preserve and Strip modes",
+           "[live-sink][generation][restore][ansi]" )
+{
+    const auto mode = GENERATE( LiveLogSaveAnsiMode::Preserve, LiveLogSaveAnsiMode::Strip );
+    const bool tempCapturePresent = GENERATE( true, false );
+    CAPTURE( static_cast<int>( mode ), tempCapturePresent );
+
+    QTemporaryDir root;
+    QTemporaryDir userDir;
+    REQUIRE( root.isValid() );
+    REQUIRE( userDir.isValid() );
+
+    const QByteArray oldRaw = QByteArrayLiteral( "\x1b[31mold\x1b[0m" );
+    const QByteArray oldStripped = QByteArrayLiteral( "old" );
+    const QByteArray newRaw = QByteArrayLiteral( "\x1b[32mnew\x1b[0m\n" );
+    const QByteArray newStripped = QByteArrayLiteral( "new\n" );
+
+    const QString outPath = userDir.filePath( QStringLiteral( "restored-output.log" ) );
+    const QByteArray initialOut = ( mode == LiveLogSaveAnsiMode::Preserve ) ? oldRaw : oldStripped;
+    {
+        QFile out( outPath );
+        REQUIRE( out.open( QIODevice::WriteOnly ) );
+        REQUIRE( out.write( initialOut ) == initialOut.size() );
+    }
+
+    const QString captureId = QStringLiteral( "restore-bind-ansi" );
+    if ( tempCapturePresent ) {
+        const QString captureDir = QDir( root.path() ).filePath( captureId );
+        REQUIRE( QDir().mkpath( captureDir ) );
+        QFile temp( QDir( captureDir ).filePath( QStringLiteral( "capture.log" ) ) );
+        REQUIRE( temp.open( QIODevice::WriteOnly ) );
+        REQUIRE( temp.write( oldRaw ) == oldRaw.size() );
+    }
+
+    auto logData = std::make_shared<LogData>();
+    LiveStreamFileSink sink( captureId, logData, root.path() );
+    REQUIRE( sink.bindOutputFile( outPath, mode, OutputBindMode::Restore ) );
+
+    // Original bound output file bytes remain untouched until the next append.
+    CHECK( readAllBytes( outPath ) == initialOut );
+
+    const auto appendRes = sink.appendUtf8( newRaw );
+    CHECK( appendRes.acceptedBytes == newRaw.size() );
+    CHECK( appendRes.committedLines == 1_lcount );
+    sink.finishInput();
+
+    REQUIRE( logData->getNbLine() == 2_lcount );
+    if ( mode == LiveLogSaveAnsiMode::Preserve ) {
+        CHECK( readAllBytes( outPath ) == oldRaw + QByteArrayLiteral( "\n" ) + newRaw );
+        CHECK( logData->getLineString( 0_lnum ) == QString::fromUtf8( oldRaw ) );
+        CHECK( logData->getLineString( 1_lnum ) == QStringLiteral( "\x1b[32mnew\x1b[0m" ) );
+    }
+    else {
+        CHECK( readAllBytes( outPath ) == oldStripped + QByteArrayLiteral( "\n" ) + newStripped );
+        const QByteArray expectedLine0 = tempCapturePresent ? oldRaw : oldStripped;
+        CHECK( logData->getLineString( 0_lnum ) == QString::fromUtf8( expectedLine0 ) );
+        CHECK( logData->getLineString( 1_lnum ) == QStringLiteral( "\x1b[32mnew\x1b[0m" ) );
+    }
+}
+
+TEST_CASE( "LiveStreamFileSink migrates zero-byte sealed legacy segments and preserves non-LF tail boundary",
+           "[live-sink][migration][generation]" )
+{
+    struct MigrationCase {
+        const char* name;
+        std::vector<QByteArray> segments;
+        QByteArray expectedFile;
+        std::vector<QString> expectedLines;
+        bool checkReconnect = false;
+    };
+
+    const std::vector<MigrationCase> cases = {
+        { "sole-empty", { "" }, "\n", { "" }, false },
+        { "leading-empty", { "", "b\n" }, "\nb\n", { "", "b" }, false },
+        { "middle-empty-after-lf", { "a\n", "", "c\n" }, "a\n\nc\n", { "a", "", "c" }, false },
+        { "middle-empty-after-non-lf", { "a", "", "c\n" }, "a\n\nc\n", { "a", "", "c" }, false },
+        { "trailing-empty-after-non-lf", { "a", "" }, "a\n\n", { "a", "" }, false },
+        { "trailing-empty-after-lf", { "a\n", "" }, "a\n\n", { "a", "" }, false },
+        { "consecutive-empty", { "", "" }, "\n\n", { "", "" }, false },
+        { "non-lf-final-reconnect", { "first\n", "second" }, "first\nsecond", { "first", "second" }, true },
+    };
+
+    for ( const auto& testCase : cases ) {
+        DYNAMIC_SECTION( testCase.name )
+        {
+            QTemporaryDir root;
+            REQUIRE( root.isValid() );
+
+            const QString captureId = QStringLiteral( "legacy-empty-%1" ).arg( testCase.name );
+            const QString captureDir = QDir( root.path() ).filePath( captureId );
+            REQUIRE( QDir().mkpath( captureDir ) );
+
+            for ( size_t idx = 0; idx < testCase.segments.size(); ++idx ) {
+                const QString segName
+                    = QStringLiteral( "segment_%1.log" )
+                          .arg( static_cast<qulonglong>( idx ), 6, 10, QLatin1Char( '0' ) );
+                QFile seg( QDir( captureDir ).filePath( segName ) );
+                REQUIRE( seg.open( QIODevice::WriteOnly ) );
+                const auto& bytes = testCase.segments[ idx ];
+                REQUIRE( seg.write( bytes ) == bytes.size() );
+            }
+
+            auto logData = std::make_shared<LogData>();
+            LiveStreamFileSink sink( captureId, logData, root.path() );
+            const QString captureLogPath
+                = QDir( captureDir ).filePath( QStringLiteral( "capture.log" ) );
+
+            CHECK( readAllBytes( captureLogPath ) == testCase.expectedFile );
+            REQUIRE( logData->getNbLine() == LinesCount( testCase.expectedLines.size() ) );
+            for ( size_t idx = 0; idx < testCase.expectedLines.size(); ++idx ) {
+                CHECK( logData->getLineString( LineNumber( idx ) ) == testCase.expectedLines[ idx ] );
+            }
+
+            if ( testCase.checkReconnect ) {
+                sink.appendUtf8( QByteArrayLiteral( "reconnected\n" ) );
+                sink.finishInput();
+                CHECK( readAllBytes( captureLogPath )
+                       == QByteArrayLiteral( "first\nsecond\nreconnected\n" ) );
+                REQUIRE( logData->getNbLine() == 3_lcount );
+                CHECK( logData->getLineString( 0_lnum ) == QStringLiteral( "first" ) );
+                CHECK( logData->getLineString( 1_lnum ) == QStringLiteral( "second" ) );
+                CHECK( logData->getLineString( 2_lnum ) == QStringLiteral( "reconnected" ) );
+            }
+        }
+    }
+}

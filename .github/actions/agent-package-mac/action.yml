@@ -425,6 +425,7 @@ runs:
         set -euo pipefail
         dmg="$KLOGG_BUILD_ROOT/packages/$KLOGG_DMG"
         mount_dir=$(mktemp -d)
+        attach_err=$(mktemp)
         mounted_device=""
         cleanup_mounted_dmg() {
           if [ -n "${mounted_device}" ]; then
@@ -433,9 +434,34 @@ runs:
             fi
           fi
           rm -rf "${mount_dir}"
+          rm -f "${attach_err}"
         }
         trap cleanup_mounted_dmg EXIT
-        attach_output=$(hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount_dir")
+        attach_output=""
+        for attempt in 1 2 3; do
+          : > "${attach_err}"
+          if attach_output=$(hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount_dir" 2>"${attach_err}"); then
+            break
+          fi
+          cat "${attach_err}" >&2
+          if [ "$attempt" -lt 3 ] && grep -Eqi 'Resource temporarily unavailable|Resource busy' "${attach_err}"; then
+            echo "warning: hdiutil attach attempt ${attempt} hit transient resource error, cleaning up before retry..." >&2
+            if mount | grep -F " on ${mount_dir} " >/dev/null 2>&1; then
+              if ! hdiutil detach "${mount_dir}" -force >/dev/null 2>&1; then
+                echo "warning: failed to detach partial mount ${mount_dir}" >&2
+              fi
+            fi
+            if pgrep -x diskimages-helper >/dev/null 2>&1; then
+              if ! killall diskimages-helper >/dev/null 2>&1; then
+                echo "warning: failed to terminate diskimages-helper before retry" >&2
+              fi
+            fi
+            sleep 5
+            continue
+          fi
+          echo "::error::hdiutil attach failed for unsigned DMG validation (attempt ${attempt}/3)" >&2
+          exit 1
+        done
         mounted_device=$(printf '%s\n' "$attach_output" | awk '$1 ~ /^\/dev\// { device=$1 } END { print device }')
         test -n "$mounted_device" || { echo "::error::failed to identify mounted DMG device"; exit 1; }
         mounted_app=$(find "$mount_dir" -maxdepth 1 -type d -name '*.app' -print -quit)
@@ -606,6 +632,7 @@ runs:
           --checksum-envelope "$KLOGG_BUILD_ROOT/adb-helper-staged/SHA256SUMS" \
           --require-lock-binding
         mount_dir=$(mktemp -d)
+        attach_err=$(mktemp)
         mounted_device=""
         cleanup_mounted_dmg() {
           if [ -n "${mounted_device}" ]; then
@@ -614,9 +641,34 @@ runs:
             fi
           fi
           rm -rf "${mount_dir}"
+          rm -f "${attach_err}"
         }
         trap cleanup_mounted_dmg EXIT
-        attach_output=$(hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount_dir")
+        attach_output=""
+        for attempt in 1 2 3; do
+          : > "${attach_err}"
+          if attach_output=$(hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount_dir" 2>"${attach_err}"); then
+            break
+          fi
+          cat "${attach_err}" >&2
+          if [ "$attempt" -lt 3 ] && grep -Eqi 'Resource temporarily unavailable|Resource busy' "${attach_err}"; then
+            echo "warning: hdiutil attach attempt ${attempt} hit transient resource error, cleaning up before retry..." >&2
+            if mount | grep -F " on ${mount_dir} " >/dev/null 2>&1; then
+              if ! hdiutil detach "${mount_dir}" -force >/dev/null 2>&1; then
+                echo "warning: failed to detach partial mount ${mount_dir}" >&2
+              fi
+            fi
+            if pgrep -x diskimages-helper >/dev/null 2>&1; then
+              if ! killall diskimages-helper >/dev/null 2>&1; then
+                echo "warning: failed to terminate diskimages-helper before retry" >&2
+              fi
+            fi
+            sleep 5
+            continue
+          fi
+          echo "::error::hdiutil attach failed for signed DMG validation (attempt ${attempt}/3)" >&2
+          exit 1
+        done
         mounted_device=$(printf '%s\n' "$attach_output" | awk '$1 ~ /^\/dev\// { device=$1 } END { print device }')
         test -n "$mounted_device" || { echo "::error::failed to identify mounted DMG device"; exit 1; }
         mounted_app=$(find "$mount_dir" -maxdepth 1 -type d -name '*.app' -print -quit)

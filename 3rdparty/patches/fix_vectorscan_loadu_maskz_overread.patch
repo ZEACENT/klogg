@@ -1,0 +1,72 @@
+diff --git a/src/util/supervector/arch/arm/impl.cpp b/src/util/supervector/arch/arm/impl.cpp
+index 17859d61..beac3e33 100644
+--- a/src/util/supervector/arch/arm/impl.cpp
++++ b/src/util/supervector/arch/arm/impl.cpp
+@@ -31,6 +31,7 @@
+ #define SIMD_IMPL_HPP
+ 
+ #include <cstdint>
++#include <cstring>
+ 
+ #include "ue2common.h"
+ #include "util/supervector/supervector.hpp"
+@@ -525,9 +526,11 @@ really_inline SuperVector<16> SuperVector<16>::load(void const *ptr)
+ template <>
+ really_inline SuperVector<16> SuperVector<16>::loadu_maskz(void const *ptr, uint8_t const len)
+ {
+-    SuperVector mask = Ones_vshr(16 -len);
+-    SuperVector<16> v = loadu(ptr);
+-    return mask & v;
++    SuperVector<16> v = Zeroes();
++    if (len > 0) {
++        std::memcpy(&v.u, ptr, len < 16 ? len : 16);
++    }
++    return v;
+ }
+ 
+ template<>
+diff --git a/src/util/supervector/arch/x86/impl.cpp b/src/util/supervector/arch/x86/impl.cpp
+index 67d8a9cd..f10230b2 100644
+--- a/src/util/supervector/arch/x86/impl.cpp
++++ b/src/util/supervector/arch/x86/impl.cpp
+@@ -32,6 +32,7 @@
+ 
+ #include <cstdint>
+ #include <cstdio>
++#include <cstring>
+ 
+ #include "ue2common.h"
+ #include "util/arch.h"
+@@ -522,9 +523,11 @@ really_inline SuperVector<16> SuperVector<16>::load(void const *ptr)
+ template <>
+ really_inline SuperVector<16> SuperVector<16>::loadu_maskz(void const *ptr, uint8_t const len)
+ {
+-    SuperVector mask = Ones_vshr(16 -len);
+-    SuperVector v = SuperVector<16>(_mm_loadu_si128(reinterpret_cast<const m128 *>(ptr)));
+-    return mask & v;
++    SuperVector<16> v = Zeroes();
++    if (len > 0) {
++        std::memcpy(&v.u, ptr, len < 16 ? len : 16);
++    }
++    return v;
+ }
+ 
+ template<>
+@@ -1134,12 +1137,12 @@ really_inline SuperVector<32> SuperVector<32>::loadu_maskz(void const *ptr, uint
+     return v;
+ #else
+     DEBUG_PRINTF("len = %d", len);
+-    SuperVector<32> mask = Ones_vshr(32 -len);
+-    mask.print8("mask");
+-    (Ones() >> (32 - len)).print8("mask");
+-    SuperVector<32> v = SuperVector<32>(_mm256_loadu_si256(reinterpret_cast<const m256 *>(ptr)));
++    SuperVector<32> v = Zeroes();
++    if (len > 0) {
++        std::memcpy(&v.u, ptr, len < 32 ? len : 32);
++    }
+     v.print8("v");
+-    return mask & v;
++    return v;
+ #endif
+ }
+ 

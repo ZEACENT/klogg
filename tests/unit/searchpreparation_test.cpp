@@ -119,7 +119,7 @@ FullSearchPreparationRequest requestFor( SearchableLogData::ReadSnapshot::Ptr so
                                         uint32_t threads = 1 )
 {
     return { std::move( source ), RegularExpressionPattern{ QStringLiteral( "ERROR" ) },
-             { 1, threads, true, RegexpEngine::QRegularExpression }, 0_lnum, std::nullopt };
+             { 1, threads, true, RegexpEngine::QRegularExpression, {} }, 0_lnum, std::nullopt };
 }
 
 SearchPreparation runPreparation( FullSearchPreparationRequest request, AtomicFlag& cancelled )

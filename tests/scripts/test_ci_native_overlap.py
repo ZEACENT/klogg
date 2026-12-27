@@ -1015,6 +1015,87 @@ class RendezvousTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unsupported"):
                 self.module.identity(env)
 
+    def in_job_fixture(self):
+        current = {"id": 40, "name": "macOS arm64-qt6 [vs-arm64]", "run_id": 17, "run_attempt": 2,
+                   "head_sha": self.sha, "status": "in_progress", "conclusion": None,
+                   "runner_name": "GitHub Actions 7", "started_at": "2026-10-18T02:00:00Z",
+                   "completed_at": None}
+        uploads = [dict(self.artifact, id=50, name="adb-helper-macos-arm64", created_at="2026-10-18T02:05:00Z"),
+                   dict(self.artifact, id=51, name="ios-native-arm64", created_at="2026-10-18T02:20:00Z")]
+        exact = {"adb-helper-macos-arm64": 50, "ios-native-arm64": 51}
+        return current, uploads, exact
+
+    def evaluate_in_job(self, jobs, artifacts, exact, runner_name="GitHub Actions 7"):
+        producers = {self.module.CURRENT_JOB: ["adb-helper-macos-arm64", "ios-native-arm64"]}
+        return self.module.evaluate(self.identity, self.run, jobs, artifacts, producers,
+                                    in_job=exact, runner_name=runner_name)
+
+    def test_arm64_profile_binds_folded_producers_to_the_current_job(self):
+        profile = self.module.profile("macOS", "arm64")
+        self.assertEqual(profile["artifacts"], {
+            "adb-helper-macos-arm64": self.module.CURRENT_JOB,
+            "ios-native-arm64": self.module.CURRENT_JOB,
+            "adb-helper-package-support": "Build ADB helper legal assets"})
+        # x86_64 keeps waiting for its separately scheduled producer jobs.
+        self.assertNotIn(self.module.CURRENT_JOB, self.module.profile("macOS", "x86_64")["artifacts"].values())
+
+    def test_in_job_artifacts_bind_exact_ids_to_the_running_job_on_this_runner(self):
+        current, uploads, exact = self.in_job_fixture()
+        ready = self.evaluate_in_job([current], uploads, exact)
+        self.assertEqual(ready["ios-native-arm64"], {
+            "artifact_id": 51, "producer_id": 40, "producer_attempt": 2,
+            "producer_name": "macOS arm64-qt6 [vs-arm64]", "in_job": True})
+        self.assertEqual(ready["adb-helper-macos-arm64"]["artifact_id"], 50)
+        # An upload that is not listed yet keeps the rendezvous waiting.
+        self.assertIsNone(self.evaluate_in_job([current], uploads[:1], exact))
+
+    def test_in_job_artifacts_fail_closed_on_spoofing_or_stale_uploads(self):
+        current, uploads, exact = self.in_job_fixture()
+        for mutation in ("missing-id", "other-runner", "two-running", "renamed", "other-run",
+                         "predates-job", "expired", "no-runner"):
+            jobs, artifacts, ids, runner = [dict(current)], [dict(item) for item in uploads], dict(exact), "GitHub Actions 7"
+            if mutation == "missing-id":
+                ids.pop("ios-native-arm64")
+            elif mutation == "other-runner":
+                runner = "GitHub Actions 8"
+            elif mutation == "two-running":
+                jobs.append(dict(current, id=41))
+            elif mutation == "renamed":
+                artifacts[1]["name"] = "ios-native-x86_64"
+            elif mutation == "other-run":
+                artifacts[1]["workflow_run"] = {"id": 18, "head_sha": self.sha}
+            elif mutation == "predates-job":
+                artifacts[1]["created_at"] = "2026-10-18T01:59:59Z"
+            elif mutation == "expired":
+                artifacts[1]["expired"] = True
+            else:
+                runner = ""
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                self.evaluate_in_job(jobs, artifacts, ids, runner_name=runner)
+
+    def test_arm64_receipt_requires_in_job_marker_only_for_folded_producers(self):
+        profile = self.module.profile("macOS", "arm64")
+        receipt = {"schema_version": 1, "identity": self.identity, "artifacts": {}}
+        for index, (name, producer) in enumerate(profile["artifacts"].items()):
+            in_job = producer == self.module.CURRENT_JOB
+            item = {"producer_name": "macOS arm64-qt6 [vs-arm64]" if in_job else producer,
+                    "producer_attempt": 2 if in_job else 1, "producer_id": 40 if in_job else 20 + index,
+                    "artifact_id": 50 + index}
+            if in_job:
+                item["in_job"] = True
+            receipt["artifacts"][name] = item
+        self.module.validate_receipt(receipt, self.identity, "arm64")
+        for mutation in ("drop-marker", "marker-on-legal", "empty-name"):
+            broken = copy.deepcopy(receipt)
+            if mutation == "drop-marker":
+                broken["artifacts"]["ios-native-arm64"].pop("in_job")
+            elif mutation == "marker-on-legal":
+                broken["artifacts"]["adb-helper-package-support"]["in_job"] = True
+            else:
+                broken["artifacts"]["adb-helper-macos-arm64"]["producer_name"] = ""
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                self.module.validate_receipt(broken, self.identity, "arm64")
+
 
 if __name__ == "__main__":
     unittest.main()

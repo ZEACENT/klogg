@@ -22,6 +22,7 @@
   <a href="https://github.com/ZEACENT/klogg/releases/latest"><img src="https://img.shields.io/github/v/release/ZEACENT/klogg?style=flat&label=release&color=008765" alt="Latest release"></a>
   <a href="https://github.com/ZEACENT/klogg/actions/workflows/ci-build.yml"><img src="https://github.com/ZEACENT/klogg/actions/workflows/ci-build.yml/badge.svg" alt="CI build status"></a>
   <a href="COPYING"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-555555?style=flat" alt="GPL version 3 or later"></a>
+  <a href="https://ko-fi.com/zeacent"><img src="https://img.shields.io/badge/Ko--fi-Sponsor-ff5e5b?style=flat&logo=ko-fi&logoColor=white" alt="Sponsor on Ko-fi"></a>
 </p>
 
 ---
@@ -285,6 +286,7 @@ For implementation details, read the [architecture overview](docs/TECHNICAL_DOCU
 - **Follow development:** see [releases](https://github.com/ZEACENT/klogg/releases),
   the [historical changelog](CHANGELOG.md), and the [backlog](docs/BACKLOG.md).
   Backlog entries are plans, not shipped-feature promises.
+- **Sponsor:** support maintenance on [Ko-fi](https://ko-fi.com/zeacent).
 
 ## Open source, with a long history
 

@@ -139,7 +139,7 @@ class RunCiQualityTest(unittest.TestCase):
         self.assertIn("synthetic shard failure", result["checks"][-1]["stderr"])
         shards = result["checks"][-1].get("shards", [])
         self.assertEqual(len(shards), 4)
-        self.assertEqual([s["command"] for s in shards], shard_calls)
+        self.assertEqual(sorted(s["command"] for s in shards), sorted(shard_calls))
         self.assertEqual(sum(1 for s in shards if s["returncode"] == 3), 1)
 
 

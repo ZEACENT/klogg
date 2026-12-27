@@ -57,8 +57,11 @@ FolderSearchResults::~FolderSearchResults() = default;
 class FolderSearchResults::ReadSnapshot final : public klogg::LogSnapshot {
   public:
     ReadSnapshot( std::shared_ptr<const SnapshotLayout> layout, klogg::SnapshotScope scope,
-                  QHash<QString, QByteArray> encodings )
-        : layout_( std::move( layout ) ), scope_( scope ), encodings_( std::move( encodings ) )
+                  QHash<QString, QByteArray> encodings, klogg::LineInterpretationPolicy policy )
+        : layout_( std::move( layout ) )
+        , scope_( scope )
+        , encodings_( std::move( encodings ) )
+        , policy_( std::move( policy ) )
     {
     }
 
@@ -124,11 +127,12 @@ class FolderSearchResults::ReadSnapshot final : public klogg::LogSnapshot {
         const auto override = encodings_.value( path );
         const auto codec = QTextCodec::codecForName( override ) ? override : content->codecName();
         if ( item.isMarkRow ) {
-            return content->readLine( item.markLocalLine, codec );
+            return content->readLine( item.markLocalLine, codec, policy_ );
         }
         const auto& match = record( item );
         return content->readRecord( match.lineStartByte.get(),
-                                    match.lineEndByte.get() - match.lineStartByte.get(), codec );
+                                    match.lineEndByte.get() - match.lineStartByte.get(), codec,
+                                    policy_ );
     }
 
   private:
@@ -168,6 +172,7 @@ class FolderSearchResults::ReadSnapshot final : public klogg::LogSnapshot {
     std::shared_ptr<const SnapshotLayout> layout_;
     klogg::SnapshotScope scope_;
     QHash<QString, QByteArray> encodings_;
+    klogg::LineInterpretationPolicy policy_;
 };
 
 klogg::LogSnapshot::Ptr
@@ -179,7 +184,8 @@ FolderSearchResults::createReadSnapshot( klogg::SnapshotScope scope ) const
     }
     // QHash is implicitly shared; acquiring the immutable layout and frozen
     // format choices does not copy the potentially million-record result set.
-    return std::make_shared<ReadSnapshot>( snapshotLayout_, scope, encodingOverrides_ );
+    return std::make_shared<ReadSnapshot>( snapshotLayout_, scope, encodingOverrides_,
+                                           interpretationPolicy_ );
 }
 
 std::optional<klogg::folder::FileId>
@@ -742,9 +748,10 @@ try {
         const LineNumber localLine = row->markLocalLine;
         QTextCodec* const codec = codecForFile( filePath );
         const auto retained = retainedSources_.value( filePath );
+        const auto policy = interpretationPolicy_;
         lock.unlock();
         if ( retained ) {
-            return readRetainedMarkLine( filePath, localLine, codec, retained );
+            return readRetainedMarkLine( filePath, localLine, codec, retained, policy );
         }
         // A mark row whose text is unavailable BY DESIGN (over-cap stateful
         // codec) renders an explicit placeholder, not a silent blank line -- so
@@ -756,7 +763,7 @@ try {
         if ( markLineTextStatusFor( filePath, codec ) == MarkLineTextStatus::Unavailable ) {
             return unavailableMarkLineText();
         }
-        return readMarkLine( filePath, localLine, codec );
+        return readMarkLine( filePath, localLine, codec, policy );
     }
     if ( row->kind == LineKind::Header ) {
         if ( row->fileId >= 0 && row->fileId < static_cast<int>( groups_.size() ) ) {
@@ -769,12 +776,63 @@ try {
         }
         return {};
     }
-    return readMatchLine( row->fileId, row->matchIndex );
+    return readMatchLine( row->fileId, row->matchIndex, interpretationPolicy_ );
 }
 catch ( const klogg::SnapshotError& error ) {
     // Ordinary presentation preserves its historical unavailable/empty result;
     // immutable snapshot reads deliberately do not catch or mask this failure.
     LOG_WARNING << "Folder presentation cannot read source:" << error.what();
+    return {};
+}
+
+klogg::vector<AnsiColorSpan> FolderSearchResults::doGetLineAnsiColors( LineNumber line ) const
+try {
+    SharedLock lock( dataMutex_ );
+    const auto policy = interpretationPolicy_;
+    if ( policy.ansiMode != AnsiProcessingMode::Render ) {
+        return {};
+    }
+    const auto* row = visibleRowAt( line );
+    if ( row == nullptr || row->kind == LineKind::Header ) {
+        return {};
+    }
+    const klogg::LineInterpretationPolicy rawPolicy{
+        AnsiProcessingMode::Plain, {}, policy.trailingCrPolicy };
+    if ( row->isMarkRow ) {
+        const QString filePath = row->markFilePath;
+        const LineNumber localLine = row->markLocalLine;
+        QTextCodec* const codec = codecForFile( filePath );
+        const auto retained = retainedSources_.value( filePath );
+        lock.unlock();
+        if ( retained ) {
+            return retained->readLineAnsiColors(
+                localLine, codec ? codec->name() : QByteArrayLiteral( "UTF-8" ), policy );
+        }
+        if ( markLineTextStatusFor( filePath, codec ) == MarkLineTextStatus::Unavailable ) {
+            return {};
+        }
+        return policy.processLine( readMarkLine( filePath, localLine, codec, rawPolicy ) )
+            .colorSpans;
+    }
+    if ( row->fileId < 0 || row->fileId >= static_cast<int>( groups_.size() ) ) {
+        return {};
+    }
+    const auto& group = *groups_[ static_cast<size_t>( row->fileId ) ];
+    if ( row->matchIndex >= group.matches.size() ) {
+        return {};
+    }
+    if ( group.content ) {
+        const auto& record = group.matches[ row->matchIndex ];
+        QTextCodec* const codec = codecForFile( group.filePath );
+        return group.content->readRecordAnsiColors(
+            record.lineStartByte.get(), record.lineEndByte.get() - record.lineStartByte.get(),
+            codec ? codec->name() : QByteArrayLiteral( "UTF-8" ), policy );
+    }
+    return policy.processLine( readMatchLine( row->fileId, row->matchIndex, rawPolicy ) )
+        .colorSpans;
+}
+catch ( const klogg::SnapshotError& error ) {
+    LOG_WARNING << "Folder presentation cannot read ANSI colors:" << error.what();
     return {};
 }
 
@@ -908,10 +966,11 @@ try {
         const LineNumber localLine = row->markLocalLine;
         QTextCodec* const codec = codecForFile( filePath );
         const auto retained = retainedSources_.value( filePath );
+        const auto policy = interpretationPolicy_;
         lock.unlock();
         auto text = retained
-            ? readRetainedMarkLine( filePath, localLine, codec, retained )
-            : readMarkLine( filePath, localLine, codec );
+            ? readRetainedMarkLine( filePath, localLine, codec, retained, policy )
+            : readMarkLine( filePath, localLine, codec, policy );
         const LineLength length{ untabify( std::move( text ) ).size() };
         return length;
     }
@@ -935,6 +994,52 @@ try {
 }
 catch ( const klogg::SnapshotError& ) {
     return 0_length;
+}
+
+void FolderSearchResults::setInterpretationPolicy( const klogg::LineInterpretationPolicy& policy )
+{
+    bool changed = false;
+    {
+        UniqueLock lock( dataMutex_ );
+        if ( interpretationPolicy_ != policy ) {
+            interpretationPolicy_ = policy;
+            changed = true;
+            std::lock_guard<std::mutex> ioLock( fileIoMutex_ );
+            markLineCache_.clear();
+            markTextCache_.clear();
+            markTextCacheBytes_ = 0;
+        }
+    }
+    if ( changed ) {
+        Q_EMIT layoutChanged();
+    }
+}
+
+klogg::LineInterpretationPolicy FolderSearchResults::interpretationPolicy() const
+{
+    SharedLock lock( dataMutex_ );
+    return interpretationPolicy_;
+}
+
+void FolderSearchResults::setPrefilter( const QString& prefilterPattern )
+{
+    auto nextPolicy = interpretationPolicy();
+    nextPolicy.prefilterPattern
+        = QRegularExpression( prefilterPattern, QRegularExpression::CaseInsensitiveOption );
+    setInterpretationPolicy( nextPolicy );
+}
+
+void FolderSearchResults::setAnsiProcessingMode( AnsiProcessingMode mode )
+{
+    auto nextPolicy = interpretationPolicy();
+    nextPolicy.ansiMode = mode;
+    setInterpretationPolicy( nextPolicy );
+}
+
+AnsiProcessingMode FolderSearchResults::ansiProcessingMode() const
+{
+    SharedLock lock( dataMutex_ );
+    return interpretationPolicy_.ansiMode;
 }
 
 void FolderSearchResults::doSetDisplayEncoding( const char* encoding )
@@ -1538,7 +1643,8 @@ QString FolderSearchResults::formatGroupHeader( const klogg::folder::FileGroup& 
     return text;
 }
 
-QString FolderSearchResults::readMatchLine( klogg::folder::FileId fileId, size_t matchIndex ) const
+QString FolderSearchResults::readMatchLine( klogg::folder::FileId fileId, size_t matchIndex,
+                                            const klogg::LineInterpretationPolicy& policy ) const
 {
     // Caller (a public getter) already holds dataMutex_ shared; the container
     // references below are stable for the whole call. Only the shared per-group
@@ -1557,7 +1663,7 @@ QString FolderSearchResults::readMatchLine( klogg::folder::FileId fileId, size_t
         auto* codec = codecForFile( retainedGroup.filePath );
         return retainedGroup.content->readRecord( record.lineStartByte.get(),
             record.lineEndByte.get() - record.lineStartByte.get(),
-            codec ? codec->name() : QByteArrayLiteral( "UTF-8" ) );
+            codec ? codec->name() : QByteArrayLiteral( "UTF-8" ), policy );
     }
 
     const auto start = record.lineStartByte.get();
@@ -1603,7 +1709,7 @@ QString FolderSearchResults::readMatchLine( klogg::folder::FileId fileId, size_t
     while ( text.endsWith( QLatin1Char( '\n' ) ) || text.endsWith( QLatin1Char( '\r' ) ) ) {
         text.chop( 1 );
     }
-    return text;
+    return policy.processLine( std::move( text ) ).text;
 }
 
 QFile* FolderSearchResults::fileForGroup( klogg::folder::FileId fileId ) const
@@ -1812,7 +1918,8 @@ QString FolderSearchResults::cacheMarkText( const QString& key, QString text ) c
 
 QString FolderSearchResults::readRetainedMarkLine(
     const QString& filePath, LineNumber localLine, QTextCodec* codec,
-    const klogg::folder::ScannedFileContent::Ptr& source ) const
+    const klogg::folder::ScannedFileContent::Ptr& source,
+    const klogg::LineInterpretationPolicy& policy ) const
 {
     const std::lock_guard<std::mutex> lock( fileIoMutex_ );
     const auto identity = source->identity( localLine );
@@ -1823,14 +1930,16 @@ QString FolderSearchResults::readRetainedMarkLine(
         + QString::number( identity.member ) + QLatin1Char( '/' ) + QString::number( identity.row );
     const auto found = markTextCache_.constFind( key );
     if ( found != markTextCache_.cend() ) {
-        return found.value();
+        return policy.processLine( found.value() ).text;
     }
-    return cacheMarkText( key, source->readLine( localLine,
+    const auto rawText = cacheMarkText( key, source->readLine( localLine,
         codec ? codec->name() : QByteArrayLiteral( "UTF-8" ) ) );
+    return policy.processLine( rawText ).text;
 }
 
 QString FolderSearchResults::readMarkLineSeek( const QString& filePath, LineNumber localLine,
-                                               QTextCodec* codec ) const
+                                               QTextCodec* codec,
+                                               const klogg::LineInterpretationPolicy& policy ) const
 {
     // Seek-based per-line read for byte-newline-safe encodings: scan forward to
     // the start of localLine, then read to the next '\n'. Only the target line's
@@ -1848,7 +1957,7 @@ QString FolderSearchResults::readMarkLineSeek( const QString& filePath, LineNumb
         = markCacheKey( filePath, codec ) + QChar::Null + QString::number( localLine.get() );
     const auto cached = markTextCache_.constFind( textKey );
     if ( cached != markTextCache_.cend() ) {
-        return cached.value();
+        return policy.processLine( cached.value() ).text;
     }
 
     QFile file( filePath );
@@ -1906,11 +2015,12 @@ QString FolderSearchResults::readMarkLineSeek( const QString& filePath, LineNumb
     // nodes grow with the mark count. Over the limit the line is returned
     // without caching it (the row still renders; it simply rescans on the next
     // repaint) rather than growing without bound.
-    return cacheMarkText( textKey, text );
+    return policy.processLine( cacheMarkText( textKey, text ) ).text;
 }
 
 QString FolderSearchResults::readMarkLine( const QString& filePath, LineNumber localLine,
-                                           QTextCodec* codec ) const
+                                           QTextCodec* codec,
+                                           const klogg::LineInterpretationPolicy& policy ) const
 {
     // Fetch the marked source line by line number (marked non-match lines have
     // no MatchRecord offset). Byte-newline-safe encodings (UTF-8 / single-byte,
@@ -1918,14 +2028,14 @@ QString FolderSearchResults::readMarkLine( const QString& filePath, LineNumber l
     // multi-byte/stateful codecs fall back to the (capped) whole-file decoded
     // cache. Caller has released dataMutex_; only fileIoMutex_ is taken here.
     if ( codecIsByteNewlineSafe( codec ) ) {
-        return readMarkLineSeek( filePath, localLine, codec );
+        return readMarkLineSeek( filePath, localLine, codec, policy );
     }
     ensureMarkLines( filePath, codec );
-    std::lock_guard<std::mutex> io( fileIoMutex_ );
-    const auto it = markLineCache_.constFind( markCacheKey( filePath, codec ) );
+    std::lock_guard<std::mutex> ioLock( fileIoMutex_ );
+    const auto found = markLineCache_.constFind( markCacheKey( filePath, codec ) );
     const auto lineIdx = static_cast<size_t>( localLine.get() );
-    if ( it != markLineCache_.cend() && lineIdx < it->size() ) {
-        return it->at( lineIdx );
+    if ( found != markLineCache_.cend() && lineIdx < found->size() ) {
+        return policy.processLine( found->at( lineIdx ) ).text;
     }
     return {};
 }

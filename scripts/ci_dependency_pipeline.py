@@ -25,15 +25,25 @@ SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 ARTIFACT_ID = re.compile(r"[1-9][0-9]*\Z")
 BUILDER_WORKFLOW = ".github/workflows/ci-build.yml"
 BRANCH_PREFIX = "refs/heads/"
-BUILDER_JOBS = {
-    "adb-linux-x86_64": "BuildAdbLinuxX64",
-    "adb-linux-arm64": "BuildAdbLinuxArm64",
-    "adb-windows-x86_64": "BuildAdbWindowsX64",
-    "adb-macos-x86_64": "BuildAdbMacX64",
-    "adb-macos-arm64": "BuildAdbMacArm64",
-    "ios-x86_64": "BuildIosNativeX64",
-    "ios-arm64": "BuildIosNativeArm64",
+# Target -> (ci-build job ID, output-name prefix). Capacity-constrained macOS
+# arm64 runners build both arm64 producers in ONE job, so that job namespaces
+# its outputs per target instead of exposing one unprefixed output set.
+BUILDER_SLOTS = {
+    "adb-linux-x86_64": ("BuildAdbLinuxX64", ""),
+    "adb-linux-arm64": ("BuildAdbLinuxArm64", ""),
+    "adb-windows-x86_64": ("BuildAdbWindowsX64", ""),
+    "adb-macos-x86_64": ("BuildAdbMacX64", ""),
+    "adb-macos-arm64": ("BuildNativeMacArm64", "adb_"),
+    "ios-x86_64": ("BuildIosNativeX64", ""),
+    "ios-arm64": ("BuildNativeMacArm64", "ios_"),
 }
+BUILDER_JOBS = {target_id: job for target_id, (job, _) in BUILDER_SLOTS.items()}
+# One logical builder per target, even when two targets share a real job.
+BUILDER_IDS = {target_id: job + ("." + prefix.rstrip("_") if prefix else "")
+               for target_id, (job, prefix) in BUILDER_SLOTS.items()}
+BUILDER_OUTPUTS = ("artifact_id", "candidate_sha256", "archive_sha256", "full_artifact_id")
+# Real Actions job display names for jobs that do not follow the per-target pattern.
+BUILDER_JOB_NAMES = {"BuildNativeMacArm64": "Source-built native stack macos-arm64 (ADB helper + iOS)"}
 
 
 class PipelineError(ValueError):
@@ -43,6 +53,27 @@ class PipelineError(ValueError):
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise PipelineError(message)
+
+
+def builder_result(needs: dict, target_id: str) -> dict:
+    """Project one target's `{result, outputs}` from its possibly shared parent job.
+
+    A shared job must expose exactly the prefixed outputs of every target it
+    builds, so one target can never silently read another target's values.
+    """
+    _require(target_id in BUILDER_SLOTS, "unreviewed builder target")
+    job, prefix = BUILDER_SLOTS[target_id]
+    result = needs.get(job) if isinstance(needs, dict) else None
+    _require(isinstance(result, dict) and isinstance(result.get("outputs"), dict),
+             "missing builder needs result")
+    outputs = result["outputs"]
+    if prefix:
+        expected = {slot_prefix + field for slot_job, slot_prefix in BUILDER_SLOTS.values()
+                    if slot_job == job for field in BUILDER_OUTPUTS}
+        _require(set(outputs) == expected, "shared builder job outputs are not exactly namespaced")
+    return {"result": result.get("result"),
+            "outputs": {field: outputs[prefix + field] for field in BUILDER_OUTPUTS
+                        if prefix + field in outputs}}
 
 
 def _digest(value: object) -> bool:
@@ -102,7 +133,7 @@ def validate_evidence(source: dict, catalog: dict, catalog_bytes: bytes,
     _require(isinstance(expected_identities, dict) and set(expected_identities) == set(targets),
              "missing recomputed dependency identities")
     _require(isinstance(builders, list) and len(builders) == len(targets),
-             "expected exactly seven authoritative builder jobs")
+             "expected exactly seven authoritative builder results")
     _require(isinstance(artifacts, list) and len(artifacts) == len(targets),
              "expected exactly seven Actions artifacts")
     _require(isinstance(downloads, dict) and len(downloads) == len(targets),
@@ -115,7 +146,7 @@ def validate_evidence(source: dict, catalog: dict, catalog_bytes: bytes,
         _require(isinstance(job, dict) and set(job) == {"job_id", "conclusion", "outputs"},
                  "invalid authoritative builder result")
         name = job["job_id"]
-        _require(isinstance(name, str) and name in BUILDER_JOBS.values()
+        _require(isinstance(name, str) and name in BUILDER_IDS.values()
                  and name not in by_job,
                  "missing, duplicate or unexpected builder job")
         _require(job["conclusion"] == "success", "builder did not succeed")
@@ -130,7 +161,7 @@ def validate_evidence(source: dict, catalog: dict, catalog_bytes: bytes,
                  "duplicate or malformed authoritative artifact output")
         ids.add(int(identifier))
         by_job[name] = output
-    _require(set(by_job) == set(BUILDER_JOBS.values()),
+    _require(set(by_job) == set(BUILDER_IDS.values()),
              "missing authoritative builder job")
     by_artifact = {}
     for artifact in artifacts:
@@ -153,7 +184,7 @@ def validate_evidence(source: dict, catalog: dict, catalog_bytes: bytes,
 
     receipts = {}
     for target_id, row in sorted(targets.items()):
-        output = by_job[BUILDER_JOBS[target_id]]
+        output = by_job[BUILDER_IDS[target_id]]
         identifier = int(output["artifact_id"])
         artifact = by_artifact[identifier]
         _require(artifact["name"] == (

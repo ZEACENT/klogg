@@ -2,9 +2,7 @@
 
 Select All Matches selects text fragments, not result lines. Copy Matches uses the
 same accepted selection and clipboard serialization as Select All Matches followed
-by Copy. The [pipeline execution record](MATCH_SELECTION_PIPELINE_PLAN.md) tracks
-implementation and acceptance; pending verification there is not a claim of a
-released feature.
+by Copy.
 
 ## Shared matching and projection
 
@@ -88,8 +86,9 @@ Source adapters provide fixed readable versions:
   visible layout (see [Large-file storage architecture](LARGE_FILE_STORAGE_ARCHITECTURE.md)
   for the Phase 2 follow-up plan to migrate `FolderSearchEngine` onto the same
   low-overhead components).
-- Live sources lease committed capture records and existing spill storage.
-  Uncommitted partial ingress is neither finalized nor included by selection.
+- Live sources write into a `LiveStreamFileSink` backed by the same unified
+  single-file `LogData` snapshot mechanism as regular files. Uncommitted partial
+  ingress is neither finalized nor included by selection.
 - Concatenated sources lease their children and namespace repeated child
   occurrences, keeping source labels separate from global presentation positions.
 
@@ -179,15 +178,9 @@ Core tags include `[match-projection]`, `[query-options]`,
 `[query-capture-references]`, `[match-selection]`, `[selection]`,
 `[quickfind-snapshot]`, `[quickfind-restoration]`, `[filtered-snapshot]`,
 `[owner-layout]` and `[owner-layout-copy]`. Source-specific tests cover indexed
-versions, capture leases, folder arenas and concatenated snapshots. Deterministic
-regressions use completion signals, identities, gates and work counters instead
-of timing budgets.
-
-Final local acceptance passed macOS Qt5/Qt6, native ASan/UBSan, locked Linux
-ASan/LSan and a real xcb Clipboard/PRIMARY test. The final Qt5 staged application
-passed Cocoa/offscreen smoke. The execution record contains exact counts, source
-provenance and measurements, and explicitly excludes unrun Windows/TSan runtime
-coverage and the failing Homebrew Qt6 packaging variant.
+versions (including `LiveStreamFileSink`-backed live logs), folder arenas and
+concatenated snapshots. Deterministic regressions use completion signals,
+identities, gates and work counters instead of timing budgets.
 
 Run `[match-selection-x11]` explicitly with the xcb plugin and a real X server;
 ordinary offscreen tests do not establish PRIMARY clipboard behavior. The hidden
@@ -197,5 +190,4 @@ It includes asynchronous clipboard serialization, not just retrieving a text lis
 The hidden `[match-paint-perf]` case records best-of-three warmed wrapped and
 unwrapped repaint costs for a 40,000-fragment row; run with Catch's `-s` to print
 the measurements. Neither replaces deterministic viewport/sweep work-count tests
-or changes the refresh-timer policy. See the execution record for exact completed
-checks and outstanding acceptance.
+or changes the refresh-timer policy.

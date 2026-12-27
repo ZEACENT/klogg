@@ -28,6 +28,8 @@ release may not expose every control. Refer to its
 | [Portability and engineering guidance](PORTABILITY.md) | Cross-platform contracts, concurrency, Qt differences, and deterministic testing. |
 | [Dependency reference](DEPENDENCIES.md) | Main dependency roles and source pins, with links to authoritative manifests and notices. |
 | [Qualified CI environments](CI_ENVIRONMENTS.md) | Producer bootstrap status, immutable inputs, qualification, publication, verification, and rollback. |
+| [Closed-PR cache cleanup](CI_CACHE_CLEANUP.md) | Audit-first policy, interlock status, and manual cleanup runbook for closed-PR Actions caches. |
+| [Windows compiler object cache](CI_WINDOWS_OBJECT_CACHE.md) | Pinned `sccache` setup, cache isolation, budgets, and remaining Windows acceptance gates. |
 | [Source-built ADB helper](../packaging/adb/README.md) | Packaging-specific source closure, toolchains, verification, and legal assets. |
 
 ## Understand the implementation
@@ -65,12 +67,9 @@ budgets are opt-in local checks.
 
 | Document | Status |
 | --- | --- |
-| [Backlog](BACKLOG.md) | Planning record; an entry is not a delivery commitment. |
+| [Backlog](BACKLOG.md) | ROI-prioritized planning record and iteration index; an entry is not a delivery commitment. |
 | [Transactional review CLI](AGENT_CONTROL_PROPOSAL.md) | Accepted design. The local CLI supports private document/filter publication, source-backed annotations and navigation, bounded reads, method schemas and reversible shell installation. See the [CLI walkthrough and delivery evidence](AGENT_CONTROL_IMPLEMENTATION.md) for transaction limits and platform verification. |
-| [Unified match pipeline execution record](MATCH_SELECTION_PIPELINE_PLAN.md) | Defect inventory, snapshot architecture, phased tasks, verified checkpoints, and remaining acceptance gates. |
 | [Chart and filters panel specification](SPEC_CHART_AND_FILTERS_PANEL.md) | Proposal. The proposed dock panels are not shipped features. |
-| [Text-wrapping analysis](WRAP_TEXT_ANALYSIS.md) | Historical implementation investigation; not a current testing recipe. |
-| [Test-pollution audit](audit_pollution_report.md) | Point-in-time audit, not a statement about the current source tree. |
 | [Changelog](../CHANGELOG.md) | Historical change record. Current release information lives on GitHub Releases. |
 | [Website news](../website/content/docs/news/) and [release archive](../website/content/archive/) | Historical upstream articles and releases; their platform claims apply to those versions. |
 

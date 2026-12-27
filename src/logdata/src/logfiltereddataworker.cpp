@@ -57,6 +57,7 @@
 
 #include "regularexpression.h"
 #include "searchablelogdata.h"
+#include "singlefilesearch.h"
 
 #include "logfiltereddataworker.h"
 #include "synchronization.h"
@@ -180,40 +181,13 @@ PartialSearchResults filterLines( const PatternMatcher& matcher,
     // Normalize once for both backends. Plain valid UTF8 borrows its original
     // buffer; transformed/CRLF/invalid input keeps the same block-scan fast path
     // over a normalized LF-framed buffer with matching boundaries.
-    const auto block = rawLines.buildUtf8Block();
-    const auto& lines = block.lines;
-    const bool blockScanEligible = useBlockScan && matcher.hasBufferScan()
-        && !block.buffer.empty() && !block.endOfLines.empty()
-        && block.buffer.size() <= std::numeric_limits<unsigned int>::max();
-
-    if ( blockScanEligible ) {
-        klogg::vector<uint64_t> matched;
-        matcher.scanBuffer( block.buffer.data(), static_cast<unsigned int>( block.buffer.size() ),
-                            block.endOfLines, matched );
-        for ( const auto matchedIdx : matched ) {
-            if ( matchedIdx < lines.size() ) {
-                results.maxLength
-                    = qMax( results.maxLength, getUntabifiedLength( lines[ matchedIdx ] ) );
-            }
+    klogg::search::matchRawLines(
+        matcher, rawLines, useBlockScan,
+        [ & ]( uint64_t matchedIdx, LineLength lineLength ) {
+            results.maxLength = qMax( results.maxLength, lineLength );
             const auto lineNumber = chunkStart + LinesCount{ matchedIdx };
             results.matchingLines.add( lineNumber.get() );
-        }
-        results.matchingLines.runOptimize();
-        return results;
-    }
-
-    // Per-line matching (fallback), over the exact same normalized records.
-    for ( auto offset = 0u; offset < lines.size(); ++offset ) {
-        const auto& line = lines[ offset ];
-
-        const auto hasMatch = matcher.hasMatch( line );
-
-        if ( hasMatch ) {
-            results.maxLength = qMax( results.maxLength, getUntabifiedLength( line ) );
-            const auto lineNumber = chunkStart + LinesCount{ offset };
-            results.matchingLines.add( lineNumber.get() );
-        }
-    }
+        } );
     results.matchingLines.runOptimize();
     return results;
 }

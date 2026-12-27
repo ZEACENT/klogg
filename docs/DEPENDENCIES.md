@@ -26,7 +26,7 @@ more precise reference.
 | Dependency | Pinned source / version | Role |
 | --- | --- | --- |
 | [Qt](https://www.qt.io/) | Qt 5 or Qt 6; environment-provided | Native desktop UI, concurrency, networking, XML, SVG, and regular expressions; Qt Test for tests. See the build guide for current toolchains. |
-| [Vectorscan](https://github.com/VectorCamp/vectorscan) | `d29730e` + patches | Accelerated regex matching when `KLOGG_USE_VECTORSCAN` is enabled; Qt handles fallback/verification. |
+| [Vectorscan](https://github.com/VectorCamp/vectorscan) | 5.4.12 / `b585ad4` + patches | Accelerated regex matching when `KLOGG_USE_VECTORSCAN` is enabled; Qt handles fallback/verification. |
 | [Boost](https://www.boost.org/) | Environment-provided | Build dependency for Vectorscan. |
 | [simdutf](https://github.com/simdutf/simdutf) | 5.6.2 / `58c12ff` | SIMD Unicode processing. |
 | [CRoaring](https://github.com/RoaringBitmap/CRoaring) | 4.2.1 / `3ef7b44` | Compressed bitmaps for line/result sets. |

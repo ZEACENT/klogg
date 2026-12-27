@@ -235,7 +235,8 @@ void HighlighterSetEdit::moveHighlighterDown()
 
 void HighlighterSetEdit::setCurrentRow( int row )
 {
-    // ugly hack for mac
+    // Defer selection on the event loop to avoid macOS QListWidget focus/paint
+    // glitches during synchronous setup and item reordering.
     QTimer::singleShot( 0, this, [ this, row ]() { highlighterListWidget->setCurrentRow( row ); } );
 }
 

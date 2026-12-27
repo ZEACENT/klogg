@@ -31,9 +31,10 @@ class DependencyPipelineTest(unittest.TestCase):
         "adb-linux-arm64": "BuildAdbLinuxArm64",
         "adb-windows-x86_64": "BuildAdbWindowsX64",
         "adb-macos-x86_64": "BuildAdbMacX64",
-        "adb-macos-arm64": "BuildAdbMacArm64",
+        # One capacity-constrained macos-26 job builds both arm64 targets.
+        "adb-macos-arm64": "BuildNativeMacArm64.adb",
         "ios-x86_64": "BuildIosNativeX64",
-        "ios-arm64": "BuildIosNativeArm64",
+        "ios-arm64": "BuildNativeMacArm64.ios",
     }
 
     @classmethod
@@ -277,8 +278,7 @@ class WindowsNativeQualityEnrollmentTest(unittest.TestCase):
     SETUP = "Select native Windows Python for dependency contracts"
     TEST = "Run native Windows dependency filesystem contracts"
     JOBS = {"BuildAdbLinuxX64": "linux-x86_64", "BuildAdbLinuxArm64": "linux-arm64",
-            "BuildAdbWindowsX64": "windows-x86_64", "BuildAdbMacX64": "macos-x86_64",
-            "BuildAdbMacArm64": "macos-arm64"}
+            "BuildAdbWindowsX64": "windows-x86_64", "BuildAdbMacX64": "macos-x86_64"}
     JOB_GUARD = ("${{ ((github.event_name != 'workflow_dispatch' || (inputs.environment-mode == 'off' "
                  "&& inputs.dependency-mode == 'off')) || (github.event_name == 'workflow_dispatch' "
                  "&& (inputs.dependency-mode == 'qualify' || inputs.dependency-mode == 'publish'))) "

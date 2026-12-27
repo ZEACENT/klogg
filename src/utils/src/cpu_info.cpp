@@ -18,132 +18,196 @@
  */
 
 #include "cpu_info.h"
+
 #include <QtGlobal>
 
-#if defined( Q_OS_WIN )
+#if defined( __aarch64__ ) || defined( _M_ARM64 )
+
+CpuInstructions supportedCpuInstructions()
+{
+    // ARMv8-A mandates Advanced SIMD (NEON).
+    return CpuInstructions::NEON;
+}
+
+#elif defined( Q_OS_WIN ) && ( defined( _M_X64 ) || defined( _M_IX86 ) || defined( __x86_64__ ) || defined( __i386__ ) )
 
 #include <array>
 #include <bitset>
 #include <vector>
 
+#include <immintrin.h>
 #include <intrin.h>
 
 CpuInstructions supportedCpuInstructions()
 {
     CpuInstructions cpuInstructions = CpuInstructions::NONE;
 
-    std::array<int, 4> cpui;
-
-    // Calling __cpuid with 0x0 as the function_id argument
-    // gets the number of the highest valid function ID.
+    std::array<int, 4> cpui{};
     __cpuid( cpui.data(), 0 );
 
-    const auto nIds = cpui[ 0 ];
+    const auto maxLeaf = cpui[ 0 ];
     std::vector<std::array<int, 4>> data;
-    data.reserve( nIds + 1 );
+    data.reserve( static_cast<size_t>( maxLeaf ) + 1u );
 
-    for ( int i = 0; i <= nIds; ++i ) {
-        __cpuidex( cpui.data(), i, 0 );
+    for ( int leaf = 0; leaf <= maxLeaf; ++leaf ) {
+        __cpuidex( cpui.data(), leaf, 0 );
         data.push_back( cpui );
     }
 
-    // load bitset with flags for function 0x00000001
-    if ( nIds >= 1 ) {
-        std::bitset<32> f_1_ECX = data[ 1 ][ 2 ];
-        std::bitset<32> f_1_EDX = data[ 1 ][ 3 ];
+    bool osAvxEnabled = false;
+    bool osAvx512Enabled = false;
+    if ( maxLeaf >= 1 ) {
+        const std::bitset<32> leaf1Ecx( static_cast<unsigned long long>( data[ 1 ][ 2 ] ) );
+        const std::bitset<32> leaf1Edx( static_cast<unsigned long long>( data[ 1 ][ 3 ] ) );
 
-        if ( f_1_EDX[ 26 ] ) {
+        if ( leaf1Edx[ 26 ] ) {
             cpuInstructions |= CpuInstructions::SSE2;
         }
-        if ( f_1_ECX[ 0 ] ) {
+        if ( leaf1Ecx[ 0 ] ) {
             cpuInstructions |= CpuInstructions::SSE3;
         }
-        if ( f_1_ECX[ 9 ] ) {
+        if ( leaf1Ecx[ 9 ] ) {
             cpuInstructions |= CpuInstructions::SSSE3;
         }
-        if ( f_1_ECX[ 19 ] ) {
+        if ( leaf1Ecx[ 19 ] ) {
             cpuInstructions |= CpuInstructions::SSE41;
         }
-        
-        if ( f_1_ECX[ 23 ] ) {
+        if ( leaf1Ecx[ 23 ] ) {
             cpuInstructions |= CpuInstructions::POPCNT;
         }
-
-        if ( f_1_ECX[ 28 ] ) {
+        if ( leaf1Ecx[ 27 ] ) {
+            const auto xcr0 = _xgetbv( 0 );
+            osAvxEnabled = ( xcr0 & 0x6u ) == 0x6u;
+            osAvx512Enabled = ( xcr0 & 0xE6u ) == 0xE6u;
+        }
+        if ( leaf1Ecx[ 28 ] && osAvxEnabled ) {
             cpuInstructions |= CpuInstructions::AVX;
         }
     }
 
-    // load bitset with flags for function 0x00000007
-    if ( nIds >= 7 ) {
-        std::bitset<32> f_7_EBX = data[ 7 ][ 1 ];
+    if ( maxLeaf >= 7 ) {
+        const std::bitset<32> leaf7Ebx( static_cast<unsigned long long>( data[ 7 ][ 1 ] ) );
+        const std::bitset<32> leaf7Ecx( static_cast<unsigned long long>( data[ 7 ][ 2 ] ) );
 
-        if ( f_7_EBX[ 5 ] ) {
+        if ( leaf7Ebx[ 5 ] && osAvxEnabled ) {
             cpuInstructions |= CpuInstructions::AVX2;
+        }
+        if ( leaf7Ebx[ 16 ] && osAvx512Enabled ) {
+            cpuInstructions |= CpuInstructions::AVX512F;
+        }
+        if ( leaf7Ecx[ 1 ] && osAvx512Enabled ) {
+            cpuInstructions |= CpuInstructions::AVX512VBMI;
         }
     }
 
     return cpuInstructions;
 }
-#elif defined (Q_OS_LINUX)
+
+#elif defined( Q_OS_LINUX ) && ( defined( __x86_64__ ) || defined( __i386__ ) )
+
 CpuInstructions supportedCpuInstructions()
 {
     CpuInstructions cpuInstructions = CpuInstructions::NONE;
 
-    if ( __builtin_cpu_supports( "avx512f" ) ) {
+    if ( __builtin_cpu_supports( "sse2" ) ) {
         cpuInstructions |= CpuInstructions::SSE2;
+    }
+    if ( __builtin_cpu_supports( "sse3" ) ) {
         cpuInstructions |= CpuInstructions::SSE3;
+    }
+    if ( __builtin_cpu_supports( "ssse3" ) ) {
         cpuInstructions |= CpuInstructions::SSSE3;
+    }
+    if ( __builtin_cpu_supports( "sse4.1" ) ) {
         cpuInstructions |= CpuInstructions::SSE41;
-        cpuInstructions |= CpuInstructions::AVX;
-        cpuInstructions |= CpuInstructions::AVX2;
-    }
-    else if ( __builtin_cpu_supports( "avx2" ) ) {
-        cpuInstructions |= CpuInstructions::SSE2;
-        cpuInstructions |= CpuInstructions::SSE3;
-        cpuInstructions |= CpuInstructions::SSSE3;
-        cpuInstructions |= CpuInstructions::SSE41;
-        cpuInstructions |= CpuInstructions::AVX;
-        cpuInstructions |= CpuInstructions::AVX2;
-    }
-    else if ( __builtin_cpu_supports( "avx" ) ) {
-        cpuInstructions |= CpuInstructions::SSE2;
-        cpuInstructions |= CpuInstructions::SSE3;
-        cpuInstructions |= CpuInstructions::SSSE3;
-        cpuInstructions |= CpuInstructions::SSE41;
-        cpuInstructions |= CpuInstructions::AVX;
-    }
-    else if ( __builtin_cpu_supports( "sse4.1" ) ) {
-        cpuInstructions |= CpuInstructions::SSE2;
-        cpuInstructions |= CpuInstructions::SSE3;
-        cpuInstructions |= CpuInstructions::SSSE3;
-        cpuInstructions |= CpuInstructions::SSE41;
-    }
-    else if ( __builtin_cpu_supports( "ssse3" ) ) {
-        cpuInstructions |= CpuInstructions::SSE2;
-        cpuInstructions |= CpuInstructions::SSE3;
-        cpuInstructions |= CpuInstructions::SSSE3;
-    }
-    else if ( __builtin_cpu_supports( "sse3" ) ) {
-        cpuInstructions |= CpuInstructions::SSE3;
-        cpuInstructions |= CpuInstructions::SSE2;
-    }
-    else if ( __builtin_cpu_supports( "sse2" ) ) {
-        cpuInstructions |= CpuInstructions::SSE2;
     }
     if ( __builtin_cpu_supports( "popcnt" ) ) {
         cpuInstructions |= CpuInstructions::POPCNT;
     }
+    if ( __builtin_cpu_supports( "avx" ) ) {
+        cpuInstructions |= CpuInstructions::AVX;
+    }
+    if ( __builtin_cpu_supports( "avx2" ) ) {
+        cpuInstructions |= CpuInstructions::AVX2;
+    }
+    if ( __builtin_cpu_supports( "avx512f" ) ) {
+        cpuInstructions |= CpuInstructions::AVX512F;
+    }
+    if ( __builtin_cpu_supports( "avx512vbmi" ) ) {
+        cpuInstructions |= CpuInstructions::AVX512VBMI;
+    }
     return cpuInstructions;
 }
-#else
+
+#elif defined( Q_OS_MACOS ) && ( defined( __x86_64__ ) || defined( __i386__ ) )
+
+#include <sys/sysctl.h>
+
+namespace {
+bool hasMacOsSysctlFlag( const char* name )
+{
+    int flagValue = 0;
+    size_t flagSize = sizeof( flagValue );
+    return sysctlbyname( name, &flagValue, &flagSize, nullptr, 0 ) == 0 && flagValue != 0;
+}
+} // namespace
+
 CpuInstructions supportedCpuInstructions()
 {
     CpuInstructions cpuInstructions = CpuInstructions::NONE;
-    cpuInstructions |= CpuInstructions::SSE2;
-    cpuInstructions |= CpuInstructions::SSSE3;
-    cpuInstructions |= CpuInstructions::SSE41;
-    cpuInstructions |= CpuInstructions::POPCNT;
+    if ( hasMacOsSysctlFlag( "hw.optional.sse2" ) ) {
+        cpuInstructions |= CpuInstructions::SSE2;
+    }
+    if ( hasMacOsSysctlFlag( "hw.optional.sse3" ) ) {
+        cpuInstructions |= CpuInstructions::SSE3;
+    }
+    if ( hasMacOsSysctlFlag( "hw.optional.supplementalsse3" ) ) {
+        cpuInstructions |= CpuInstructions::SSSE3;
+    }
+    if ( hasMacOsSysctlFlag( "hw.optional.sse4_1" ) ) {
+        cpuInstructions |= CpuInstructions::SSE41;
+    }
+    if ( hasMacOsSysctlFlag( "hw.optional.sse4_2" ) ) {
+        cpuInstructions |= CpuInstructions::POPCNT;
+    }
+    if ( hasMacOsSysctlFlag( "hw.optional.avx1_0" ) ) {
+        cpuInstructions |= CpuInstructions::AVX;
+    }
+    if ( hasMacOsSysctlFlag( "hw.optional.avx2_0" ) ) {
+        cpuInstructions |= CpuInstructions::AVX2;
+    }
+    if ( hasMacOsSysctlFlag( "hw.optional.avx512f" ) ) {
+        cpuInstructions |= CpuInstructions::AVX512F;
+    }
+    if ( hasMacOsSysctlFlag( "hw.optional.avx512vbmi" ) ) {
+        cpuInstructions |= CpuInstructions::AVX512VBMI;
+    }
     return cpuInstructions;
 }
+
+#else
+
+CpuInstructions supportedCpuInstructions()
+{
+    return CpuInstructions::NONE;
+}
+
 #endif
+
+CpuInstructions requiredVectorscanCpuInstructions() noexcept
+{
+#if defined( __aarch64__ ) || defined( _M_ARM64 )
+    return CpuInstructions::NEON;
+#else
+    CpuInstructions required = CpuInstructions::SSE2;
+    required |= CpuInstructions::SSSE3;
+#ifdef KLOGG_VECTORSCAN_REQUIRES_AVX2
+    required |= CpuInstructions::AVX2;
+#endif
+#ifdef KLOGG_VECTORSCAN_REQUIRES_AVX512
+    required |= CpuInstructions::AVX512F;
+    required |= CpuInstructions::AVX512VBMI;
+#endif
+    return required;
+#endif
+}

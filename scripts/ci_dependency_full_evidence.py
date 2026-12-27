@@ -33,7 +33,8 @@ import tempfile
 import build_ios_native_legal_assets as ios_legal
 from ci_dependency_catalog import validate_catalog
 from ci_dependency_core import MANIFEST, canonical_adb_mode, verify_core
-from ci_dependency_pipeline import BUILDER_JOBS, BUILDER_WORKFLOW, compute_identities
+from ci_dependency_pipeline import (BUILDER_JOB_NAMES, BUILDER_JOBS, BUILDER_WORKFLOW, builder_result,
+                                    compute_identities)
 from ci_dependency_lock import _source
 from ci_environment_registry import REPOSITORY, _json
 from verify_adb_helper_envelope import verify_artifact_envelope
@@ -47,6 +48,7 @@ JOB_HEADER = re.compile(r"^  ([A-Za-z][A-Za-z0-9_]*):\s*$", re.MULTILINE)
 RUNNER = re.compile(r"^    runs-on:\s*(.*?)\s*$", re.MULTILINE)
 DECIMAL = re.compile(r"[1-9][0-9]*\Z")
 STEP_ATTESTATION = "Attest exact full native tar provenance"
+STEP_IOS_ATTESTATION = "Attest exact full iOS native tar provenance"
 STEP_IOS_PREFLIGHT = "Verify pinned iOS producer toolchain"
 STEP_IOS_HOST_PROBE = "Observe unreviewed iOS host tool inputs"
 
@@ -61,9 +63,17 @@ def _require(condition: bool, reason: str) -> None:
 
 
 def _job_names(catalog: dict) -> dict[str, str]:
-    return {target_id: (f"Source-built ADB helper {row['target']}" if row["component"] == "adb-helper"
-                        else f"iOS native stack {row['target']}")
+    """Real Actions display name of each target's builder job (shared jobs repeat)."""
+    return {target_id: BUILDER_JOB_NAMES.get(
+                BUILDER_JOBS[target_id],
+                f"Source-built ADB helper {row['target']}" if row["component"] == "adb-helper"
+                else f"iOS native stack {row['target']}")
             for target_id, row in catalog.items()}
+
+
+def _step_pattern(name: str) -> str:
+    """A top-level step line, optionally carrying a per-step YAML anchor."""
+    return r"^      - (?:&[A-Za-z0-9_]+\n        )?name: " + re.escape(name)
 
 
 def reviewed_runners(workflow_text: str, catalog: dict) -> dict[str, str]:
@@ -83,8 +93,8 @@ def reviewed_runners(workflow_text: str, catalog: dict) -> dict[str, str]:
         result[target_id] = labels[0]
     ios_block = jobs.get("BuildIosNativeX64", "")
     preflight = re.search(
-        r"(?ms)^      - name: " + re.escape(STEP_IOS_PREFLIGHT)
-        + r"$\n(.*?)(?=^      - (?:name|uses):|\Z)", ios_block)
+        r"(?ms)" + _step_pattern(STEP_IOS_PREFLIGHT)
+        + r"$\n(.*?)(?=^      - |\Z)", ios_block)
     _require(preflight is not None
              and re.search(r"(?m)^          python3 scripts/ci_dependency_toolchain\.py \\\s*$",
                            preflight.group(1))
@@ -92,8 +102,8 @@ def reviewed_runners(workflow_text: str, catalog: dict) -> dict[str, str]:
                            preflight.group(1)),
              "checked-out workflow lacks pinned iOS toolchain preflight")
     probe = re.search(
-        r"(?ms)^      - name: " + re.escape(STEP_IOS_HOST_PROBE)
-        + r"$\n(.*?)(?=^      - (?:name|uses):|\Z)", ios_block)
+        r"(?ms)" + _step_pattern(STEP_IOS_HOST_PROBE)
+        + r"$\n(.*?)(?=^      - |\Z)", ios_block)
     _require(probe is not None
              and "inputs.dependency-mode == 'qualify'" in probe.group(1)
              and "inputs.dependency-mode == 'publish'" in probe.group(1)
@@ -104,9 +114,9 @@ def reviewed_runners(workflow_text: str, catalog: dict) -> dict[str, str]:
              and re.search(r"(?m)^            --probe-unreviewed-host-tools$", probe.group(1))
              and "continue-on-error" not in probe.group(1),
              "checked-out workflow lacks fail-closed iOS host tool observation")
-    _require(re.search(r"(?m)^      - name: " + re.escape(STEP_ATTESTATION) + r"$",
+    _require(re.search(r"(?m)" + _step_pattern(STEP_ATTESTATION) + r"$",
                        jobs.get("BuildAdbLinuxX64", ""))
-             and re.search(r"(?m)^      - name: " + re.escape(STEP_ATTESTATION) + r"$",
+             and re.search(r"(?m)" + _step_pattern(STEP_IOS_ATTESTATION) + r"$",
                            ios_block),
              "checked-out workflow lacks exact full tar attestation step")
     return result
@@ -138,7 +148,9 @@ def _validate_run(source: dict, run: dict) -> None:
 def _bound_steps(job: dict, *, ios: bool) -> None:
     steps = job.get("steps")
     _require(isinstance(steps, list), "missing Actions job step results")
-    for name in ((STEP_ATTESTATION, STEP_IOS_PREFLIGHT, STEP_IOS_HOST_PROBE)
+    # A shared arm64 job runs both producers, so each component binds its own
+    # uniquely named attestation step.
+    for name in ((STEP_IOS_ATTESTATION, STEP_IOS_PREFLIGHT, STEP_IOS_HOST_PROBE)
                  if ios else (STEP_ATTESTATION,)):
         selected = [step for step in steps if isinstance(step, dict) and step.get("name") == name]
         _require(len(selected) == 1 and selected[0].get("status") == "completed"
@@ -148,7 +160,7 @@ def _bound_steps(job: dict, *, ios: bool) -> None:
 
 def _validate_jobs(jobs: list, needs: dict, source: dict, targets: dict, runners: dict) -> None:
     _require(isinstance(jobs, list) and isinstance(needs, dict)
-             and set(needs) == set(BUILDER_JOBS.values()), "missing exact seven child needs")
+             and set(needs) == set(BUILDER_JOBS.values()), "missing exact seven-target child needs")
     names = _job_names(targets)
     for target_id, display_name in names.items():
         matches = [job for job in jobs if isinstance(job, dict) and job.get("name") == display_name]
@@ -165,10 +177,14 @@ def _validate_jobs(jobs: list, needs: dict, source: dict, targets: dict, runners
                  and "self-hosted" not in labels and isinstance(job.get("runner_name"), str)
                  and bool(job["runner_name"]), "job runner label differs from reviewed workflow")
         _bound_steps(job, ios=targets[target_id]["component"] == "ios-native")
-        child = needs[BUILDER_JOBS[target_id]]
+        try:
+            child = builder_result(needs, target_id)
+        except ValueError as error:
+            raise FullEvidenceError("missing successful child needs result") from error
         _require(isinstance(child, dict) and child.get("result") == "success"
                  and isinstance(child.get("outputs"), dict), "missing successful child needs result")
-    _require(len({job["id"] for job in jobs if isinstance(job, dict) and job.get("name") in names.values()}) == 7,
+    _require(len({job["id"] for job in jobs if isinstance(job, dict) and job.get("name") in names.values()})
+             == len(set(BUILDER_JOBS.values())),
              "duplicate real Actions job IDs")
 
 
@@ -456,7 +472,7 @@ def project_authenticated_full_artifacts(*, repo_root: pathlib.Path, source: dic
 
         roots, snapshots = {}, []
         for target_id, row in sorted(targets.items()):
-            output = needs[BUILDER_JOBS[target_id]]["outputs"].get("full_artifact_id")
+            output = builder_result(needs, target_id)["outputs"].get("full_artifact_id")
             _require(isinstance(output, str) and DECIMAL.fullmatch(output) is not None,
                      "missing independent full_artifact_id output")
             identifier = int(output)

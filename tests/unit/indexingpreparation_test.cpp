@@ -2,8 +2,13 @@
 #include <memory>
 #include <variant>
 
+#include <QSignalSpy>
+#include <QTemporaryDir>
 #include <QTemporaryFile>
 #include <QTextCodec>
+#if !defined( Q_OS_WIN )
+#include <sys/stat.h>
+#endif
 
 #include "configuration.h"
 #include "logdataworker.h"
@@ -60,4 +65,69 @@ TEST_CASE( "Encoding detection honors an explicit fallback without consulting cu
     REQUIRE( detected );
     CHECK( detected->mibEnum() == fallback->mibEnum() );
     CHECK( Configuration::get().defaultEncodingMib() == current->mibEnum() );
+}
+
+TEST_CASE( "FullIndexOperation safely handles non-regular and non-seekable paths",
+           "[indexing-preparation][non-seekable]" )
+{
+    QTemporaryDir dir;
+    REQUIRE( dir.isValid() );
+
+    const auto assertHandledAsEmpty = []( const QString& path ) {
+        auto data = std::make_shared<IndexingData>();
+        AtomicFlag interrupted;
+        FullIndexOperation operation{ path, data, interrupted };
+        QSignalSpy progressSpy{ &operation, &IndexOperation::indexingProgressed };
+        QSignalSpy finishedSpy{ &operation, &IndexOperation::indexingFinished };
+
+        const auto result = operation.run();
+        REQUIRE( std::holds_alternative<bool>( result ) );
+        CHECK( std::get<bool>( result ) );
+        REQUIRE( finishedSpy.count() == 1 );
+        CHECK( finishedSpy.at( 0 ).at( 0 ).toBool() );
+        REQUIRE( progressSpy.count() >= 1 );
+        CHECK( progressSpy.last().at( 0 ).toInt() == 100 );
+
+        IndexingData::ConstAccessor indexed{ data.get() };
+        const auto snapshot = indexed.getContentSnapshot();
+        REQUIRE( snapshot );
+        CHECK( snapshot->lineCount() == 0_lcount );
+        CHECK( snapshot->byteSize() == 0 );
+        CHECK_FALSE( snapshot->isFileBacked() );
+    };
+
+    SECTION( "directory path is rejected as non-regular" ) {
+        assertHandledAsEmpty( dir.path() );
+
+        auto data = std::make_shared<IndexingData>();
+        AtomicFlag interrupted;
+        CheckFileChangesOperation checkOp{ dir.path(), data, interrupted };
+        const auto status = checkOp.run();
+        REQUIRE( std::holds_alternative<MonitoredFileStatus>( status ) );
+        CHECK( std::get<MonitoredFileStatus>( status ) == MonitoredFileStatus::Truncated );
+    }
+
+    SECTION( "character device is rejected as non-seekable" ) {
+#if defined( Q_OS_WIN )
+        assertHandledAsEmpty( QStringLiteral( "\\\\.\\NUL" ) );
+#else
+        assertHandledAsEmpty( QStringLiteral( "/dev/null" ) );
+#endif
+    }
+
+#if !defined( Q_OS_WIN )
+    SECTION( "POSIX FIFO is rejected without blocking on a writer" ) {
+        const auto fifoPath = dir.filePath( QStringLiteral( "live.fifo" ) );
+        const auto nativeFifo = QFile::encodeName( fifoPath );
+        REQUIRE( ::mkfifo( nativeFifo.constData(), 0600 ) == 0 );
+        assertHandledAsEmpty( fifoPath );
+
+        auto data = std::make_shared<IndexingData>();
+        AtomicFlag interrupted;
+        CheckFileChangesOperation checkOp{ fifoPath, data, interrupted };
+        const auto status = checkOp.run();
+        REQUIRE( std::holds_alternative<MonitoredFileStatus>( status ) );
+        CHECK( std::get<MonitoredFileStatus>( status ) == MonitoredFileStatus::Truncated );
+    }
+#endif
 }

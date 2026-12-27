@@ -17,6 +17,12 @@ STREAMVBYTE_PATCH = (
 VECTORSCAN_HISTORY_PATCH = (
     ROOT / "3rdparty" / "patches" / "fix_vectorscan_null_history_ubsan.patch"
 )
+VECTORSCAN_MSVC_PATCH = (
+    ROOT / "3rdparty" / "patches" / "fix_vectorscan_msvc_warning_flags.patch"
+)
+VECTORSCAN_LOADU_MASKZ_PATCH = (
+    ROOT / "3rdparty" / "patches" / "fix_vectorscan_loadu_maskz_overread.patch"
+)
 IMMUTABLE_GIT_PACKAGES = {
     "efsw",
     "libimobiledevice",
@@ -157,8 +163,8 @@ class EfswPatchContractTest(unittest.TestCase):
             "d736c1c9bc9e3aca800bea90765f805e27229785e3d8e417e64103ba5fc96164",
             "c9dfe877307cb578f7db72f536a8ce26f4049573ceb434d3a8736862746be677",
             "dd0fac8dd03bee124f4b780ad131019590dd49e7ae7ce75f812e280e50c039f3",
-            "04357c577d094b3ea8760c3635c776789fb671c1bff010c66a43f479f442eefd",
-            "505337c394bf0b6ed954a62a865e6814eccab821e4fd22bba5ecbbdd3fb57e8d",
+            "19f26c692f1b1fe3fbf387a2b2df73a25ee20b35c7d092ae8eebaefbff813ea5",
+            "9e5814133c1a450f8addcfb564c97d208e6039c313008f9efff1833e7209d08c",
         ):
             self.assertIn(digest, text)
         inotify_patch_call = text.index("fix_efsw_inotify_watcher_uaf.patch")
@@ -224,6 +230,36 @@ class EfswPatchContractTest(unittest.TestCase):
 
         cmake = THIRD_PARTY.read_text()
         patch_call = cmake.index("fix_vectorscan_null_history_ubsan.patch")
+        vectorscan_subdirectory = cmake.index(
+            "add_subdirectory(${vectorscan_SOURCE_DIR}", patch_call
+        )
+        self.assertLess(patch_call, vectorscan_subdirectory)
+
+    def test_vectorscan_msvc_patch_avoids_gcc_vector_casts_and_stack_attributes(self):
+        patch = VECTORSCAN_MSVC_PATCH.read_text()
+        added = "\n".join(
+            line[1:]
+            for line in patch.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
+        self.assertIn("return CAST_M128(_mm_add_epi64(a, b));", added)
+        self.assertIn("return CAST_M128(_mm_sub_epi64(a, b));", added)
+        self.assertIn("alignas(16) u64a vec[2];", added)
+        self.assertIn("desiredStride = std::min<size_t>(min_len - 1, 2);", added)
+
+    def test_vectorscan_loadu_maskz_patch_bounds_tail_reads(self):
+        patch = VECTORSCAN_LOADU_MASKZ_PATCH.read_text()
+        self.assertIn("src/util/supervector/arch/x86/impl.cpp", patch)
+        self.assertIn("src/util/supervector/arch/arm/impl.cpp", patch)
+        added = "\n".join(
+            line[1:]
+            for line in patch.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
+        self.assertIn("std::memcpy(&v.u, ptr, len < 16 ? len : 16);", added)
+        self.assertIn("std::memcpy(&v.u, ptr, len < 32 ? len : 32);", added)
+        cmake = THIRD_PARTY.read_text()
+        patch_call = cmake.index("fix_vectorscan_loadu_maskz_overread.patch")
         vectorscan_subdirectory = cmake.index(
             "add_subdirectory(${vectorscan_SOURCE_DIR}", patch_call
         )

@@ -414,7 +414,7 @@ and does not qualify hosted latency, cross-platform runtime or production cores.
    latency, not only compiler time. Historical collected states remain `unknown`.
    No post-change hosted cohort is supplied by the implementation itself.
 2. Confirm Windows warm cacheable-call hits >=90% and configure/build <=15m on
-   all three labels. Exercise same-repository PR-to-master artifact reuse,
+   both x64 labels (`x64-qt6` and `x64-qt6-asan`; Windows x86 was retired in PR #85). Exercise same-repository PR-to-master artifact reuse,
    unchanged own-PR warm reruns, partial reruns, snapshot refresh and cache-service
    recovery. Confirm the existing budgets retain working sets without churn.
 3. Measure ADB and iOS object-cache behavior on both native CI architectures.
