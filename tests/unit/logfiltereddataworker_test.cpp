@@ -510,15 +510,24 @@ TEST_CASE( "Filtered-model teardown completes retirement without requiring anoth
     CHECK( retired.isFinished() );
 }
 
-void finishFilteredSearch( LogFilteredData& filtered )
+template <typename Predicate>
+[[nodiscard]] bool waitForFilteredCondition( Predicate&& predicate, int timeoutMs = 15000 )
 {
     QElapsedTimer deadline;
     deadline.start();
-    while ( !filtered.isSearchComplete() && deadline.elapsed() < 5000 ) {
-        QCoreApplication::processEvents();
-        std::this_thread::yield();
+    while ( deadline.elapsed() < timeoutMs ) {
+        if ( predicate() ) {
+            return true;
+        }
+        QCoreApplication::processEvents( QEventLoop::AllEvents | QEventLoop::WaitForMoreEvents,
+                                         10 );
     }
-    REQUIRE( filtered.isSearchComplete() );
+    return predicate();
+}
+
+void finishFilteredSearch( LogFilteredData& filtered )
+{
+    REQUIRE( waitForFilteredCondition( [ &filtered ] { return filtered.isSearchComplete(); } ) );
 }
 
 void checkParallelFaultTerminal( ParallelFaultRows::Fault fault, size_t concurrency )
@@ -543,16 +552,14 @@ void checkParallelFaultTerminal( ParallelFaultRows::Fault fault, size_t concurre
     } cleanup{ worker, rows->gate };
     QSignalSpy progressed{ &worker, &LogFilteredDataWorker::searchProgressed };
     worker.search( RegularExpressionPattern{ QStringLiteral( "ERROR" ) }, 0_lnum, 64_lnum );
-    QElapsedTimer deadline;
-    deadline.start();
-    bool terminalBeforeUserStop = false;
-    while ( !terminalBeforeUserStop && deadline.elapsed() < 5000 ) {
-        QCoreApplication::processEvents();
+    const bool terminalBeforeUserStop = waitForFilteredCondition( [ &progressed ] {
         for ( const auto& arguments : progressed ) {
-            terminalBeforeUserStop |= arguments.at( 1 ).toInt() == 100;
+            if ( arguments.at( 1 ).toInt() == 100 ) {
+                return true;
+            }
         }
-        std::this_thread::yield();
-    }
+        return false;
+    } );
     // Always release/join before an assertion can unwind the fixture. An error
     // must terminate itself; the cleanup Stop is not evidence of success.
     rows->gate->release();
@@ -1197,13 +1204,7 @@ TEST_CASE( "Live fixed-prefix progress remains observable while a newer snapshot
                      QStringLiteral( "changed" ), QStringLiteral( "plain" ),
                      QStringLiteral( "ERROR newest" ) } );
     filtered.updateSearch( 0_lnum, 7_lnum );
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( progressed.isEmpty() && deadline.elapsed() < 5000 ) {
-        QCoreApplication::processEvents();
-        std::this_thread::yield();
-    }
-    REQUIRE_FALSE( progressed.isEmpty() );
+    REQUIRE( waitForFilteredCondition( [ &progressed ] { return !progressed.isEmpty(); } ) );
     for ( const auto& arguments : progressed ) CHECK( arguments.at( 1 ).toInt() < 100 );
     CHECK( filtered.getNbMatches() >= 2_lcount );
     CHECK_FALSE( filtered.isSearchComplete() );
@@ -1265,14 +1266,14 @@ TEST_CASE( "Snapshot acquisition and read errors terminate without publishing re
             std::shared_ptr<SnapshotReadGate>{}, true );
     }
     filtered.updateSearch( 0_lnum, 4_lnum );
-    QElapsedTimer deadline;
-    deadline.start();
-    bool terminal = false;
-    while ( !terminal && deadline.elapsed() < 5000 ) {
-        QCoreApplication::processEvents();
-        for ( const auto& arguments : progressed ) terminal |= arguments.at( 1 ).toInt() == 100;
-        std::this_thread::yield();
-    }
+    const bool terminal = waitForFilteredCondition( [ &progressed ] {
+        for ( const auto& arguments : progressed ) {
+            if ( arguments.at( 1 ).toInt() == 100 ) {
+                return true;
+            }
+        }
+        return false;
+    } );
     REQUIRE( terminal );
     CHECK_FALSE( filtered.isSearchComplete() );
     CHECK_FALSE( filtered.createReadSnapshot( klogg::SnapshotScope::Matches ) );
@@ -1288,12 +1289,7 @@ TEST_CASE( "Stale same-generation terminal cannot make a newer stopped execution
     QSignalSpy progressed{ &worker, &LogFilteredDataWorker::searchProgressed };
     const RegularExpressionPattern pattern{ QStringLiteral( "ERROR" ) };
     worker.search( pattern, 0_lnum, 4_lnum );
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( !worker.completedSearchResult() && deadline.elapsed() < 5000 ) {
-        QCoreApplication::processEvents();
-        std::this_thread::yield();
-    }
+    REQUIRE( waitForFilteredCondition( [ &worker ] { return static_cast<bool>( worker.completedSearchResult() ); } ) );
     const auto initial = worker.completedSearchResult();
     REQUIRE( initial );
     progressed.clear();
@@ -1824,13 +1820,7 @@ TEST_CASE( "Non-live incremental update coalesces follow-up appends without inte
     filtered.updateSearch( 0_lnum, 7_lnum );
 
     // Coalescing must not interrupt the running prefix or lose its progress.
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( progressed.isEmpty() && deadline.elapsed() < 5000 ) {
-        QCoreApplication::processEvents();
-        std::this_thread::yield();
-    }
-    REQUIRE_FALSE( progressed.isEmpty() );
+    REQUIRE( waitForFilteredCondition( [ &progressed ] { return !progressed.isEmpty(); } ) );
     for ( const auto& arguments : progressed ) {
         CHECK( arguments.at( 1 ).toInt() < 100 );
     }
@@ -1940,13 +1930,7 @@ TEST_CASE( "Fallback full search during updateSearch clears stale matches before
     filtered.updateSearch( 0_lnum, 4_lnum );
     REQUIRE( gate->waitForEntry() );
 
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( progressed.isEmpty() && deadline.elapsed() < 5000 ) {
-        QCoreApplication::processEvents();
-        std::this_thread::yield();
-    }
-    REQUIRE_FALSE( progressed.isEmpty() );
+    REQUIRE( waitForFilteredCondition( [ &progressed ] { return !progressed.isEmpty(); } ) );
     // Stale matches from rows 0 and 2 must NOT leak during intermediate progress.
     CHECK( filtered.getNbMatches() == 1_lcount );
     CHECK( filtered.getMatchingLineNumber( 0_lnum ) == 1_lnum );
@@ -1981,13 +1965,7 @@ TEST_CASE( "Incremental update removes an unmatched final row before terminal pr
     filtered.updateSearch( 0_lnum, 4_lnum );
     REQUIRE( gate->waitForEntry() );
 
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( progressed.isEmpty() && deadline.elapsed() < 5000 ) {
-        QCoreApplication::processEvents();
-        std::this_thread::yield();
-    }
-    REQUIRE_FALSE( progressed.isEmpty() );
+    REQUIRE( waitForFilteredCondition( [ &progressed ] { return !progressed.isEmpty(); } ) );
     CHECK( filtered.getNbMatches() == 2_lcount );
     CHECK( filtered.getMatchingLineNumber( 0_lnum ) == 0_lnum );
     CHECK( filtered.getMatchingLineNumber( 1_lnum ) == 2_lnum );

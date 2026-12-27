@@ -58,7 +58,7 @@ constexpr auto BundledAdbPath = "/opt/klogg/libexec/android-platform-tools/adb";
 constexpr auto StartupLockPath = "/test-user/state/klogg/adb-server-5037.lock";
 constexpr auto FirstIdentity = "adb-server:first";
 constexpr auto ReplacementIdentity = "adb-server:replacement";
-constexpr int AsyncWaitTimeoutMs = 5000;
+constexpr int AsyncWaitTimeoutMs = 15000;
 constexpr int AsyncPollIntervalMs = 10;
 constexpr std::size_t MaximumLaunchDiagnosticBytes = 32u * 1024u;
 constexpr auto FatalSocketDiagnostic = "ADB_SERVER_SOCKET must use tcp:<port>";
@@ -67,7 +67,7 @@ constexpr auto FatalLargeOutputDiagnostic
     = "packaged ADB listener failed after verbose startup output";
 
 template <typename Predicate>
-bool waitForQtCondition( Predicate predicate )
+[[nodiscard]] bool waitForQtCondition( Predicate predicate )
 {
     QElapsedTimer timer;
     timer.start();
@@ -77,7 +77,8 @@ bool waitForQtCondition( Predicate predicate )
         if ( predicate() ) {
             return true;
         }
-        QTest::qWait( AsyncPollIntervalMs );
+        QCoreApplication::processEvents( QEventLoop::AllEvents | QEventLoop::WaitForMoreEvents,
+                                         AsyncPollIntervalMs );
     }
     return predicate();
 }

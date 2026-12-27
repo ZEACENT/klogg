@@ -795,7 +795,7 @@ struct CrawlerWidget::access_by<CrawlerWidgetPrivate> {
             height += 300;
             crawler->filteredView_->setFixedSize( 900, height );
             crawler->logMainView_->setFixedSize( 900, height );
-            QTest::qWait( 10 );
+            QTest::qWait( 10 ); // lint-allow: test-timing -- geometry sweep step waiting for widget layout resize
             render();
             if ( const int y = scan(); y >= 0 ) {
                 return y;
@@ -1551,8 +1551,8 @@ SCENARIO( "Crawler widget search", "[ui]" )
     crawlerVisitor.crawler.reset( static_cast<CrawlerWidget*>(
         session.open( file.fileName(), []() { return new CrawlerWidget(); } ) ) );
 
-    waitUiState( [ & ]() { return crawlerVisitor.getLogNbLines().get() == SL_NB_LINES; } );
-    waitUiState( [ & ]() { return crawlerVisitor.isLoadingFinished(); } );
+    REQUIRE( waitUiState( [ & ]() { return crawlerVisitor.getLogNbLines().get() == SL_NB_LINES; } ) );
+    REQUIRE( waitUiState( [ & ]() { return crawlerVisitor.isLoadingFinished(); } ) );
 
     crawlerVisitor.render();
 
@@ -1692,7 +1692,7 @@ SCENARIO( "Crawler widget search", "[ui]" )
 
             crawlerVisitor.runSearch();
 
-            waitUiState( [ & ]() { return crawlerVisitor.getLogFilteredNbLines().get() == 1; } );
+            REQUIRE( waitUiState( [ & ]() { return crawlerVisitor.getLogFilteredNbLines().get() == 1; } ) );
 
             THEN( "single line match" )
             {
@@ -1797,7 +1797,7 @@ SCENARIO( "Crawler widget search", "[ui]" )
         {
             crawlerVisitor.setSearchPattern( "10" );
             crawlerVisitor.runSearch();
-            waitUiState( [ & ]() { return crawlerVisitor.getLogFilteredNbLines().get() == 1; } );
+            REQUIRE( waitUiState( [ & ]() { return crawlerVisitor.getLogFilteredNbLines().get() == 1; } ) );
 
             crawlerVisitor.setTextWrap( false );
             crawlerVisitor.resizeViews( 200, 120 );
@@ -2372,7 +2372,7 @@ SCENARIO( "Live source search auto-refresh is throttled", "[ui][live]" )
     visitor.crawler.reset( static_cast<CrawlerWidget*>(
         session.openAdbLogcat( adbSession, []() { return new CrawlerWidget(); }, false ) ) );
 
-    waitUiState( [ & ]() { return visitor.isLoadingFinished(); } );
+    REQUIRE( waitUiState( [ & ]() { return visitor.isLoadingFinished(); } ) );
 
     auto* logData = dynamic_cast<LogData*>( visitor.rawLogData() );
     REQUIRE( logData != nullptr );
@@ -2388,7 +2388,7 @@ SCENARIO( "Live source search auto-refresh is throttled", "[ui][live]" )
             QStringLiteral( "seed log line %1\n" ).arg( i, 6, 10, QChar( '0' ) ).toUtf8() );
     }
     liveSink->appendUtf8( seedData );
-    QTest::qWait( 200 );
+    REQUIRE( waitUiState( [ & ]() { return logData->getNbLine().get() == 5000; } ) );
 
     // Start a search with auto-refresh
     visitor.setSearchPattern( "seed" );
@@ -2417,11 +2417,24 @@ SCENARIO( "Live source search auto-refresh is throttled", "[ui][live]" )
             }
             liveSink->appendUtf8( batch );
             batchCount++;
-            QTest::qWait( 5 );
+            QTest::qWait( 5 ); // lint-allow: test-timing -- sustained 2s streaming burst to exercise 250ms auto-refresh throttle
         }
 
-        // Let any pending searches finish
-        QTest::qWait( 500 );
+        // Wait deterministically for the live index and any pending throttled
+        // search update to settle.
+        const auto expectedLines = static_cast<uint64_t>( 5000 + batchCount * 20 );
+        REQUIRE( waitUiState( [ & ]() {
+            return logData->getNbLine().get() >= expectedLines
+                   && !visitor.rawFilteredData()->hasPendingPublicationsForTest();
+        } ) );
+        REQUIRE( waitUiState( [ & ]() {
+            for ( int i = 0; i < searchSpy.count(); ++i ) {
+                if ( searchSpy.at( i ).at( 1 ).toInt() == 100 ) {
+                    return true;
+                }
+            }
+            return false;
+        } ) );
 
         // Count completed searches (progress == 100)
         int completions = 0;
@@ -2438,6 +2451,7 @@ SCENARIO( "Live source search auto-refresh is throttled", "[ui][live]" )
             // With throttle (250ms interval): max ~2000/250 = 8 fires plus
             // the initial search, so ~9 completions; cap at 12 with margin.
             INFO( "batchCount=" << batchCount << " completions=" << completions );
+            REQUIRE( completions >= 1 );
             REQUIRE( completions <= 12 );
         }
     }
@@ -3250,20 +3264,18 @@ SCENARIO( "Selection uses selectionChanged flag instead of cache invalidation", 
     crawlerVisitor.render();
 
     // Process deferred updates from initial paint (scrollbar init + forceRefresh cycle)
-    for ( int i = 0; i < 5; ++i ) {
+    // until the rendered text cache stabilizes.
+    REQUIRE( waitUiState( [ & ]() {
         QCoreApplication::sendPostedEvents( nullptr, QEvent::MetaCall );
-        QTest::qWait( 20 );
-    }
+        if ( crawlerVisitor.mainTextAreaCacheInvalid() ) {
+            crawlerVisitor.render();
+            QCoreApplication::sendPostedEvents( nullptr, QEvent::MetaCall );
+        }
+        return !crawlerVisitor.mainTextAreaCacheInvalid();
+    } ) );
 
     GIVEN( "a rendered log file with valid text cache" )
     {
-        // Verify cache is valid before the test action
-        if ( crawlerVisitor.mainTextAreaCacheInvalid() ) {
-            // Force a final paint to stabilize the cache
-            crawlerVisitor.render();
-            QCoreApplication::sendPostedEvents( nullptr, QEvent::MetaCall );
-            QTest::qWait( 20 );
-        }
         REQUIRE_FALSE( crawlerVisitor.mainTextAreaCacheInvalid() );
 
         WHEN( "clicking to select a different line" )
@@ -4059,8 +4071,8 @@ SCENARIO( "Crawler widget color labels apply to the selection in all views",
     crawlerVisitor.crawler.reset( static_cast<CrawlerWidget*>(
         session.open( file.fileName(), []() { return new CrawlerWidget(); } ) ) );
 
-    waitUiState( [ & ]() { return crawlerVisitor.getLogNbLines().get() == SL_NB_LINES; } );
-    waitUiState( [ & ]() { return crawlerVisitor.isLoadingFinished(); } );
+    REQUIRE( waitUiState( [ & ]() { return crawlerVisitor.getLogNbLines().get() == SL_NB_LINES; } ) );
+    REQUIRE( waitUiState( [ & ]() { return crawlerVisitor.isLoadingFinished(); } ) );
 
     GIVEN( "a single-line selection in the filtered view" )
     {

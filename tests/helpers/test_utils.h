@@ -6,8 +6,13 @@
 #include <string>
 
 #include <QByteArray>
+#include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QEvent>
+#include <QEventLoop>
 #include <QSignalSpy>
 #include <QTest>
+#include <QTimer>
 
 #include <catch2/catch.hpp>
 
@@ -36,7 +41,7 @@ inline void pressConfiguredShortcut( QWidget* target, const std::string& action 
         const auto modifiers = static_cast<Qt::KeyboardModifiers>(
             combined & static_cast<int>( Qt::KeyboardModifierMask ) );
         QTest::keyClick( target, key, modifiers );
-        QTest::qWait( 20 );
+        QTest::qWait( 20 ); // lint-allow: test-timing -- brief chord pacing between multi-chord keyClick events
     }
 }
 
@@ -178,7 +183,7 @@ class SafeQSignalSpy {
         return spy_ ? spy_->count() : 0;
     }
 
-    bool wait( int timeout = 5000 )
+    [[nodiscard]] bool wait( int timeout = 5000 )
     {
         return spy_ && spy_->wait( timeout );
     }
@@ -205,7 +210,7 @@ class SafeQSignalSpy {
         return spy_ && spy_->isValid();
     }
 
-    bool safeWait( int timeout = 10000 ) {
+    [[nodiscard]] bool safeWait( int timeout = 10000 ) {
         // If it has already been received
         bool result = count() > 0;
         if ( ! result ) {
@@ -267,15 +272,47 @@ class ScopedRegexpEngine {
     RegexpEngine previousEngine_;
 };
 
-template<typename F>
-bool waitUiState(F&& checkFunc ) {
-    for ( auto time = 0; time < 10000; time += 100 ) {
+template <typename F>
+inline void runQueuedOnUiThread( F&& func )
+{
+    bool completed = false;
+    QEventLoop loop;
+    QTimer::singleShot( 0, Qt::PreciseTimer, QCoreApplication::instance(), [ & ] {
+        func();
+        completed = true;
+        loop.quit();
+    } );
+    if ( !completed ) {
+        loop.exec();
+    }
+    QCoreApplication::processEvents( QEventLoop::AllEvents );
+}
+
+inline void drainDeferredDeletes( int maxPasses = 16 )
+{
+    for ( int pass = 0; pass < maxPasses; ++pass ) {
+        QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
+        QCoreApplication::processEvents( QEventLoop::AllEvents );
+    }
+    QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
+}
+
+template <typename F>
+[[nodiscard]] bool waitUiState( F&& checkFunc, int timeoutMs = kAsyncCompletionTimeoutMs )
+{
+    QElapsedTimer timer;
+    timer.start();
+    while ( timer.elapsed() < timeoutMs ) {
         if ( checkFunc() ) {
             return true;
         }
-        QTest::qWait( 100 );
+        QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );
+        if ( checkFunc() ) {
+            return true;
+        }
+        QTest::qWait( 10 ); // lint-allow: test-timing -- shared predicate poll slice bounded by kAsyncCompletionTimeoutMs
     }
-    return false;
-};
+    return checkFunc();
+}
 
 #endif

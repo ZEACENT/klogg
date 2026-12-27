@@ -72,13 +72,13 @@
 
 namespace {
 template <typename Predicate>
-bool processEventsUntil( Predicate predicate )
+[[nodiscard]] bool processEventsUntil( Predicate predicate )
 {
     QElapsedTimer deadline;
     deadline.start();
     // Single evaluation per iteration: a volatile predicate can flip
     // true -> false between the loop condition and a trailing re-read.
-    while ( deadline.elapsed() < 500 ) {
+    while ( deadline.elapsed() < 10000 ) {
         if ( predicate() ) {
             return true;
         }

@@ -95,7 +95,7 @@ TEST_CASE( "FileWatcher named slot accepts queued cross-thread notifications" )
     auto& watcher = FileWatcher::getFileWatcher();
     REQUIRE( watcher.metaObject()->indexOfSlot( "fileChangedOnDisk(QString)" ) >= 0 );
 
-    QSignalSpy changedSpy{ &watcher, &FileWatcher::fileChanged };
+    SafeQSignalSpy changedSpy{ &watcher, &FileWatcher::fileChanged };
     REQUIRE( changedSpy.isValid() );
     const QString changedFile = QStringLiteral( "queued-slot-regression.log" );
     std::atomic<bool> invoked{ false };
@@ -107,23 +107,30 @@ TEST_CASE( "FileWatcher named slot accepts queued cross-thread notifications" )
     notifier.join();
     REQUIRE( invoked.load() );
 
-    QElapsedTimer timer;
-    timer.start();
-    bool delivered = false;
-    while ( timer.elapsed() < 2000 && !delivered ) {
-        const auto remaining = 2000 - static_cast<int>( timer.elapsed() );
-        if ( remaining <= 0 ) {
-            break;
-        }
-        changedSpy.wait( qMin( 100, remaining ) );
-        for ( const auto& signal : changedSpy ) {
-            if ( signal.at( 0 ).toString() == changedFile ) {
-                delivered = true;
-                break;
+    const auto hasChangedFile = [ & ] {
+        for ( int i = 0; i < changedSpy.count(); ++i ) {
+            if ( changedSpy.at( i ).at( 0 ).toString() == changedFile ) {
+                return true;
             }
         }
+        return false;
+    };
+    QEventLoop loop;
+    QTimer deadline;
+    deadline.setSingleShot( true );
+    deadline.setTimerType( Qt::PreciseTimer );
+    QObject::connect( &deadline, &QTimer::timeout, &loop, &QEventLoop::quit );
+    QObject::connect( &watcher, &FileWatcher::fileChanged, &loop,
+                      [ & ]( const QString& path ) {
+                          if ( path == changedFile ) {
+                              loop.quit();
+                          }
+                      } );
+    deadline.start( kAsyncCompletionTimeoutMs );
+    if ( !hasChangedFile() ) {
+        loop.exec();
     }
-    REQUIRE( delivered );
+    REQUIRE( hasChangedFile() );
 }
 
 TEST_CASE( "FileWatcher addFile returns immediately without blocking caller" )
@@ -234,7 +241,7 @@ TEST_CASE( "FileWatcher polling detects same-size same-mtime inode replacement",
     watcher.updateConfiguration();
     watcher.waitUntilIdleForTest();
 
-    QSignalSpy changedSpy{ &watcher, &FileWatcher::fileChanged };
+    SafeQSignalSpy changedSpy{ &watcher, &FileWatcher::fileChanged };
     REQUIRE( changedSpy.isValid() );
 
     int ownerToken = 0;
@@ -256,22 +263,33 @@ TEST_CASE( "FileWatcher polling detects same-size same-mtime inode replacement",
     REQUIRE( QFileInfo{ targetPath }.lastModified() == originalMtime );
 
     changedSpy.clear();
-    REQUIRE( QMetaObject::invokeMethod( &watcher, "checkWatches", Qt::DirectConnection ) );
-    watcher.waitUntilIdleForTest();
-
-    QElapsedTimer deadline;
-    deadline.start();
-    bool notified = false;
-    while ( !notified && deadline.elapsed() < 2000 ) {
-        QCoreApplication::processEvents();
-        for ( const auto& args : changedSpy ) {
-            if ( args.at( 0 ).toString() == QDir::cleanPath( targetPath ) ) {
-                notified = true;
-                break;
+    const QString expectedPath = QDir::cleanPath( targetPath );
+    const auto hasExpectedPath = [ & ] {
+        for ( int i = 0; i < changedSpy.count(); ++i ) {
+            if ( changedSpy.at( i ).at( 0 ).toString() == expectedPath ) {
+                return true;
             }
         }
-        std::this_thread::yield();
+        return false;
+    };
+    QEventLoop loop;
+    QTimer deadline;
+    deadline.setSingleShot( true );
+    deadline.setTimerType( Qt::PreciseTimer );
+    QObject::connect( &deadline, &QTimer::timeout, &loop, &QEventLoop::quit );
+    QObject::connect( &watcher, &FileWatcher::fileChanged, &loop,
+                      [ & ]( const QString& path ) {
+                          if ( path == expectedPath ) {
+                              loop.quit();
+                          }
+                      } );
+    REQUIRE( QMetaObject::invokeMethod( &watcher, "checkWatches", Qt::DirectConnection ) );
+    watcher.waitUntilIdleForTest();
+    deadline.start( kAsyncCompletionTimeoutMs );
+    if ( !hasExpectedPath() ) {
+        loop.exec();
     }
+    const bool notified = hasExpectedPath();
     watcher.removeFile( targetPath, &ownerToken );
     watcher.waitUntilIdleForTest();
     CHECK( notified );

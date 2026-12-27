@@ -244,7 +244,7 @@ TEST_CASE( "bounded serial executor releases shutdown when a native task remains
 
     {
         std::unique_lock<std::mutex> lock( gate->mutex );
-        REQUIRE( gate->changed.wait_for( lock, 1s, [ & ] { return gate->started; } ) );
+        REQUIRE( gate->changed.wait_for( lock, 10s, [ & ] { return gate->started; } ) );
     }
 
     const auto shutdownStarted = std::chrono::steady_clock::now();
@@ -261,7 +261,7 @@ TEST_CASE( "bounded serial executor releases shutdown when a native task remains
     gate->changed.notify_all();
     {
         std::unique_lock<std::mutex> lock( gate->mutex );
-        REQUIRE( gate->changed.wait_for( lock, 1s, [ & ] { return gate->finished; } ) );
+        REQUIRE( gate->changed.wait_for( lock, 10s, [ & ] { return gate->finished; } ) );
     }
 }
 

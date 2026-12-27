@@ -1698,14 +1698,9 @@ SCENARIO( "rapid updateSearch calls do not lose search results",
         progress = progressArgs.at( 1 ).toInt();
     } while ( progress < 100 );
 
-    // Drain
-    QElapsedTimer drainTimer;
-    drainTimer.start();
-    while ( drainTimer.elapsed() < 3000 ) {
-        if ( !searchProgressSpy.wait( 500 ) ) {
-            break;
-        }
-    }
+    // Wait deterministically for all queued worker publications to settle.
+    REQUIRE( waitUiState(
+        [ &filtered_data ] { return !filtered_data->hasPendingPublicationsForTest(); } ) );
 
     // The results must still be present and non-zero.
     // In the buggy behavior, rapid updateSearch calls bump the generation
@@ -1776,13 +1771,8 @@ SCENARIO( "regex search with various patterns produces correct results",
             ++consumedSignals;
             progress = progressArgs.at( 1 ).toInt();
         } while ( progress < 100 );
-        QElapsedTimer drainTimer;
-        drainTimer.start();
-        while ( drainTimer.elapsed() < 3000 ) {
-            if ( !searchProgressSpy.wait( 500 ) ) {
-                break;
-            }
-        }
+        REQUIRE( waitUiState(
+            [ &filtered_data ] { return !filtered_data->hasPendingPublicationsForTest(); } ) );
         REQUIRE( filtered_data->getNbMatches() == 500_lcount );
     }
 }
@@ -1863,13 +1853,8 @@ SCENARIO( "runSearch followed by updateSearch preserves results",
         progress = progressArgs.at( 1 ).toInt();
     } while ( progress < 100 );
 
-    QElapsedTimer drainTimer;
-    drainTimer.start();
-    while ( drainTimer.elapsed() < 3000 ) {
-        if ( !searchProgressSpy.wait( 500 ) ) {
-            break;
-        }
-    }
+    REQUIRE( waitUiState(
+        [ &filtered_data ] { return !filtered_data->hasPendingPublicationsForTest(); } ) );
 
     // After updateSearch, the same matches should still be present
     const auto matchesAfterUpdate = filtered_data->getNbMatches();

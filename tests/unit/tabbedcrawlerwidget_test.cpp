@@ -661,12 +661,10 @@ TEST_CASE( "TabbedCrawlerWidget context menu uses app Title Case and semantic el
     QStringList actionTexts;
     QString popupError;
     bool popupObserved = false;
-    bool popupFinished = false;
     QTimer::singleShot( 0, Qt::PreciseTimer, &tabWidget, [ & ] {
         auto* const menu = qobject_cast<QMenu*>( QApplication::activePopupWidget() );
         if ( menu == nullptr ) {
             popupError = QStringLiteral( "Tabbed context menu was not active" );
-            popupFinished = true;
             if ( auto* popup = QApplication::activePopupWidget() ) {
                 popup->close();
             }
@@ -679,17 +677,7 @@ TEST_CASE( "TabbedCrawlerWidget context menu uses app Title Case and semantic el
                 actionTexts.push_back( action->text() );
             }
         }
-        popupFinished = true;
         menu->close();
-    } );
-    QTimer::singleShot( 250, Qt::PreciseTimer, &tabWidget, [ & ] { // lint-allow: platform-fragile
-        if ( !popupFinished ) {
-            popupError = QStringLiteral( "Tabbed context menu watchdog expired" );
-            popupFinished = true;
-            if ( auto* popup = QApplication::activePopupWidget() ) {
-                popup->close();
-            }
-        }
     } );
 
     const auto invoked

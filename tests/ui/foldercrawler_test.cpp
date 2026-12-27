@@ -117,20 +117,13 @@ QString makeFile( const QTemporaryDir& dir, const QString& name, int totalLines,
     return writeFile( dir, name, bytes );
 }
 
-// Pump the event loop in small steps until `predicate` is true or `timeoutMs`
-// elapses. Needed because the folder search runs on a worker thread and
-// delivers its results via a queued signal processed by the event loop.
-bool waitFor( const std::function<bool()>& predicate, int timeoutMs = 5000 )
+// Pump the event loop until `predicate` is true or `timeoutMs` elapses.
+// Needed because the folder search runs on a worker thread and delivers its
+// results via a queued signal processed by the event loop.
+[[nodiscard]] bool waitFor( const std::function<bool()>& predicate,
+                            int timeoutMs = kAsyncCompletionTimeoutMs )
 {
-    QElapsedTimer t;
-    t.start();
-    while ( !predicate() ) {
-        if ( t.elapsed() > timeoutMs ) {
-            return false;
-        }
-        QTest::qWait( 50 );
-    }
-    return true;
+    return waitUiState( predicate, timeoutMs );
 }
 
 void selectResultRowAndWaitForFile( FolderCrawlerWidget& widget, LineNumber row,
@@ -3408,12 +3401,10 @@ TEST_CASE( "Folder log-view context menu uses app Title Case and semantic ellips
     QStringList actionTexts;
     QString popupError;
     bool popupObserved = false;
-    bool popupFinished = false;
     QTimer::singleShot( 0, Qt::PreciseTimer, view, [ & ] {
         auto* const menu = Access::popupMenu( view );
         if ( menu == nullptr || !menu->isVisible() ) {
             popupError = QStringLiteral( "Folder log-view context menu was not visible" );
-            popupFinished = true;
             if ( menu != nullptr ) {
                 menu->close();
             }
@@ -3440,20 +3431,7 @@ TEST_CASE( "Folder log-view context menu uses app Title Case and semantic ellips
             }
         };
         collectMenuTexts( menu );
-        popupFinished = true;
         menu->close();
-    } );
-    QTimer::singleShot( 250, Qt::PreciseTimer, view, [ & ] { // lint-allow: platform-fragile
-        if ( !popupFinished ) {
-            popupError = QStringLiteral( "Folder log-view context menu watchdog expired" );
-            popupFinished = true;
-            if ( auto* menu = Access::popupMenu( view ) ) {
-                menu->close();
-            }
-            if ( auto* popup = QApplication::activePopupWidget() ) {
-                popup->close();
-            }
-        }
     } );
 
     QTest::mouseClick( view->viewport(), Qt::RightButton, Qt::NoModifier, menuPoint );
@@ -5493,7 +5471,7 @@ TEST_CASE( "FolderCrawlerWidget a cached file's re-index cannot hijack a pending
     while ( widget.currentMainFilePath() != b && openBudget.elapsed() < 30000 ) {
         // The wait paces deliberate overlapping A re-index notifications; it is
         // not the completion boundary for B's open.
-        QTest::qWait( 100 ); // lint-allow: platform-fragile
+        QTest::qWait( 100 ); // lint-allow: test-timing -- paces overlapping cached-file re-index notifications while opening B (lint-allow: platform-fragile)
         appendLine( a );
         REQUIRE( notifyChanged( cachedAData, a ) );
     }

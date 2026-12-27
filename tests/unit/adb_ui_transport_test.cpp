@@ -216,9 +216,15 @@ public:
         observation->generation = generation;
         observation->elapsed.start();
         startupObservation_ = observation;
+        QEventLoop startLoop;
+        QTimer startDeadline;
+        startDeadline.setSingleShot( true );
+        startDeadline.setTimerType( Qt::PreciseTimer );
+        QObject::connect( &startDeadline, &QTimer::timeout, &startLoop, &QEventLoop::quit );
         const auto stateConnection = QObject::connect(
             this, &LiveSourceTransport::stateChanged, this,
-            [ this, observation ]( Generation reportedGeneration, LiveSourceTransport::State state ) {
+            [ this, observation, &startLoop ]( Generation reportedGeneration,
+                                               LiveSourceTransport::State state ) {
                 if ( reportedGeneration != observation->generation ) {
                     return;
                 }
@@ -231,6 +237,7 @@ public:
                     if ( state == LiveSourceTransport::State::Error ) {
                         observation->terminalError = boundedStartupText( this->lastError() );
                     }
+                    startLoop.quit();
                 }
             } );
         const auto errorConnection = QObject::connect(
@@ -243,10 +250,9 @@ public:
             } );
 
         this->start( generation );
-        QElapsedTimer deadline;
-        deadline.start();
-        while ( !observation->completed && deadline.elapsed() < 6000 ) {
-            QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );
+        startDeadline.start( kAsyncCompletionTimeoutMs );
+        if ( !observation->completed ) {
+            startLoop.exec();
         }
         QObject::disconnect( stateConnection );
         QObject::disconnect( errorConnection );
@@ -688,24 +694,51 @@ private:
     ClearFlowConfig config_;
 };
 
-// Transport teardown retires QProcess objects with deleteLater(), which only
-// takes effect once a DeferredDelete event is delivered. A late process signal
-// or a ~QProcess destruction cascade arriving during the final pass posts new
-// deferred deletions that no later pass delivers, and LeakSanitizer then
-// reports the retired QProcess at binary exit (CI ubuntu-22.04-asan-ubsan-lsan
-// flake, seen twice with the identical 6675-bytes/26-allocations signature).
-// Qt 6 has no public API to query the posted-event queue, so make teardown
-// deterministic by construction: alternate explicit DeferredDelete delivery
-// with processEvents (which drains the posted queue to a fixpoint, cascades
-// included) and always end on processEvents, never on sendPostedEvents.
-void drainLiveSourceEvents( int settleMs )
+template <typename Predicate>
+[[nodiscard]] bool waitForTransportCondition( LiveSourceTransport& transport,
+                                              Predicate&& predicate,
+                                              int timeoutMs = kAsyncCompletionTimeoutMs )
 {
-    QCoreApplication::processEvents();
-    QTest::qWait( settleMs );
-    for ( auto pass = 0; pass < 4; ++pass ) {
-        QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
-        QCoreApplication::processEvents();
+    if ( predicate() ) {
+        return true;
     }
+    QEventLoop loop;
+    QTimer deadline;
+    deadline.setSingleShot( true );
+    deadline.setTimerType( Qt::PreciseTimer );
+    QObject::connect( &deadline, &QTimer::timeout, &loop, &QEventLoop::quit );
+    const auto check = [ & ] {
+        if ( predicate() ) {
+            loop.quit();
+        }
+    };
+    const auto stateConn
+        = QObject::connect( &transport, &LiveSourceTransport::stateChanged, &loop, check );
+    const auto errorConn
+        = QObject::connect( &transport, &LiveSourceTransport::errorOccurred, &loop, check );
+    const auto bytesConn
+        = QObject::connect( &transport, &LiveSourceTransport::bytesReceived, &loop, check );
+    const auto stoppedConn
+        = QObject::connect( &transport, &LiveSourceTransport::stopped, &loop, check );
+    deadline.start( timeoutMs );
+    if ( !predicate() ) {
+        loop.exec();
+    }
+    QObject::disconnect( stateConn );
+    QObject::disconnect( errorConn );
+    QObject::disconnect( bytesConn );
+    QObject::disconnect( stoppedConn );
+    return predicate();
+}
+
+template <typename Transport>
+void stopAndDrainTransport( Transport& transport )
+{
+    SafeQSignalSpy stoppedSpy( &transport,
+                               SIGNAL( stopped( LiveSourceTransport::Generation, quint64 ) ) );
+    transport.stopCurrent();
+    REQUIRE( stoppedSpy.safeWait( kAsyncCompletionTimeoutMs ) );
+    drainDeferredDeletes();
 }
 
 bool hasFutureWatcherChild( const QObject& object )
@@ -1016,16 +1049,15 @@ TEST_CASE( "ProcessLiveSourceTransport removes detached stderr captures after di
     const auto detachedPath = transport.stderrFilePathForTest();
     REQUIRE( QFileInfo::exists( detachedPath ) );
 
+    SafeQSignalSpy stoppedSpy( &transport,
+                               SIGNAL( stopped( LiveSourceTransport::Generation, quint64 ) ) );
     transport.stopCurrent();
     REQUIRE( transport.stderrFilePathForTest() != detachedPath );
     REQUIRE( QFileInfo::exists( transport.stderrFilePathForTest() ) );
 
-    QElapsedTimer cleanupTimer;
-    cleanupTimer.start();
-    while ( QFileInfo::exists( detachedPath ) && cleanupTimer.elapsed() < 3000 ) {
-        QCoreApplication::processEvents();
-        QTest::qWait( 10 );
-    }
+    REQUIRE( stoppedSpy.safeWait( kAsyncCompletionTimeoutMs ) );
+    drainDeferredDeletes();
+    REQUIRE( waitUiState( [ & ] { return !QFileInfo::exists( detachedPath ); } ) );
     CHECK_FALSE( QFileInfo::exists( detachedPath ) );
 }
 
@@ -1221,7 +1253,7 @@ TEST_CASE( "IosLogProcessTransport PTY wrapper forces ANSI output from script-em
                   "  echo 'NO_ANSI 12:00:00 App Hello'\n"
                   "fi\n"
                   "echo 'STDERR_LEAK pymobiledevice3 ERROR Device not found' >&2\n"
-                  "sleep 5\n" );
+                  "read _dummy\n" );
     script.close();
     REQUIRE( script.setPermissions( QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner ) );
 
@@ -1229,25 +1261,14 @@ TEST_CASE( "IosLogProcessTransport PTY wrapper forces ANSI output from script-em
     {
         TestIosLogProcessTransport colorTransport( scriptPath, QStringLiteral( "DEVICE_UDID" ),
                                                    QString{}, true );
-        SafeQSignalSpy bytesSpy(
-            &colorTransport,
-            SIGNAL( bytesReceived( LiveSourceTransport::Generation, QByteArray ) ) );
+        QByteArray accumulated;
+        QObject::connect( &colorTransport, &LiveSourceTransport::bytesReceived,
+                          [ &accumulated ]( LiveSourceTransport::Generation,
+                                            const QByteArray& chunk ) { accumulated += chunk; } );
 
         REQUIRE( colorTransport.startAndWait() );
-
-        QByteArray accumulated;
-        QElapsedTimer deadline;
-        deadline.start();
-        while ( deadline.elapsed() < 3000 ) {
-            QCoreApplication::processEvents();
-            QTest::qWait( 50 );
-            if ( bytesSpy.count() > 0 ) {
-                for ( int i = 0; i < bytesSpy.count(); ++i ) {
-                    accumulated += bytesSpy.at( i ).at( 1 ).toByteArray();
-                }
-                break;
-            }
-        }
+        REQUIRE( waitForTransportCondition( colorTransport,
+                                            [ & ] { return accumulated.contains( '\n' ); } ) );
 
         INFO( "Accumulated bytes: " << accumulated.toStdString() );
         // Must contain the ANSI escape code (0x1b) — proving the PTY wrapper
@@ -1260,35 +1281,21 @@ TEST_CASE( "IosLogProcessTransport PTY wrapper forces ANSI output from script-em
         // the inner command's stderr to the transport's temp file.
         REQUIRE_FALSE( accumulated.contains( QByteArrayLiteral( "STDERR_LEAK" ) ) );
 
-        colorTransport.stopCurrent();
-        QCoreApplication::processEvents();
-        QTest::qWait( 500 );
-        QCoreApplication::processEvents();
+        stopAndDrainTransport( colorTransport );
     }
 
     // Without ANSI (no script wrapper), the process should NOT emit ANSI codes.
     {
         TestIosLogProcessTransport plainTransport( scriptPath, QStringLiteral( "DEVICE_UDID" ),
                                                    QString{}, false );
-        SafeQSignalSpy bytesSpy(
-            &plainTransport,
-            SIGNAL( bytesReceived( LiveSourceTransport::Generation, QByteArray ) ) );
+        QByteArray accumulated;
+        QObject::connect( &plainTransport, &LiveSourceTransport::bytesReceived,
+                          [ &accumulated ]( LiveSourceTransport::Generation,
+                                            const QByteArray& chunk ) { accumulated += chunk; } );
 
         REQUIRE( plainTransport.startAndWait() );
-
-        QByteArray accumulated;
-        QElapsedTimer deadline;
-        deadline.start();
-        while ( deadline.elapsed() < 3000 ) {
-            QCoreApplication::processEvents();
-            QTest::qWait( 50 );
-            if ( bytesSpy.count() > 0 ) {
-                for ( int i = 0; i < bytesSpy.count(); ++i ) {
-                    accumulated += bytesSpy.at( i ).at( 1 ).toByteArray();
-                }
-                break;
-            }
-        }
+        REQUIRE( waitForTransportCondition( plainTransport,
+                                            [ & ] { return accumulated.contains( '\n' ); } ) );
 
         INFO( "Accumulated bytes: " << accumulated.toStdString() );
         // Must NOT contain ANSI escape codes — plain pipe, no TTY.
@@ -1298,10 +1305,7 @@ TEST_CASE( "IosLogProcessTransport PTY wrapper forces ANSI output from script-em
         // Without the PTY wrapper, stderr goes to the temp file too — no leak.
         REQUIRE_FALSE( accumulated.contains( QByteArrayLiteral( "STDERR_LEAK" ) ) );
 
-        plainTransport.stopCurrent();
-        QCoreApplication::processEvents();
-        QTest::qWait( 500 );
-        QCoreApplication::processEvents();
+        stopAndDrainTransport( plainTransport );
     }
 #else
     SUCCEED( "PTY wrapper test is macOS-only." );
@@ -1793,13 +1797,15 @@ public:
 
     Command streamingCommand() const override
     {
+        // Park on stdin EOF so the real OS process stays alive through startup
+        // grace, then exits cleanly with code 0 as soon as triggerUnexpectedCleanExit()
+        // closes its write channel.
 #ifdef Q_OS_WIN
         return { QStringLiteral( "cmd" ),
-                 { QStringLiteral( "/c" ),
-                   QStringLiteral( "ping -n 4 127.0.0.1 > nul & exit /b 0" ) } };
+                 { QStringLiteral( "/c" ), QStringLiteral( "set /p _eof= & exit /b 0" ) } };
 #else
         return { QStringLiteral( "/bin/sh" ),
-                 { QStringLiteral( "-c" ), QStringLiteral( "sleep 0.5; exit 0" ) } };
+                 { QStringLiteral( "-c" ), QStringLiteral( "read _eof; exit 0" ) } };
 #endif
     }
 
@@ -1811,6 +1817,23 @@ public:
         return { QStringLiteral( "true" ), {} };
 #endif
     }
+
+    void triggerUnexpectedCleanExit()
+    {
+        REQUIRE( activeProcess_ != nullptr );
+        activeProcess_->closeWriteChannel();
+        activeProcess_ = nullptr;
+    }
+
+protected:
+    void startProcessAsync( QProcess& process ) override
+    {
+        activeProcess_ = &process;
+        GenerationDrivenProcessTransport<ProcessLiveSourceTransport>::startProcessAsync( process );
+    }
+
+private:
+    QPointer<QProcess> activeProcess_;
 };
 
 // Exits during startup after writing a recognizable line to stderr — exercises
@@ -1909,6 +1932,31 @@ public:
         REQUIRE( pendingProcess_ != nullptr );
         auto* const process = pendingProcess_;
         pendingProcess_ = nullptr;
+        if ( mode_ == Mode::StderrFailure ) {
+            // Write directly to the transport's stderr capture file and emit
+            // started -> finished(13) deterministically so slow shell startup
+            // cannot race the post-start grace window.
+            QFile capture( stderrFilePath() );
+            REQUIRE( capture.open( QIODevice::WriteOnly | QIODevice::Truncate ) );
+            const auto payload = QByteArrayLiteral( "startup-boom\n" );
+            REQUIRE( capture.write( payload ) == payload.size() );
+            capture.close();
+            const QPointer<QProcess> guard( process );
+            REQUIRE( QMetaObject::invokeMethod(
+                process,
+                [ guard ] {
+                    if ( !guard ) {
+                        return;
+                    }
+                    REQUIRE( QMetaObject::invokeMethod( guard.data(), "started",
+                                                        Qt::DirectConnection ) );
+                    REQUIRE( QMetaObject::invokeMethod(
+                        guard.data(), "finished", Qt::DirectConnection, Q_ARG( int, 13 ),
+                        Q_ARG( QProcess::ExitStatus, QProcess::NormalExit ) ) );
+                },
+                Qt::QueuedConnection ) );
+            return;
+        }
         process->start();
     }
 
@@ -2061,12 +2109,7 @@ TEST_CASE( "ProcessLiveSourceTransport suppresses errorOccurred during intention
 
     // Disconnect detaches the process and removes all transport signal
     // connections before terminating it.
-    transport.stopCurrent();
-
-    // Process events to let any queued signals through
-    QCoreApplication::processEvents();
-    QTest::qWait( 200 );
-    QCoreApplication::processEvents();
+    stopAndDrainTransport( transport );
 
     // The detached process can no longer report its intentional termination.
     CHECK( errorSpy.count() == 0 );
@@ -2086,24 +2129,23 @@ TEST_CASE( "ProcessLiveSourceTransport treats unexpected clean process exit as e
                              SIGNAL( errorOccurred( LiveSourceTransport::Generation, QString ) ) );
     SafeQSignalSpy stateSpy( &transport, SIGNAL( stateChanged( LiveSourceTransport::Generation,
                                                                LiveSourceTransport::State ) ) );
+    SafeQSignalSpy stoppedSpy( &transport,
+                               SIGNAL( stopped( LiveSourceTransport::Generation, quint64 ) ) );
 
     REQUIRE( transport.startAndWait() );
     const auto failedCapturePath = transport.stderrFilePathForTest();
     REQUIRE( QFileInfo::exists( failedCapturePath ) );
 
-    // On Windows the finite ping process itself takes about three seconds;
-    // this is an outer completion bound, not a latency assertion.
-    REQUIRE( errorSpy.safeWait() );
+    transport.triggerUnexpectedCleanExit();
+
+    REQUIRE( errorSpy.safeWait( kAsyncCompletionTimeoutMs ) );
+    REQUIRE( stoppedSpy.safeWait( kAsyncCompletionTimeoutMs ) );
     REQUIRE_FALSE( transport.lastError().isEmpty() );
     REQUIRE( transport.stderrFilePathForTest() != failedCapturePath );
     REQUIRE( QFileInfo::exists( transport.stderrFilePathForTest() ) );
 
-    QElapsedTimer cleanupTimer;
-    cleanupTimer.start();
-    while ( QFileInfo::exists( failedCapturePath ) && cleanupTimer.elapsed() < 3000 ) {
-        QCoreApplication::processEvents();
-        QTest::qWait( 10 );
-    }
+    drainDeferredDeletes();
+    REQUIRE( waitUiState( [ & ] { return !QFileInfo::exists( failedCapturePath ); } ) );
     CHECK_FALSE( QFileInfo::exists( failedCapturePath ) );
 
     REQUIRE( stateSpy.count() >= 1 );
@@ -2116,6 +2158,11 @@ TEST_CASE( "ProcessLiveSourceTransport async disconnect returns immediately" )
 {
     LongRunningTestTransport transport;
 
+    SafeQSignalSpy stateSpy( &transport, SIGNAL( stateChanged( LiveSourceTransport::Generation,
+                                                               LiveSourceTransport::State ) ) );
+    SafeQSignalSpy stoppedSpy( &transport,
+                               SIGNAL( stopped( LiveSourceTransport::Generation, quint64 ) ) );
+
     REQUIRE( transport.startAndWait() );
 
     QElapsedTimer timer;
@@ -2123,13 +2170,19 @@ TEST_CASE( "ProcessLiveSourceTransport async disconnect returns immediately" )
     transport.stopCurrent();
     const auto elapsed = timer.elapsed();
 
+    // Disconnect transitions synchronously to Disconnected without waiting for
+    // OS child exit, then retires the detached process asynchronously.
+    REQUIRE( stateSpy.count() >= 1 );
+    CHECK( stateSpy.at( stateSpy.count() - 1 ).at( 1 ).value<LiveSourceTransport::State>()
+           == LiveSourceTransport::State::Disconnected );
+
     // Disconnect should complete in well under 100ms (no blocking
     // waitForFinished). Local-only budget: CI covers the non-blocking contract
-    // through the deferred-cleanup drain and state assertions below.
-    KLOGG_CHECK_PERF_BUDGET( elapsed < 100 );  // lint-allow: perf-budget -- Local disconnect speed; CI still drains deferred cleanup.
+    // through the synchronous Disconnected state and deferred cleanup drain.
+    KLOGG_CHECK_PERF_BUDGET( elapsed < 100 );  // lint-allow: perf-budget -- Local disconnect speed; CI verifies synchronous Disconnected transition and deferred cleanup.
 
-    // Drain async cleanup deterministically (fixpoint DeferredDelete delivery).
-    drainLiveSourceEvents( 200 );
+    REQUIRE( stoppedSpy.safeWait( kAsyncCompletionTimeoutMs ) );
+    drainDeferredDeletes();
 }
 
 // ---------------------------------------------------------------------------
@@ -2203,7 +2256,7 @@ TEST_CASE( "ProcessLiveSourceTransport starts grace only after QProcess started"
     SafeQSignalSpy processErrorSpy( process.data(), &QProcess::errorOccurred );
 
     // Hold QProcess in the pre-start phase longer than the post-start grace.
-    QTest::qWait( 60 );
+    QTest::qWait( 60 ); // lint-allow: test-timing -- hold pre-start past 20ms grace to verify grace starts only after QProcess::started
     QCoreApplication::processEvents();
     CHECK_FALSE( spyContainsState( stateSpy, LiveSourceTransport::State::Connected ) );
     CHECK_FALSE( spyContainsState( stateSpy, LiveSourceTransport::State::Error ) );
@@ -2212,16 +2265,17 @@ TEST_CASE( "ProcessLiveSourceTransport starts grace only after QProcess started"
     transport.releaseStart();
     QElapsedTimer deadline;
     deadline.start();
-    if ( !spyContainsState( stateSpy, LiveSourceTransport::State::Connected )
-         && !spyContainsState( stateSpy, LiveSourceTransport::State::Error ) ) {
-        (void)stateSpy.wait( 3000 );
-    }
-    CAPTURE( deadline.elapsed(), startedSpy.count(), processErrorSpy.count(), stateSpy.count(),
-             errorSpy.count(), transport.lastError().toStdString() );
+    const bool settled = waitForTransportCondition( transport, [ & ] {
+        return spyContainsState( stateSpy, LiveSourceTransport::State::Connected )
+               || spyContainsState( stateSpy, LiveSourceTransport::State::Error );
+    } );
+    CAPTURE( settled, deadline.elapsed(), startedSpy.count(), processErrorSpy.count(),
+             stateSpy.count(), errorSpy.count(), transport.lastError().toStdString() );
     INFO( "process state: " << ( process ? static_cast<int>( process->state() ) : -1 ) );
+    REQUIRE( settled );
     REQUIRE( spyContainsState( stateSpy, LiveSourceTransport::State::Connected ) );
 
-    transport.stopCurrent();
+    stopAndDrainTransport( transport );
 }
 
 TEST_CASE( "ProcessLiveSourceTransport times out while waiting for QProcess started" )
@@ -2234,14 +2288,9 @@ TEST_CASE( "ProcessLiveSourceTransport times out while waiting for QProcess star
                              SIGNAL( errorOccurred( LiveSourceTransport::Generation, QString ) ) );
     transport.startAsync();
 
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( !spyContainsState( stateSpy, LiveSourceTransport::State::Error )
-            && deadline.elapsed() < 1000 ) {
-        QCoreApplication::processEvents( QEventLoop::AllEvents, 20 );
-    }
-
-    REQUIRE( spyContainsState( stateSpy, LiveSourceTransport::State::Error ) );
+    REQUIRE( waitForTransportCondition( transport, [ & ] {
+        return spyContainsState( stateSpy, LiveSourceTransport::State::Error );
+    } ) );
     CHECK_FALSE( spyContainsState( stateSpy, LiveSourceTransport::State::Connected ) );
     REQUIRE( errorSpy.count() == 1 );
     CHECK( transport.lastError().contains( QStringLiteral( "Timed out" ) ) );
@@ -2275,11 +2324,7 @@ TEST_CASE( "ProcessLiveSourceTransport retires a timed-out process before reentr
     REQUIRE( firstProcess != nullptr );
     REQUIRE( QFileInfo::exists( firstCapturePath ) );
 
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( !reconnected && deadline.elapsed() < 1000 ) {
-        QCoreApplication::processEvents( QEventLoop::AllEvents, 20 );
-    }
+    REQUIRE( waitForTransportCondition( transport, [ & ] { return reconnected; } ) );
 
     REQUIRE( reconnected );
     REQUIRE( secondProcess != nullptr );
@@ -2292,7 +2337,7 @@ TEST_CASE( "ProcessLiveSourceTransport retires a timed-out process before reentr
     REQUIRE( stateSpy.at( stateSpy.count() - 1 ).at( 1 ).value<LiveSourceTransport::State>()
              == LiveSourceTransport::State::Connecting );
 
-    transport.stopCurrent();
+    stopAndDrainTransport( transport );
 }
 
 TEST_CASE( "ProcessLiveSourceTransport generation start detects startup failure" )
@@ -2308,13 +2353,9 @@ TEST_CASE( "ProcessLiveSourceTransport generation start detects startup failure"
 
     // A non-existent executable triggers errorOccurred(FailedToStart) within
     // the next event loop cycle.
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( !spyContainsState( stateSpy, LiveSourceTransport::State::Error )
-            && deadline.elapsed() < 2000 ) {
-        QCoreApplication::processEvents( QEventLoop::AllEvents, 50 );
-    }
-    REQUIRE( spyContainsState( stateSpy, LiveSourceTransport::State::Error ) );
+    REQUIRE( waitForTransportCondition( transport, [ & ] {
+        return spyContainsState( stateSpy, LiveSourceTransport::State::Error );
+    } ) );
     REQUIRE( errorSpy.count() >= 1 );
     REQUIRE_FALSE( transport.lastError().isEmpty() );
 }
@@ -2329,24 +2370,20 @@ TEST_CASE( "ProcessLiveSourceTransport preserves stderr during post-start grace"
                              SIGNAL( errorOccurred( LiveSourceTransport::Generation, QString ) ) );
     transport.startAsync();
 
-    QTest::qWait( 60 );
-    QCoreApplication::processEvents();
+    drainDeferredDeletes();
     CHECK_FALSE( spyContainsState( stateSpy, LiveSourceTransport::State::Error ) );
 
     transport.releaseStart();
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( !spyContainsState( stateSpy, LiveSourceTransport::State::Error )
-            && deadline.elapsed() < 3000 ) {
-        QCoreApplication::processEvents( QEventLoop::AllEvents, 50 );
-    }
-    REQUIRE( spyContainsState( stateSpy, LiveSourceTransport::State::Error ) );
+    REQUIRE( waitForTransportCondition( transport, [ & ] {
+        return spyContainsState( stateSpy, LiveSourceTransport::State::Error );
+    } ) );
     CHECK_FALSE( spyContainsState( stateSpy, LiveSourceTransport::State::Connected ) );
     REQUIRE( errorSpy.count() == 1 );
     REQUIRE( transport.lastError().contains( QStringLiteral( "startup-boom" ) ) );
     CHECK( errorSpy.at( 0 ).at( 1 ).toString().contains( QStringLiteral( "startup-boom" ) ) );
 
     transport.stopCurrent();
+    drainDeferredDeletes();
 }
 
 TEST_CASE( "ProcessLiveSourceTransport reconnects immediately after async disconnect" )
@@ -2359,10 +2396,7 @@ TEST_CASE( "ProcessLiveSourceTransport reconnects immediately after async discon
     // Immediately reconnect -- should work since createProcess() made a fresh QProcess
     REQUIRE( transport.startAndWait() );
 
-    transport.stopCurrent();
-
-    // Drain async cleanup deterministically (fixpoint DeferredDelete delivery).
-    drainLiveSourceEvents( 200 );
+    stopAndDrainTransport( transport );
 }
 
 TEST_CASE( "Live-source dialogs expose only typed built-in transport controls" )
@@ -2955,17 +2989,18 @@ class StreamingScriptTransport
 public:
     Command streamingCommand() const override
     {
+        // Emit five lines then park on stdin EOF until stopCurrent() terminates
+        // the child, avoiding sleep/ping timers that can race startup grace.
 #ifdef Q_OS_WIN
         return { QStringLiteral( "cmd" ),
                  { QStringLiteral( "/c" ),
-                   QStringLiteral( "for /L %i in (1,1,5) do @(echo line %i & ping -n 1 -w 50 "
-                                   "127.0.0.1 > nul)" ) } };
+                   QStringLiteral( "for /L %i in (1,1,5) do @echo line %i & set /p _eof=" ) } };
 #else
         return {
             QStringLiteral( "/bin/sh" ),
             { QStringLiteral( "-c" ),
               QStringLiteral(
-                  "i=1; while [ $i -le 5 ]; do echo line $i; i=$((i+1)); sleep 0.05; done" ) }
+                  "for i in 1 2 3 4 5; do printf 'line %s\\n' \"$i\"; done; read _eof" ) }
         };
 #endif
     }
@@ -2991,27 +3026,16 @@ TEST_CASE( "ProcessLiveSourceTransport delivers every line of a slow streaming p
                           accumulated += data;
                       } );
 
-    KLOGG_REQUIRE_OR_WARN_SKIP(
-        transport.startAndWait(),
-        "StreamingScriptTransport: transport start failed in this environment "
-        "(observed on GitHub-hosted Windows runners; the streaming-pipeline "
-        "behaviour itself is exercised on macOS / Linux runners)" );
-
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( accumulated.count( '\n' ) < 5 && deadline.elapsed() < 5000 ) {
-        QCoreApplication::processEvents();
-        QTest::qWait( 50 );
-    }
+    REQUIRE( transport.startAndWait() );
+    REQUIRE( waitForTransportCondition( transport,
+                                        [ & ] { return accumulated.count( '\n' ) >= 5; } ) );
 
     INFO( "Accumulated bytes: " << accumulated.toStdString() );
     CHECK( accumulated.contains( QByteArrayLiteral( "line 1" ) ) );
     CHECK( accumulated.contains( QByteArrayLiteral( "line 5" ) ) );
     CHECK( accumulated.count( '\n' ) == 5 );
 
-    transport.stopCurrent();
-    // Drain async cleanup deterministically (fixpoint DeferredDelete delivery).
-    drainLiveSourceEvents( 200 );
+    stopAndDrainTransport( transport );
 }
 
 TEST_CASE( "expandTildePath expands bare tilde to home directory" )
@@ -3192,7 +3216,7 @@ TEST_CASE( "ProcessLiveSourceTransport surfaces real stderr on startup failure" 
     REQUIRE( transport.lastError().contains( QStringLiteral( "startup-boom" ) ) );
 
     transport.stopCurrent();
-    drainLiveSourceEvents( 200 );
+    drainDeferredDeletes();
 }
 
 TEST_CASE( "DeviceListProvider async enumeration snapshots work before provider destruction" )

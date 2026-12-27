@@ -228,14 +228,18 @@ TEST_CASE( "Logdata reading changing file", "[logdata]" )
 #endif
     // Start loading it
     logData.attachFile( QFileInfo{ file }.absoluteFilePath() );
-    waitUiState( [ &logData ] { return logData.getNbLine() == 200_lcount; } );
-    REQUIRE( finishedSpy.safeWait() );
+    REQUIRE( waitUiState( [ &logData ] { return logData.getNbLine() == 200_lcount; } ) );
+    REQUIRE( finishedSpy.safeWait( kAsyncCompletionTimeoutMs ) );
     REQUIRE( finishedSpy.count() == 1 );
 
     // Check we have the small file
     REQUIRE( logData.getNbLine() == 200_lcount );
     REQUIRE( logData.getMaxLength() == LineLength( SL_LINE_LENGTH ) );
     REQUIRE( logData.getFileSize() == 200 * ( SL_LINE_LENGTH + 1LL ) );
+
+    // Ensure the background FileWatcher has finished registering the watch
+    // before mutating the file on disk.
+    FileWatcher::getFileWatcher().waitUntilIdleForTest();
 
     // Add some data to it
     if ( file.isOpen() ) {
@@ -248,7 +252,7 @@ TEST_CASE( "Logdata reading changing file", "[logdata]" )
 #endif
     }
 
-    waitUiState( [ &logData ] { return logData.getNbLine() == 401_lcount; } );
+    REQUIRE( waitUiState( [ &logData ] { return logData.getNbLine() == 401_lcount; } ) );
 #ifdef Q_OS_WIN
     REQUIRE( backgroundWriteThread != nullptr );
     backgroundWriteThread->wait();
@@ -265,6 +269,8 @@ TEST_CASE( "Logdata reading changing file", "[logdata]" )
              == (qint64)( 400 * ( SL_LINE_LENGTH + 1LL ) + strlen( partial_line_begin ) ) );
 
     {
+        FileWatcher::getFileWatcher().waitUntilIdleForTest();
+
         // Add a couple more lines, including the end of the unfinished one.
         if ( file.isOpen() ) {
 #ifdef Q_OS_WIN
@@ -275,7 +281,7 @@ TEST_CASE( "Logdata reading changing file", "[logdata]" )
 #endif
         }
 
-        waitUiState( [ &logData ] { return logData.getNbLine() == 421_lcount; } );
+        REQUIRE( waitUiState( [ &logData ] { return logData.getNbLine() == 421_lcount; } ) );
 #ifdef Q_OS_WIN
         REQUIRE( backgroundWriteThread != nullptr );
         backgroundWriteThread->wait();
@@ -294,10 +300,12 @@ TEST_CASE( "Logdata reading changing file", "[logdata]" )
     }
 
     {
+        FileWatcher::getFileWatcher().waitUntilIdleForTest();
+
         // Truncate the file
         writeDataToFile( file, 0, WriteFileModification::Truncate );
 
-        waitUiState( [ &logData ] { return logData.getNbLine() == 0_lcount; } );
+        REQUIRE( waitUiState( [ &logData ] { return logData.getNbLine() == 0_lcount; } ) );
 
         // Check we have an empty file
         REQUIRE( changedSpy.count() >= 3 );
@@ -359,7 +367,7 @@ SCENARIO( "Attaching log data to files", "[logdata]" )
             SafeQSignalSpy endSpy( &log_data, SIGNAL( loadingFinished( LoadingStatus ) ) );
 
             log_data.attachFile( QFileInfo{ smallFile }.absoluteFilePath() );
-            endSpy.safeWait( 10000 );
+            REQUIRE( endSpy.safeWait( kAsyncCompletionTimeoutMs ) );
 
             THEN( "Throws" )
             {

@@ -8,8 +8,33 @@ repository:
 * ``QTest::qSleep`` never processes events; it is a pure stall and has no
   legitimate use in tests. Use ``QTest::qWait`` or, better, a
   predicate/deadline helper such as SafeQSignalSpy::safeWait.
-* Long ``QTest::qWait`` calls (> 500 ms) almost always compensate for
-  non-deterministic dispatch. Fix the dispatch mechanism instead.
+* Long ``QTest::qWait`` calls (> 250 ms) almost always compensate for
+  non-deterministic dispatch. Fix the dispatch mechanism instead. Non-literal
+  ``QTest::qWait( var )`` calls and ``QTest::qWait(...)`` inside ``while``
+  polling loops also require a reasoned
+  ``// lint-allow: test-timing -- <reason>`` comment.
+* ``QTimer::singleShot( 0, ... )`` followed by ``QTest::qWait(...)`` races
+  deferred construction/actions against a fixed wait; synchronize through a
+  deterministic event loop (e.g. ``runQueuedOnUiThread``) instead.
+* Shell/batch delay commands (``sleep N``, ``ping -n/-c/-w N``,
+  ``Start-Sleep``, ``timeout /t N``) inside C++ test string literals create
+  process-startup timing races; use stdin/EOF barriers or in-process fakes.
+* Raw ``QSignalSpy::wait(...)`` hangs if the signal arrived before ``wait()``;
+  use ``SafeQSignalSpy::safeWait(...)`` instead.
+* Discarded waits (statement-level ``waitUiState(...)``, ``waitFor(...)``,
+  ``pumpEventsUntil(...)``, ``*.safeWait(...)``, or ``(void)*.wait(...)``)
+  silently continue after a timeout; assert their boolean result.
+* Short outer async timeouts (<= 1000 ms on 3-arg ``wait_for``,
+  ``tryAcquire``, ``safeWait``, or ``while (... elapsed() < N)``) flake under
+  sanitizer CI load; use generous deadlock bounds (>= 5 s /
+  ``kAsyncCompletionTimeoutMs``).
+* Busy-spinning Qt event loops combining ``processEvents()`` with
+  ``std::this_thread::yield()`` / ``QThread::yieldCurrentThread()`` burn CPU
+  under TSan/ASan; use ``QEventLoop::WaitForMoreEvents`` or signal-driven
+  ``QEventLoop``.
+* Timing-floor assertions in Python script tests (``cmake -E sleep`` or
+  ``assertGreaterEqual(elapsed, ...)``) flake on slow runners; synchronize
+  via explicit barrier files or pipes.
 * Raw thread sleeps (``QThread::*sleep``, ``std::this_thread::sleep_for``)
   in test code are hope-waits; production fixtures that deliberately
   simulate slow writers must carry an explicit allowance.
@@ -81,8 +106,10 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import io
 import re
 import sys
+import tokenize
 from collections import namedtuple
 from pathlib import Path
 from typing import Iterable
@@ -94,14 +121,54 @@ TIMING_MARKERS = ("lint-allow: test-timing", "lint-allow: platform-fragile")
 TIMING_REASONED_MARKER_RE = re.compile(
     r"//[ \t]*lint-allow: test-timing[ \t]+--[ \t]+\S"
 )
+PY_TIMING_REASONED_MARKER_RE = re.compile(
+    r"#[ \t]*lint-allow: test-timing[ \t]+--[ \t]+\S"
+)
 PERF_MARKER_RE = re.compile(r"//[ \t]*lint-allow: perf-budget[ \t]+--[ \t]+\S")
 
-MAX_QWAIT_MS = 500
+MAX_QWAIT_MS = 250
+SHORT_ASYNC_TIMEOUT_MS = 1000
 
 Finding = namedtuple("Finding", ["rule", "path", "line", "message"])
 
 QSLEEP_RE = re.compile(r"\bQTest::qSleep\s*\(")
 QWAIT_RE = re.compile(r"\bQTest::qWait\s*\(\s*(\d+)")
+QWAIT_CALL_RE = re.compile(r"\bQTest::qWait\s*\(([^()]*)\)")
+ZERO_SINGLESHOT_RE = re.compile(r"\bQTimer::singleShot\s*\(\s*0\b")
+SHELL_DELAY_RE = re.compile(
+    r"(?:\bsleep\s+\d+(?:\.\d+)?\b|\bping\s+-[ncw]\s+\d+\b"
+    r"|\bStart-Sleep\b|\btimeout\s+/t\s+\d+\b)",
+    re.IGNORECASE,
+)
+RAW_QSIGNALSPY_DECL_RE = re.compile(r"\bQSignalSpy\s+(\w+)\s*[({]")
+UNCHECKED_WAIT_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:\(\s*void\s*\)\s*)?(?:waitUiState|pumpEventsUntil)\s*\("
+    r"|(?:\(\s*void\s*\)\s*)?waitFor\s*\((?!\s*\d+\s*\))"
+    r"|(?:\(\s*void\s*\)\s*)?[\w:>-]+(?:\.|->)safeWait\s*\("
+    r"|\(\s*void\s*\)\s*[\w:>-]+(?:\.|->)wait\s*\("
+    r")"
+)
+WAIT_FOR_PRED_SHORT_RE = re.compile(
+    r"(?:\.|->)\s*wait_for\s*\([^;]*,\s*"
+    r"(?:std::chrono::(?P<chrono_unit>milliseconds|seconds)\s*[({]\s*(?P<chrono_val>\d+)\s*[)}]"
+    r"|(?P<lit_val>\d+)\s*(?P<lit_unit>ms|s)\b)\s*,"
+)
+TRY_ACQUIRE_SHORT_RE = re.compile(
+    r"(?:\.|->)\s*tryAcquire\s*\(\s*[^,()]+,\s*(\d+)\s*\)"
+)
+SAFE_WAIT_SHORT_RE = re.compile(
+    r"(?:\.|->)\s*safeWait\s*\(\s*(\d+)\s*\)"
+)
+WHILE_ELAPSED_SHORT_RE = re.compile(
+    r"\belapsed\s*\(\s*\)\s*<\s*(\d+)\b"
+)
+PROCESS_EVENTS_RE = re.compile(r"\bprocessEvents\s*\(")
+THREAD_YIELD_RE = re.compile(
+    r"\b(?:std::this_thread::yield|QThread::yieldCurrentThread)\s*\("
+)
+PY_CMAKE_SLEEP_RE = re.compile(r"(?:-E\s+sleep\s+\d|\bcmake\s+-E\s+sleep\b)")
+PY_ELAPSED_FLOOR_RE = re.compile(r"\bassertGreaterEqual\s*\([^)]*\belapsed\b")
 THREAD_SLEEP_RE = re.compile(
     r"\bQThread::(?:m|u)?sleep\s*\(|\bstd::this_thread::sleep_for\s*\("
 )
@@ -168,6 +235,256 @@ def _is_test_source(path: Path) -> bool:
     return (
         "/tests/" in f"/{parts}" or parts.startswith("tests/")
     ) and path.suffix in TEST_SOURCE_SUFFIXES
+
+
+def _is_python_test_source(path: Path) -> bool:
+    parts = path.as_posix()
+    return (
+        "/tests/scripts/" in f"/{parts}" or parts.startswith("tests/scripts/")
+    ) and path.suffix == ".py" and path.name.startswith("test_")
+
+
+def _has_reasoned_timing_marker(
+    comment_lines: list[str], start: int, end: int
+) -> bool:
+    return any(
+        TIMING_REASONED_MARKER_RE.search(comment_lines[j]) is not None
+        for j in range(max(0, start), min(end + 1, len(comment_lines)))
+    )
+
+
+def _while_blocks(stripped: list[str]) -> list[tuple[int, int, str]]:
+    """Locate ``while (...) { ... }`` block spans in comment/literal-masked code."""
+    blocks: list[tuple[int, int, str]] = []
+    n = len(stripped)
+    for i, line in enumerate(stripped):
+        m = re.search(r"\bwhile\s*\(", line)
+        if m is None:
+            continue
+        # Collect the while (...) header (possibly multiline) until closing ')'.
+        header_parts: list[str] = []
+        paren_depth = 0
+        seen_open_paren = False
+        j = i
+        brace_depth = 0
+        seen_open_brace = False
+        while j < n:
+            seg = stripped[j][m.start() :] if j == i else stripped[j]
+            for ch in seg:
+                if not seen_open_brace:
+                    header_parts.append(ch)
+                    if ch == "(":
+                        paren_depth += 1
+                        seen_open_paren = True
+                    elif ch == ")":
+                        paren_depth -= 1
+                    elif seen_open_paren and paren_depth <= 0 and ch == "{":
+                        seen_open_brace = True
+                        brace_depth = 1
+                else:
+                    if ch == "{":
+                        brace_depth += 1
+                    elif ch == "}":
+                        brace_depth -= 1
+                        if brace_depth == 0:
+                            blocks.append((i, j, "".join(header_parts)))
+                            break
+            if seen_open_brace and brace_depth == 0:
+                break
+            # Single-line while without braces (e.g. `while (!done) yield();`)
+            if seen_open_paren and paren_depth <= 0 and not seen_open_brace and ";" in seg:
+                blocks.append((i, j, "".join(header_parts)))
+                break
+            j += 1
+    return blocks
+
+
+_CPP_SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'"}
+
+
+def _unescape_cpp_string(quoted: str) -> str:
+    return re.sub(
+        r"\\(.)",
+        lambda m: _CPP_SIMPLE_ESCAPES.get(m.group(1), m.group(1)),
+        quoted,
+        flags=re.DOTALL,
+    )
+
+
+def _shell_sleep_findings(
+    comment_masked: str, comment_lines: list[str], path: Path
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for literal in CPP_STRING_RE.finditer(comment_masked):
+        raw = literal.group("raw")
+        content = raw if raw is not None else _unescape_cpp_string(literal.group("quoted"))
+        if not SHELL_DELAY_RE.search(content):
+            continue
+        start_line = comment_masked.count("\n", 0, literal.start())
+        end_line = comment_masked.count("\n", 0, literal.end())
+        if _has_reasoned_timing_marker(comment_lines, start_line, end_line):
+            continue
+        findings.append(
+            Finding(
+                "shell-sleep-in-test-fixture",
+                path,
+                start_line + 1,
+                "Shell/batch delay commands (sleep/ping/Start-Sleep/timeout) inside "
+                "test fixtures race process startup and teardown on loaded CI runners. "
+                "Use stdin/EOF barriers or deterministic in-process fakes, or add "
+                "'// lint-allow: test-timing -- <reason>'.",
+            )
+        )
+    return findings
+
+
+def _zero_singleshot_qwait_findings(
+    code_masked: str, stripped: list[str], comment_lines: list[str], path: Path
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for match in ZERO_SINGLESHOT_RE.finditer(code_masked):
+        depth = 1
+        end = None
+        for idx in range(match.end(), len(code_masked)):
+            ch = code_masked[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end = idx
+                    break
+        if end is None:
+            continue
+        call_end_line = code_masked.count("\n", 0, end)
+        seen_nonempty = 0
+        for follow in range(call_end_line + 1, len(stripped)):
+            s = stripped[follow].strip()
+            if not s:
+                continue
+            if s.startswith("}"):
+                break
+            seen_nonempty += 1
+            if QWAIT_CALL_RE.search(s):
+                if not _has_reasoned_timing_marker(comment_lines, follow, follow):
+                    findings.append(
+                        Finding(
+                            "qwait-after-zero-singleshot",
+                            path,
+                            follow + 1,
+                            "Do not pair QTimer::singleShot( 0, ... ) with QTest::qWait(...); "
+                            "if the deferred task takes longer than the fixed wait it races "
+                            "subsequent assertions. Use runQueuedOnUiThread() or a QEventLoop "
+                            "completion barrier, or add '// lint-allow: test-timing -- <reason>'.",
+                        )
+                    )
+                break
+            if seen_nonempty >= 2:
+                break
+    return findings
+
+
+def _raw_qsignalspy_wait_findings(
+    stripped: list[str], comment_lines: list[str], path: Path
+) -> list[Finding]:
+    findings: list[Finding] = []
+    spy_vars: set[str] = set()
+    for index, line in enumerate(stripped):
+        if TEST_CASE_RE.search(line):
+            spy_vars.clear()
+        for decl in RAW_QSIGNALSPY_DECL_RE.finditer(line):
+            spy_vars.add(decl.group(1))
+        if not spy_vars:
+            continue
+        wait_re = re.compile(
+            r"(?<![.\w])(?:"
+            + "|".join(re.escape(v) for v in sorted(spy_vars))
+            + r")\s*(?:\.|->)\s*wait\s*\(\s*[^,()]*\)"
+        )
+        if wait_re.search(line) and not _has_reasoned_timing_marker(comment_lines, index, index):
+            findings.append(
+                Finding(
+                    "raw-qsignalspy-wait",
+                    path,
+                    index + 1,
+                    "Raw QSignalSpy::wait() hangs if the signal arrived before wait() "
+                    "was entered. Use SafeQSignalSpy::safeWait(kAsyncCompletionTimeoutMs) "
+                    "or add '// lint-allow: test-timing -- <reason>'.",
+                )
+            )
+    return findings
+
+
+def _check_python_test_text(text: str, path: Path) -> list[Finding]:
+    findings: list[Finding] = []
+    lines = text.splitlines()
+    reasoned_lines: set[int] = set()
+    flagged_lines: set[int] = set()
+    tokens: list[tokenize.TokenInfo] = []
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except tokenize.TokenError:
+        # Fail closed on malformed Python test source.
+        return [
+            Finding(
+                "python-test-timing-floor",
+                path,
+                1,
+                "Unable to tokenize Python test file for timing-floor inspection.",
+            )
+        ]
+
+    code_lines_without_comments: dict[int, list[str]] = {}
+    for tok in tokens:
+        if tok.type == tokenize.COMMENT:
+            if PY_TIMING_REASONED_MARKER_RE.search(tok.string):
+                reasoned_lines.add(tok.start[0])
+        elif tok.type == tokenize.STRING:
+            if PY_CMAKE_SLEEP_RE.search(tok.string):
+                line_no = tok.start[0]
+                end_no = tok.end[0]
+                if not any(ln in reasoned_lines for ln in range(line_no, end_no + 1)):
+                    flagged_lines.add(line_no)
+        elif tok.type not in (
+            tokenize.NL,
+            tokenize.NEWLINE,
+            tokenize.INDENT,
+            tokenize.DEDENT,
+            tokenize.ENDMARKER,
+        ):
+            code_lines_without_comments.setdefault(tok.start[0], []).append(tok.string)
+
+    for line_no in sorted(flagged_lines):
+        if line_no in reasoned_lines:
+            continue
+        findings.append(
+            Finding(
+                "python-test-timing-floor",
+                path,
+                line_no,
+                "Avoid `cmake -E sleep` timing waits in Python tests; coordinate "
+                "processes with explicit barrier files or pipes, or add "
+                "'# lint-allow: test-timing -- <reason>'.",
+            )
+        )
+
+    for line_no, parts in sorted(code_lines_without_comments.items()):
+        if line_no in reasoned_lines:
+            continue
+        joined = " ".join(parts)
+        raw_code = lines[line_no - 1].split("#", 1)[0] if line_no <= len(lines) else joined
+        if PY_ELAPSED_FLOOR_RE.search(raw_code):
+            findings.append(
+                Finding(
+                    "python-test-timing-floor",
+                    path,
+                    line_no,
+                    "Avoid wall-clock `assertGreaterEqual(elapsed, ...)` floors in "
+                    "Python tests; assert lock/barrier contention deterministically, or "
+                    "add '# lint-allow: test-timing -- <reason>'.",
+                )
+            )
+    return findings
 
 
 def _has_timing_marker(line: str) -> bool:
@@ -373,6 +690,8 @@ def _sync_wait_findings(
 
 
 def check_text(text: str, path: Path) -> list[Finding]:
+    if _is_python_test_source(path):
+        return _check_python_test_text(text, path)
     if not _is_test_source(path):
         return []
     original_lines = text.splitlines()
@@ -389,6 +708,51 @@ def check_text(text: str, path: Path) -> list[Finding]:
     findings = _unicode_filter_findings(comment_masked, code_masked, comment_lines, path)
     findings.extend(_process_wait_findings(code_masked, comment_lines, path))
     findings.extend(_sync_wait_findings(code_masked, comment_lines, path))
+    findings.extend(_shell_sleep_findings(comment_masked, comment_lines, path))
+    findings.extend(_zero_singleshot_qwait_findings(code_masked, stripped, comment_lines, path))
+    findings.extend(_raw_qsignalspy_wait_findings(stripped, comment_lines, path))
+
+    while_blocks = _while_blocks(stripped)
+    lines_in_while: set[int] = set()
+    for start_idx, end_idx, header in while_blocks:
+        for k in range(start_idx, end_idx + 1):
+            lines_in_while.add(k)
+        # Check short elapsed() < N bounds in while headers.
+        elapsed_m = WHILE_ELAPSED_SHORT_RE.search(header)
+        if elapsed_m is not None:
+            ms = int(elapsed_m.group(1))
+            if 0 < ms <= SHORT_ASYNC_TIMEOUT_MS and not _has_reasoned_timing_marker(
+                comment_lines, start_idx, start_idx
+            ):
+                findings.append(
+                    Finding(
+                        "short-async-timeout",
+                        path,
+                        start_idx + 1,
+                        f"Short async polling timeout ({ms} ms <= {SHORT_ASYNC_TIMEOUT_MS} ms) "
+                        "flakes under sanitizer CI load; use >= 5000 ms / "
+                        "kAsyncCompletionTimeoutMs or add '// lint-allow: test-timing -- <reason>'.",
+                    )
+                )
+        # Check busy-spin Qt event loop combining processEvents() + yield().
+        body = "\n".join(stripped[start_idx : end_idx + 1])
+        if PROCESS_EVENTS_RE.search(body):
+            for k in range(start_idx, end_idx + 1):
+                if THREAD_YIELD_RE.search(stripped[k]) and not _has_reasoned_timing_marker(
+                    comment_lines, k, k
+                ):
+                    findings.append(
+                        Finding(
+                            "busy-spin-yield-loop",
+                            path,
+                            k + 1,
+                            "Do not busy-spin processEvents() with thread yield(); use "
+                            "QEventLoop::WaitForMoreEvents or a signal-driven QEventLoop, "
+                            "or add '// lint-allow: test-timing -- <reason>'.",
+                        )
+                    )
+
+    prev_nonempty = ""
     for index, code in enumerate(stripped):
         original = original_lines[index] if index < len(original_lines) else ""
         line_no = index + 1
@@ -414,22 +778,98 @@ def check_text(text: str, path: Path) -> list[Finding]:
                     "helper (e.g. SafeQSignalSpy::safeWait) instead.",
                 )
             )
-        qwait = QWAIT_RE.search(code)
+        qwait_call = QWAIT_CALL_RE.search(code)
+        if qwait_call:
+            raw_arg = qwait_call.group(1).strip()
+            if not re.fullmatch(r"\d+", raw_arg):
+                if not _has_reasoned_timing_marker(comment_lines, index, index):
+                    findings.append(
+                        Finding(
+                            "qwait-nonliteral-arg",
+                            path,
+                            line_no,
+                            "Non-literal QTest::qWait(...) hides sleep durations from lint "
+                            "enforcement. Use event-driven synchronization or add "
+                            "'// lint-allow: test-timing -- <reason>'.",
+                        )
+                    )
+            else:
+                if int(raw_arg) > MAX_QWAIT_MS and not _has_timing_marker(original):
+                    findings.append(
+                        Finding(
+                            "long-qwait",
+                            path,
+                            line_no,
+                            f"QTest::qWait above {MAX_QWAIT_MS} ms compensates for "
+                            "non-deterministic dispatch; observe the completion signal "
+                            "instead, or add '// lint-allow: test-timing' with a reason.",
+                        )
+                    )
+            if index in lines_in_while and not _has_reasoned_timing_marker(
+                comment_lines, index, index
+            ):
+                findings.append(
+                    Finding(
+                        "qwait-in-polling-loop",
+                        path,
+                        line_no,
+                        "Avoid QTest::qWait(...) inside while polling loops; use "
+                        "signal-driven QEventLoop, SafeQSignalSpy::safeWait, or shared "
+                        "waitUiState(), or add '// lint-allow: test-timing -- <reason>'.",
+                    )
+                )
+        if UNCHECKED_WAIT_RE.search(code):
+            cont = prev_nonempty.rstrip()
+            is_continuation = cont.endswith(("(", "&&", "||", "=", ",", "?", ":", "return"))
+            if not is_continuation and not _has_reasoned_timing_marker(
+                comment_lines, index, index
+            ):
+                findings.append(
+                    Finding(
+                        "unchecked-wait-call",
+                        path,
+                        line_no,
+                        "Do not discard the boolean result of waitUiState/waitFor/"
+                        "pumpEventsUntil/safeWait; assert it with REQUIRE(...) so "
+                        "timeouts fail immediately.",
+                    )
+                )
+        # Short outer async timeouts (3-arg wait_for, tryAcquire, safeWait).
+        short_ms: int | None = None
+        wf_m = WAIT_FOR_PRED_SHORT_RE.search(code)
+        if wf_m is not None:
+            if wf_m.group("chrono_val") is not None:
+                val = int(wf_m.group("chrono_val"))
+                short_ms = val * 1000 if wf_m.group("chrono_unit") == "seconds" else val
+            else:
+                val = int(wf_m.group("lit_val"))
+                short_ms = val * 1000 if wf_m.group("lit_unit") == "s" else val
+        else:
+            ta_m = TRY_ACQUIRE_SHORT_RE.search(code)
+            if ta_m is not None:
+                short_ms = int(ta_m.group(1))
+            else:
+                sw_m = SAFE_WAIT_SHORT_RE.search(code)
+                if sw_m is not None:
+                    short_ms = int(sw_m.group(1))
         if (
-            qwait
-            and int(qwait.group(1)) > MAX_QWAIT_MS
-            and not _has_timing_marker(original)
+            short_ms is not None
+            and 0 < short_ms <= SHORT_ASYNC_TIMEOUT_MS
+            and not _has_reasoned_timing_marker(comment_lines, index, index)
         ):
             findings.append(
                 Finding(
-                    "long-qwait",
+                    "short-async-timeout",
                     path,
                     line_no,
-                    f"QTest::qWait above {MAX_QWAIT_MS} ms compensates for "
-                    "non-deterministic dispatch; observe the completion signal "
-                    "instead, or add '// lint-allow: test-timing' with a reason.",
+                    f"Short outer async timeout ({short_ms} ms <= {SHORT_ASYNC_TIMEOUT_MS} ms) "
+                    "flakes under loaded sanitizer CI runners; use a generous deadlock "
+                    "bound (>= 5 s / kAsyncCompletionTimeoutMs) or add "
+                    "'// lint-allow: test-timing -- <reason>'.",
                 )
             )
+        if code.strip():
+            prev_nonempty = code
         if THREAD_SLEEP_RE.search(code) and not _has_timing_marker(original):
             findings.append(
                 Finding(
@@ -529,13 +969,15 @@ def check_text(text: str, path: Path) -> list[Finding]:
 
 def iter_test_sources(paths: Iterable[Path]) -> Iterable[Path]:
     for root in paths:
-        if root.is_file() and _is_test_source(root):
+        if root.is_file() and (_is_test_source(root) or _is_python_test_source(root)):
             yield root
             continue
         if not root.is_dir():
             continue
         for candidate in sorted(root.rglob("*")):
-            if candidate.is_file() and _is_test_source(candidate):
+            if candidate.is_file() and (
+                _is_test_source(candidate) or _is_python_test_source(candidate)
+            ):
                 yield candidate
 
 

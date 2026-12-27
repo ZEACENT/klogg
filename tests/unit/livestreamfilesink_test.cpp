@@ -53,9 +53,9 @@ void waitForSearchDone( LogFilteredData& filtered )
 {
     QElapsedTimer deadline;
     deadline.start();
-    while ( !filtered.isSearchComplete() && deadline.elapsed() < 5000 ) {
-        QCoreApplication::processEvents();
-        std::this_thread::yield();
+    while ( !filtered.isSearchComplete() && deadline.elapsed() < kAsyncCompletionTimeoutMs ) {
+        QCoreApplication::processEvents( QEventLoop::AllEvents | QEventLoop::WaitForMoreEvents,
+                                         10 );
     }
     REQUIRE( filtered.isSearchComplete() );
 }
@@ -395,7 +395,7 @@ class ExportBarrier {
     {
         QElapsedTimer deadline;
         deadline.start();
-        while ( deadline.elapsed() < 1000 ) {
+        while ( deadline.elapsed() < kAsyncCompletionTimeoutMs ) {
             QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );
             std::unique_lock<std::mutex> lock( mutex_ );
             if ( entered_ ) {
@@ -960,11 +960,7 @@ TEST_CASE( "LiveStreamFileSink cleanupUnusedCapturesAsync removes stale dirs whi
 
     LiveStreamFileSink::cleanupUnusedCapturesAsync( QSet<QString>{ retainedId }, root.path() );
     const QString stalePath = QDir( root.path() ).filePath( staleId );
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( QDir( stalePath ).exists() && deadline.elapsed() < 5000 ) {
-        std::this_thread::yield();
-    }
+    REQUIRE( waitUiState( [ &stalePath ] { return !QDir( stalePath ).exists(); } ) );
     LiveStreamFileSink::shutdownBackgroundWorkers();
 
     CHECK_FALSE( QDir( stalePath ).exists() );

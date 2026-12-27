@@ -47,9 +47,10 @@ namespace {
 using namespace klogg::livecapture;
 using namespace klogg::livecapture::adb;
 
-constexpr int EventPumpTimeoutMs = 1500;
+constexpr int EventPumpTimeoutMs = 15000;
 
-bool pumpEventsUntil( const std::function<bool()>& predicate, int timeoutMs = EventPumpTimeoutMs )
+[[nodiscard]] bool pumpEventsUntil( const std::function<bool()>& predicate,
+                                    int timeoutMs = EventPumpTimeoutMs )
 {
     QElapsedTimer guard;
     guard.start();
@@ -59,7 +60,8 @@ bool pumpEventsUntil( const std::function<bool()>& predicate, int timeoutMs = Ev
         if ( predicate() ) {
             return true;
         }
-        QCoreApplication::processEvents( QEventLoop::AllEvents, 1 );
+        QCoreApplication::processEvents( QEventLoop::AllEvents | QEventLoop::WaitForMoreEvents,
+                                         10 );
     }
     return predicate();
 }

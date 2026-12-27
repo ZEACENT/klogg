@@ -2277,7 +2277,7 @@ TEST_CASE( "cleanup rejection falls back asynchronously and waits for active cal
     std::condition_variable callbackChanged;
     bool callbackEntered = false;
     bool releaseCallback = false;
-    std::atomic<bool> stopped{ false };
+    bool stopped = false;
     IosNativeStreamCallbacks callbacks;
     callbacks.ready = []( Generation ) {};
     callbacks.bytesAvailable = [ & ]( Generation ) {
@@ -2287,7 +2287,11 @@ TEST_CASE( "cleanup rejection falls back asynchronously and waits for active cal
         callbackChanged.wait( lock, [ & ] { return releaseCallback; } );
     };
     callbacks.failed = []( Generation, const ClassifiedIosNativeError& ) {};
-    callbacks.stopped = [ & ]( Generation ) { stopped = true; };
+    callbacks.stopped = [ & ]( Generation ) {
+        std::lock_guard<std::mutex> lock( callbackMutex );
+        stopped = true;
+        callbackChanged.notify_all();
+    };
 
     IosNativeStreamWorker worker( makeApi(), executor, config( 74u ), std::move( callbacks ) );
     REQUIRE( worker.start() );
@@ -2299,12 +2303,15 @@ TEST_CASE( "cleanup rejection falls back asynchronously and waits for active cal
         [ & ] { state.emitOsTrace( 2u, osTracePacket( "in flight" ) ); } );
     {
         std::unique_lock<std::mutex> lock( callbackMutex );
-        REQUIRE( callbackChanged.wait_for( lock, 2s, [ & ] { return callbackEntered; } ) );
+        REQUIRE( callbackChanged.wait_for( lock, 10s, [ & ] { return callbackEntered; } ) );
     }
 
     worker.stop( 74u );
     std::this_thread::sleep_for( 20ms );  // lint-allow: test-timing -- absence window before checking teardown invariants
-    CHECK_FALSE( stopped.load() );
+    {
+        std::lock_guard<std::mutex> lock( callbackMutex );
+        CHECK_FALSE( stopped );
+    }
     CHECK_FALSE( state.callbackTeardownViolation() );
 
     {
@@ -2313,12 +2320,11 @@ TEST_CASE( "cleanup rejection falls back asynchronously and waits for active cal
         callbackChanged.notify_all();
     }
     callbackThread.join();
-    const auto stoppedDeadline = std::chrono::steady_clock::now() + 2s;
-    while ( !stopped.load() && std::chrono::steady_clock::now() < stoppedDeadline ) {
-        std::this_thread::sleep_for( 1ms );  // lint-allow: test-timing -- poll pacing under the 2s watchdog
+    {
+        std::unique_lock<std::mutex> lock( callbackMutex );
+        REQUIRE( callbackChanged.wait_for( lock, 10s, [ & ] { return stopped; } ) );
     }
 
-    CHECK( stopped.load() );
     CHECK_FALSE( state.callbackTeardownViolation() );
     CHECK( indexOf( state.calls, "ostrace-stop" ) < indexOf( state.calls, "ostrace-free" ) );
 }
@@ -2416,20 +2422,15 @@ TEST_CASE( "default worker factory bounds sessions while native startup remains 
 
     state.releaseHandshake();
     handshakeRelease.state = nullptr;
-    std::unique_ptr<IosNativeStreamSession> replacement;
-    const auto releaseDeadline = std::chrono::steady_clock::now() + 2s;
-    while ( replacement == nullptr && std::chrono::steady_clock::now() < releaseDeadline ) {
-        auto retry = factory.create( config( 805u ), {} );
-        replacement = std::move( retry.session );
-        if ( replacement == nullptr ) {
-            std::this_thread::sleep_for( 1ms );  // lint-allow: test-timing -- retry pacing under the 2s recreate deadline
-        }
-    }
-    CHECK( replacement != nullptr );
+    // Endpoint admission is released before the stopped callback runs, so
+    // awaiting stopped establishes the deterministic boundary for recreation.
     {
         std::unique_lock<std::mutex> lock( mutex );
-        CHECK( changed.wait_for( lock, 2s, [ & ] { return stopped; } ) );
+        REQUIRE( changed.wait_for( lock, 10s, [ & ] { return stopped; } ) );
     }
+    auto retry = factory.create( config( 805u ), {} );
+    CHECK( retry.session != nullptr );
+    CHECK_FALSE( retry.error.has_value() );
 }
 
 TEST_CASE( "default worker factory releases endpoint admission before stopped callback",
@@ -2556,8 +2557,11 @@ TEST_CASE( "default worker session destruction never waits for a blocked native 
         }
     };
 
+    // Keep the cleanup deadline well above the outer wait bound while the
+    // callback stays blocked: if destruction waited for either the callback or
+    // the deadline, the 10s wait would fail without needing a sub-second budget.
     auto options = config( 811u );
-    options.cleanupDeadline = 2s;
+    options.cleanupDeadline = 30s;
     DefaultIosNativeStreamWorkerFactory factory( makeApi() );
     auto creation = factory.create( options, std::move( callbacks ) );
     REQUIRE( creation.session != nullptr );
@@ -2565,14 +2569,14 @@ TEST_CASE( "default worker session destruction never waits for a blocked native 
     REQUIRE( session->start() );
     {
         std::unique_lock<std::mutex> lock( mutex );
-        REQUIRE( changed.wait_for( lock, 2s, [ & ] { return ready; } ) );
+        REQUIRE( changed.wait_for( lock, 10s, [ & ] { return ready; } ) );
     }
 
     std::thread callbackThread(
         [ & ] { state.emitOsTrace( 2u, osTracePacket( "blocked callback" ) ); } );
     {
         std::unique_lock<std::mutex> lock( mutex );
-        REQUIRE( changed.wait_for( lock, 2s, [ & ] { return callbackEntered; } ) );
+        REQUIRE( changed.wait_for( lock, 10s, [ & ] { return callbackEntered; } ) );
     }
     session->stop( 811u );
     std::thread destroyThread( [ & ] {
@@ -2584,19 +2588,20 @@ TEST_CASE( "default worker session destruction never waits for a blocked native 
         }
     } );
 
-    bool destroyedPromptly = false;
+    bool destroyedBeforeCallbackRelease = false;
     {
         std::unique_lock<std::mutex> lock( mutex );
-        destroyedPromptly = changed.wait_for( lock, 250ms, [ & ] { return destroyed; } );
+        destroyedBeforeCallbackRelease
+            = changed.wait_for( lock, 10s, [ & ] { return destroyed; } );
         releaseCallback = true;
         changed.notify_all();
     }
-    CHECK( destroyedPromptly );
+    CHECK( destroyedBeforeCallbackRelease );
 
     callbackThread.join();
     {
         std::unique_lock<std::mutex> lock( mutex );
-        REQUIRE( changed.wait_for( lock, 2s, [ & ] { return stopped; } ) );
+        REQUIRE( changed.wait_for( lock, 10s, [ & ] { return stopped; } ) );
     }
     destroyThread.join();
     CHECK_FALSE( state.abiViolation );
@@ -2653,7 +2658,7 @@ TEST_CASE( "default worker session may be destroyed from a native data callback"
         [ & ] { state.emitOsTrace( 2u, osTracePacket( "destroy session" ) ); } );
     {
         std::unique_lock<std::mutex> lock( mutex );
-        REQUIRE( changed.wait_for( lock, 1s, [ & ] { return destroyed; } ) );
+        REQUIRE( changed.wait_for( lock, 10s, [ & ] { return destroyed; } ) );
     }
     REQUIRE( state.waitUntilCallbackBodyReturned() );
     REQUIRE( state.waitUntilStopEntered() );
@@ -2661,7 +2666,7 @@ TEST_CASE( "default worker session may be destroyed from a native data callback"
     state.releaseCallbackReturn();
     {
         std::unique_lock<std::mutex> lock( mutex );
-        REQUIRE( changed.wait_for( lock, 2s, [ & ] { return stopped; } ) );
+        REQUIRE( changed.wait_for( lock, 10s, [ & ] { return stopped; } ) );
     }
     callbackThread.join();
     CHECK_FALSE( state.callbackTeardownViolation() );

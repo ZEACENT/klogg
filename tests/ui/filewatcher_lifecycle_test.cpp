@@ -287,14 +287,18 @@ TEST_CASE( "A teardown drain timeout fails the integration-test process",
            "[.filewatcher-teardown-timeout][ui][filewatcher][lifecycle]" )
 {
     if ( qEnvironmentVariableIsSet( TeardownTimeoutChildEnvironment ) ) {
-        QSemaphore workerStarted;
-        const auto future = QtConcurrent::run( [ &workerStarted ] {
-            workerStarted.release();
-            QThread::msleep( 250 );  // lint-allow: test-timing -- child keeps the watcher drained past the injected 20ms timeout
+        constexpr int WorkerStartTimeoutMs = 30000;
+        auto workerStarted = std::make_shared<QSemaphore>();
+        auto keepBlocked = std::make_shared<QSemaphore>();
+        const auto future = QtConcurrent::run( [ workerStarted, keepBlocked ] {
+            workerStarted->release();
+            // Stay parked until the child's ThreadDrainListener hits its
+            // injected 20 ms teardown timeout and calls std::_Exit(EXIT_FAILURE).
+            keepBlocked->acquire();
         } );
         Q_UNUSED( future );
 
-        REQUIRE( workerStarted.tryAcquire( 1, 1000 ) );
+        REQUIRE( workerStarted->tryAcquire( 1, WorkerStartTimeoutMs ) );
         return;
     }
 

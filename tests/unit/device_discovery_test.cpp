@@ -61,8 +61,8 @@ void drainEventsUntil( Predicate predicate )
             return;
         }
         QCoreApplication::sendPostedEvents();
-        QCoreApplication::processEvents( QEventLoop::AllEvents, 1 );
-        QThread::yieldCurrentThread();
+        QCoreApplication::processEvents( QEventLoop::AllEvents | QEventLoop::WaitForMoreEvents,
+                                         10 );
     }
 }
 

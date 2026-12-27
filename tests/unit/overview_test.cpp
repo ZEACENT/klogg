@@ -258,7 +258,9 @@ waitForOverviewSearch( SafeQSignalSpy& searchProgressSpy,
             }
             return std::nullopt;
         }
-        searchProgressSpy.wait( qMin( 100, remaining ) );
+        if ( !searchProgressSpy.wait( remaining ) ) {
+            continue;
+        }
     }
 }
 

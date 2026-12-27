@@ -31,11 +31,12 @@ class QTestSleepRuleTest(unittest.TestCase):
 
 class LongQwaitRuleTest(unittest.TestCase):
     def test_qwait_above_threshold_is_flagged(self):
-        findings = scan('QTest::qWait( 2000 );')
-        self.assertEqual([f.rule for f in findings], ["long-qwait"])
+        for snippet in ('QTest::qWait( 2000 );', 'QTest::qWait( 500 );'):
+            findings = scan(snippet)
+            self.assertEqual([f.rule for f in findings], ["long-qwait"], snippet)
 
     def test_qwait_at_threshold_is_allowed(self):
-        self.assertEqual(scan('QTest::qWait( 500 );'), [])
+        self.assertEqual(scan('QTest::qWait( 250 );'), [])
         self.assertEqual(scan('QTest::qWait( 20 );'), [])
 
     def test_marked_long_qwait_is_allowed(self):
@@ -48,8 +49,23 @@ class LongQwaitRuleTest(unittest.TestCase):
             scan('QTest::qWait( 1200 ); // lint-allow: platform-fragile'), []
         )
 
-    def test_non_literal_qwait_is_not_flagged(self):
-        self.assertEqual(scan('QTest::qWait( pollMs );'), [])
+    def test_non_literal_qwait_is_flagged_without_reasoned_allowance(self):
+        findings = scan('QTest::qWait( pollMs );')
+        self.assertEqual([f.rule for f in findings], ["qwait-nonliteral-arg"])
+        self.assertEqual(
+            scan('QTest::qWait( pollMs ); // lint-allow: test-timing -- dynamic pacing under test'),
+            [],
+        )
+        for bad_allowance in (
+            'QTest::qWait( pollMs ); // lint-allow: test-timing',
+            'QTest::qWait( pollMs ); // lint-allow: test-timing --',
+            'const char* s = "// lint-allow: test-timing -- spoof";\nQTest::qWait( pollMs );',
+        ):
+            self.assertEqual(
+                [f.rule for f in scan(bad_allowance)],
+                ["qwait-nonliteral-arg"],
+                bad_allowance,
+            )
 
     def test_qwait_inside_comment_is_not_flagged(self):
         self.assertEqual(scan('// QTest::qWait( 2000 );'), [])
@@ -120,7 +136,7 @@ class DoubleCheckedPredicateRuleTest(unittest.TestCase):
     def test_trailing_predicate_recheck_is_flagged(self):
         text = (
             'while ( !predicate() && timer.elapsed() < timeoutMs ) {\n'
-            '    QTest::qWait( 10 );\n'
+            '    QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );\n'
             '}\n'
             'return predicate();\n'
         )
@@ -135,7 +151,7 @@ class DoubleCheckedPredicateRuleTest(unittest.TestCase):
             '    if ( predicate() ) {\n'
             '        return true;\n'
             '    }\n'
-            '    QTest::qWait( 10 );\n'
+            '    QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );\n'
             '}\n'
             'return predicate();\n'
         )
@@ -144,7 +160,7 @@ class DoubleCheckedPredicateRuleTest(unittest.TestCase):
     def test_marked_trailing_recheck_is_allowed(self):
         text = (
             'while ( !predicate() && timer.elapsed() < timeoutMs ) {\n'
-            '    QTest::qWait( 10 );\n'
+            '    QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );\n'
             '}\n'
             'return predicate(); // lint-allow: test-timing\n'
         )
@@ -628,6 +644,266 @@ class TestMacroGuardRuleTest(unittest.TestCase):
         )
 
 
+class QwaitInPollingLoopRuleTest(unittest.TestCase):
+    def test_qwait_inside_while_loop_is_flagged(self):
+        text = (
+            'while ( timer.elapsed() < 5000 ) {\n'
+            '    if ( ready() ) break;\n'
+            '    QTest::qWait( 50 );\n'
+            '}\n'
+        )
+        self.assertEqual([(f.rule, f.line) for f in scan(text)], [("qwait-in-polling-loop", 3)])
+
+    def test_qwait_outside_while_loop_and_reasoned_allowance_are_allowed(self):
+        self.assertEqual(scan('QTest::qWait( 50 );\n'), [])
+        allowed = (
+            'while ( timer.elapsed() < 5000 ) {\n'
+            '    QTest::qWait( 5 ); // lint-allow: test-timing -- sustained throttle burst\n'
+            '}\n'
+        )
+        self.assertEqual(scan(allowed), [])
+        # Near miss: processEvents inside while loop is allowed.
+        good = (
+            'while ( timer.elapsed() < 5000 ) {\n'
+            '    QCoreApplication::processEvents( QEventLoop::AllEvents | QEventLoop::WaitForMoreEvents, 10 );\n'
+            '}\n'
+        )
+        self.assertEqual(scan(good), [])
+
+    def test_spoofed_or_unreasoned_allowance_is_rejected(self):
+        for suffix in (
+            '// lint-allow: test-timing',
+            '// lint-allow: test-timing --',
+            'const char* s = "// lint-allow: test-timing -- spoof";',
+        ):
+            text = f'while ( running ) {{\n    QTest::qWait( 10 ); {suffix}\n}}\n'
+            self.assertEqual([f.rule for f in scan(text)], ["qwait-in-polling-loop"], suffix)
+
+
+class QwaitAfterZeroSingleshotRuleTest(unittest.TestCase):
+    def test_zero_singleshot_followed_by_qwait_is_flagged(self):
+        for snippet in (
+            'QTimer::singleShot( 0, [ & ] { init(); } );\nQTest::qWait( 100 );\n',
+            'QTimer::singleShot( 0, Qt::PreciseTimer, ui, func );\n\nQTest::qWait( 100 );\n',
+        ):
+            self.assertEqual(
+                [f.rule for f in scan(snippet)],
+                ["qwait-after-zero-singleshot"],
+                snippet,
+            )
+
+    def test_good_event_loop_sync_and_nonzero_singleshot_are_allowed(self):
+        good = (
+            'QTimer::singleShot( 0, Qt::PreciseTimer, app, [ & ] { done = true; loop.quit(); } );\n'
+            'if ( !done ) loop.exec();\n'
+        )
+        self.assertEqual(scan(good), [])
+        # Near miss: non-zero timer or commented qWait.
+        self.assertEqual(
+            scan('QTimer::singleShot( 50, obj, fn );\nQTest::qWait( 100 );\n'),
+            [],
+        )
+        self.assertEqual(
+            scan('QTimer::singleShot( 0, obj, fn );\n// QTest::qWait( 100 );\n'),
+            [],
+        )
+
+    def test_reasoned_allowance_permits_explicit_case_but_spoof_fails(self):
+        self.assertEqual(
+            scan(
+                'QTimer::singleShot( 0, obj, fn );\n'
+                'QTest::qWait( 100 ); // lint-allow: test-timing -- explicit timer test\n'
+            ),
+            [],
+        )
+        self.assertEqual(
+            [f.rule for f in scan('QTimer::singleShot( 0, obj, fn );\nQTest::qWait( 100 ); // lint-allow: test-timing\n')],
+            ["qwait-after-zero-singleshot"],
+        )
+
+
+class ShellSleepInFixtureRuleTest(unittest.TestCase):
+    def test_shell_delay_commands_in_string_literals_are_flagged(self):
+        for snippet in (
+            'script.write( "echo ok\\nsleep 5\\n" );',
+            'const auto cmd = QStringLiteral( "sleep 0.5; exit 0" );',
+            'const auto win = QStringLiteral( "ping -n 4 127.0.0.1 > nul & exit /b 0" );',
+            'const auto ps = QStringLiteral( "Start-Sleep -Seconds 2" );',
+            'const auto bat = QStringLiteral( "timeout /t 3 /nobreak" );',
+        ):
+            self.assertEqual(
+                [f.rule for f in scan(snippet)],
+                ["shell-sleep-in-test-fixture"],
+                snippet,
+            )
+
+    def test_good_replacements_and_near_misses_are_allowed(self):
+        for snippet in (
+            'script.write( "echo ok\\nread _eof\\n" );',
+            'return { QStringLiteral( "sleep" ), { QStringLiteral( "60" ) } };',
+            'const auto msg = QStringLiteral( "sleeping thread woke up" );',
+            '// sleep 5 in a comment is not a fixture literal',
+            'const auto ok = QStringLiteral( "sleep 0.5; exit 0" ); // lint-allow: test-timing -- explicit CLI fixture',
+        ):
+            self.assertEqual(scan(snippet), [], snippet)
+
+    def test_unreasoned_marker_does_not_bypass(self):
+        self.assertEqual(
+            [f.rule for f in scan('const auto s = "sleep 5"; // lint-allow: test-timing')],
+            ["shell-sleep-in-test-fixture"],
+        )
+
+
+class RawQSignalSpyWaitRuleTest(unittest.TestCase):
+    def test_raw_qsignalspy_wait_is_flagged(self):
+        text = (
+            'QSignalSpy loadedSpy( &log, &LogData::loadingFinished );\n'
+            'REQUIRE( loadedSpy.wait( 5000 ) );\n'
+        )
+        self.assertEqual([(f.rule, f.line) for f in scan(text)], [("raw-qsignalspy-wait", 2)])
+
+    def test_safe_qsignalspy_and_count_only_raw_spy_are_allowed(self):
+        self.assertEqual(
+            scan('SafeQSignalSpy loadedSpy( &log, &LogData::loadingFinished );\n'
+                 'REQUIRE( loadedSpy.safeWait( 5000 ) );\n'),
+            [],
+        )
+        # Near miss: raw QSignalSpy that only inspects count() (never calls .wait()).
+        self.assertEqual(
+            scan('QSignalSpy changedSpy( &obj, &Obj::changed );\nCHECK( changedSpy.count() == 1 );\n'),
+            [],
+        )
+        # Near miss: std::condition_variable::wait() is not QSignalSpy.
+        self.assertEqual(
+            scan('std::condition_variable cv;\ncv.wait( lock, pred );\n'),
+            [],
+        )
+
+
+class UncheckedWaitCallRuleTest(unittest.TestCase):
+    def test_discarded_wait_calls_are_flagged(self):
+        for snippet in (
+            'waitUiState( [ & ] { return ready(); } );',
+            '(void)waitUiState( [ & ] { return ready(); } );',
+            'waitFor( [ & ] { return done; } );',
+            'pumpEventsUntil( [ & ] { return connected; } );',
+            'spy.safeWait( 5000 );',
+            '(void)stateSpy.wait( 3000 );',
+        ):
+            self.assertEqual(
+                [f.rule for f in scan(snippet)],
+                ["unchecked-wait-call"],
+                snippet,
+            )
+
+    def test_checked_waits_and_void_waits_are_allowed(self):
+        for snippet in (
+            'REQUIRE(\n    waitUiState( [ & ] { return ready(); } )\n);',
+            'REQUIRE( waitUiState( [ & ] { return ready(); } ) );',
+            'const bool ok = waitUiState( [ & ] { return ready(); } );',
+            'if ( !spy.safeWait( 5000 ) ) { return; }',
+            'future.waitForFinished();',
+            'changed.wait( lock, [ & ] { return done; } );',
+            'waitFor( 1 );',
+            'waitUiState( [ & ] { return ready(); } ); // lint-allow: test-timing -- best-effort cleanup',
+        ):
+            self.assertEqual(scan(snippet), [], snippet)
+
+
+class ShortAsyncTimeoutRuleTest(unittest.TestCase):
+    def test_short_outer_async_timeouts_are_flagged(self):
+        for snippet in (
+            'REQUIRE( changed.wait_for( lock, 250ms, [ & ] { return destroyed; } ) );',
+            'REQUIRE( changed.wait_for( lock, 1s, [ & ] { return ready; } ) );',
+            'REQUIRE( sem.tryAcquire( 1, 1000 ) );',
+            'REQUIRE( spy.safeWait( 500 ) );',
+            'while ( !done && deadline.elapsed() < 500 ) {\n    QCoreApplication::processEvents();\n}',
+        ):
+            self.assertEqual(
+                [f.rule for f in scan(snippet)],
+                ["short-async-timeout"],
+                snippet,
+            )
+
+    def test_generous_bounds_and_non_predicate_slices_are_allowed(self):
+        for snippet in (
+            'REQUIRE( changed.wait_for( lock, 10s, [ & ] { return destroyed; } ) );',
+            'REQUIRE( sem.tryAcquire( 1, 30000 ) );',
+            'REQUIRE( spy.safeWait( 5000 ) );',
+            'condition_.wait_for( lock, std::chrono::milliseconds{ 5 } );',
+            'while ( !done && deadline.elapsed() < 10000 ) {\n    QCoreApplication::processEvents();\n}',
+            'REQUIRE( spy.safeWait( 500 ) ); // lint-allow: test-timing -- testing short timeout contract',
+            'KLOGG_CHECK_PERF_BUDGET( timer.elapsed() < 100 ); // lint-allow: perf-budget -- local perf check',
+        ):
+            self.assertEqual(scan(snippet), [], snippet)
+
+
+class BusySpinYieldLoopRuleTest(unittest.TestCase):
+    def test_process_events_plus_yield_loop_is_flagged(self):
+        for yield_call in ('std::this_thread::yield();', 'QThread::yieldCurrentThread();'):
+            text = (
+                'while ( !done && deadline.elapsed() < 5000 ) {\n'
+                '    QCoreApplication::processEvents();\n'
+                f'    {yield_call}\n'
+                '}\n'
+            )
+            self.assertEqual(
+                [(f.rule, f.line) for f in scan(text)],
+                [("busy-spin-yield-loop", 3)],
+                yield_call,
+            )
+
+    def test_wait_for_more_events_and_non_qt_yield_are_allowed(self):
+        good = (
+            'while ( !done && deadline.elapsed() < 5000 ) {\n'
+            '    QCoreApplication::processEvents( QEventLoop::AllEvents | QEventLoop::WaitForMoreEvents, 10 );\n'
+            '}\n'
+        )
+        self.assertEqual(scan(good), [])
+        # Near miss: pure thread spin without Qt processEvents is not a Qt UI spin loop.
+        non_qt = (
+            'while ( !ready.load() ) {\n'
+            '    std::this_thread::yield();\n'
+            '}\n'
+        )
+        self.assertEqual(scan(non_qt), [])
+
+
+class PythonTestTimingFloorRuleTest(unittest.TestCase):
+    def test_cmake_sleep_and_elapsed_floor_in_python_tests_are_flagged(self):
+        bad_sleep = (
+            'holder.write_text(\'execute_process(COMMAND "${CMAKE_COMMAND}" '
+            + "-E " + "sleep 0.5)')\n"
+        )
+        self.assertEqual(
+            [f.rule for f in scan(bad_sleep, name="tests/scripts/test_example.py")],
+            ["python-test-timing-floor"],
+        )
+        bad_floor = "self.assertGreater" + "Equal(elapsed, 0.3)\n"
+        self.assertEqual(
+            [f.rule for f in scan(bad_floor, name="tests/scripts/test_example.py")],
+            ["python-test-timing-floor"],
+        )
+
+    def test_good_barrier_python_test_and_reasoned_allowance_are_allowed(self):
+        good = 'self.assertTrue(ready.exists())\nprocess.stdin.close()\n'
+        self.assertEqual(scan(good, name="tests/scripts/test_example.py"), [])
+        floor_call = "self.assertGreater" + "Equal(elapsed, 0.3)"
+        allowed = floor_call + '  # lint-allow: test-timing -- explicit timer contract\n'
+        self.assertEqual(scan(allowed, name="tests/scripts/test_example.py"), [])
+        # Spoofed comment in string or unreasoned allowance is rejected.
+        self.assertEqual(
+            [f.rule for f in scan(floor_call + '  # lint-allow: test-timing\n',
+                                  name="tests/scripts/test_example.py")],
+            ["python-test-timing-floor"],
+        )
+        # Non-test python files are not flagged.
+        self.assertEqual(
+            scan(floor_call + '\n', name="scripts/helper.py"),
+            [],
+        )
+
+
 class ScopeTest(unittest.TestCase):
     def test_non_test_files_are_not_scanned(self):
         self.assertEqual(
@@ -654,6 +930,28 @@ class RepoScanTest(unittest.TestCase):
         self.assertIn(
             ("perf-budget-unmarked", line_index + 1),
             [(finding.rule, finding.line) for finding in findings],
+        )
+
+    def test_real_tree_mutation_triggers_new_guardrails(self):
+        path = REPO_ROOT / "tests/ui/logdata_test.cpp"
+        text = path.read_text(encoding="utf-8")
+        mutated = text.replace(
+            "REQUIRE( waitUiState( [ &logData ] { return logData.getNbLine() == 200_lcount; } ) );",
+            "waitUiState( [ &logData ] { return logData.getNbLine() == 200_lcount; } );",
+            1,
+        )
+        self.assertNotEqual(mutated, text)
+        self.assertIn(
+            "unchecked-wait-call",
+            [f.rule for f in lint.check_text(mutated, path)],
+        )
+
+        py_path = REPO_ROOT / "tests/scripts/test_apply_git_patch.py"
+        py_text = py_path.read_text(encoding="utf-8")
+        py_mutated = py_text + "\n        self.assertGreater" + "Equal(elapsed, 0.3)\n"
+        self.assertIn(
+            "python-test-timing-floor",
+            [f.rule for f in lint.check_text(py_mutated, py_path)],
         )
 
     def test_repository_tree_has_no_findings(self):

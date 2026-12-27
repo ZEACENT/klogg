@@ -1047,21 +1047,19 @@ SCENARIO( "Main window tests", "[ui]" )
     std::unique_ptr<MainWindow> mainWindow;
     std::unique_ptr<SafeQSignalSpy> activateSpy;
     std::unique_ptr<SafeQSignalSpy> exitSpy;
-    QTimer::singleShot( 0, [ & ] {
+    runQueuedOnUiThread( [ & ] {
         LOG_INFO << "Initialize main window";
         mainWindow.reset( new MainWindow( windowSession ) );
         exitSpy.reset( new SafeQSignalSpy( mainWindow.get(), SIGNAL( exitRequested() ) ) );
         activateSpy.reset( new SafeQSignalSpy( mainWindow.get(), SIGNAL( windowActivated() ) ) );
     } );
-
-    QTest::qWait( 100 );
+    REQUIRE( mainWindow != nullptr );
     mainWindow->show();
-    QTest::qWait( 100 );
-    REQUIRE( activateSpy->safeWait() );
+    QCoreApplication::processEvents();
+    REQUIRE( activateSpy->safeWait( kAsyncCompletionTimeoutMs ) );
 
-    auto runInUiThread = [ uiObject = mainWindow.get() ]( auto&& func ) {
-        QTimer::singleShot( 0, Qt::PreciseTimer, uiObject, std::forward<decltype( func )>( func ) );
-        QTest::qWait( 100 );
+    auto runInUiThread = []( auto&& func ) {
+        runQueuedOnUiThread( std::forward<decltype( func )>( func ) );
     };
 
     GIVEN( "Opened main window" )
@@ -1813,16 +1811,14 @@ SCENARIO( "Tab group chip shows the full group name", "[ui][tabgroup]" )
     WindowSession windowSession{ appSession, windowId, 0 };
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
+    REQUIRE( mainWindow != nullptr );
     mainWindow->resize( 1600, 900 );
     mainWindow->show();
     QTest::qWait( 100 );
 
-    auto runInUiThread = [ uiObject = mainWindow.get() ]( auto&& func ) {
-        QTimer::singleShot( 0, Qt::PreciseTimer, uiObject, std::forward<decltype( func )>( func ) );
-        QTest::qWait( 100 );
+    auto runInUiThread = []( auto&& func ) {
+        runQueuedOnUiThread( std::forward<decltype( func )>( func ) );
     };
 
     auto* tabArea = mainWindow->findChild<TabbedCrawlerWidget*>();
@@ -2107,15 +2103,13 @@ SCENARIO( "MainWindow close keeps persisted open files for session restore", "[u
     config.save();
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
+    REQUIRE( mainWindow != nullptr );
     mainWindow->show();
     QTest::qWait( 100 );
 
-    auto runInUiThread = [ uiObject = mainWindow.get() ]( auto&& func ) {
-        QTimer::singleShot( 0, Qt::PreciseTimer, uiObject, std::forward<decltype( func )>( func ) );
-        QTest::qWait( 100 );
+    auto runInUiThread = []( auto&& func ) {
+        runQueuedOnUiThread( std::forward<decltype( func )>( func ) );
     };
 
     auto tabArea = mainWindow->findChild<TabbedCrawlerWidget*>();
@@ -2207,15 +2201,13 @@ SCENARIO( "MainWindow close preserves restored ADB capture files", "[ui][session
     config.save();
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
+    REQUIRE( mainWindow != nullptr );
     mainWindow->show();
     QTest::qWait( 100 );
 
-    auto runInUiThread = [ uiObject = mainWindow.get() ]( auto&& func ) {
-        QTimer::singleShot( 0, Qt::PreciseTimer, uiObject, std::forward<decltype( func )>( func ) );
-        QTest::qWait( 100 );
+    auto runInUiThread = []( auto&& func ) {
+        runQueuedOnUiThread( std::forward<decltype( func )>( func ) );
     };
 
     auto tabArea = mainWindow->findChild<TabbedCrawlerWidget*>();
@@ -2299,8 +2291,8 @@ SCENARIO( "Closing one of several windows deletes its discarded live capture",
     config.save();
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
+    REQUIRE( mainWindow != nullptr );
     mainWindow->show();
     QTest::qWait( 100 );
 
@@ -3397,7 +3389,7 @@ void exerciseLivePresentation( bool useIos, bool background, int preservationSce
                 QCoreApplication::sendPostedEvents( progressGuard, QEvent::DeferredDelete );
             }
             if ( !progressGuard.isNull() ) {
-                REQUIRE( progressDestroyed.safeWait( 500 ) );
+                REQUIRE( progressDestroyed.safeWait( kAsyncCompletionTimeoutMs ) );
             }
             REQUIRE( progressGuard.isNull() );
             CHECK( mainWindow->findChild<QProgressDialog*>(
@@ -4032,15 +4024,13 @@ SCENARIO( "MainWindow restored iOS live log tabs show disconnected state", "[ui]
     WindowSession windowSession{ appSession, windowId, 0 };
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
+    REQUIRE( mainWindow != nullptr );
     mainWindow->show();
     QTest::qWait( 100 );
 
-    auto runInUiThread = [ uiObject = mainWindow.get() ]( auto&& func ) {
-        QTimer::singleShot( 0, Qt::PreciseTimer, uiObject, std::forward<decltype( func )>( func ) );
-        QTest::qWait( 100 );
+    auto runInUiThread = []( auto&& func ) {
+        runQueuedOnUiThread( std::forward<decltype( func )>( func ) );
     };
 
     auto tabArea = mainWindow->findChild<TabbedCrawlerWidget*>();
@@ -4145,16 +4135,14 @@ SCENARIO( "Folder tab in MainWindow does not crash on open/switch/close", "[ui][
     WindowSession windowSession{ appSession, windowId, 0 };
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
+    REQUIRE( mainWindow != nullptr );
     mainWindow->resize( 1600, 900 );
     mainWindow->show();
     QTest::qWait( 100 );
 
-    auto runInUiThread = [ uiObject = mainWindow.get() ]( auto&& func ) {
-        QTimer::singleShot( 0, Qt::PreciseTimer, uiObject, std::forward<decltype( func )>( func ) );
-        QTest::qWait( 100 );
+    auto runInUiThread = []( auto&& func ) {
+        runQueuedOnUiThread( std::forward<decltype( func )>( func ) );
     };
 
     auto* tabArea = mainWindow->findChild<TabbedCrawlerWidget*>();
@@ -4422,16 +4410,14 @@ SCENARIO( "Folder tab receives the polymorphic MainWindow dispatch", "[ui][folde
     WindowSession windowSession{ appSession, windowId, 0 };
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
+    REQUIRE( mainWindow != nullptr );
     mainWindow->resize( 1600, 900 );
     mainWindow->show();
     QTest::qWait( 100 );
 
-    auto runInUiThread = [ uiObject = mainWindow.get() ]( auto&& func ) {
-        QTimer::singleShot( 0, Qt::PreciseTimer, uiObject, std::forward<decltype( func )>( func ) );
-        QTest::qWait( 100 );
+    auto runInUiThread = []( auto&& func ) {
+        runQueuedOnUiThread( std::forward<decltype( func )>( func ) );
     };
 
     auto* tabArea = mainWindow->findChild<TabbedCrawlerWidget*>();
@@ -4601,9 +4587,8 @@ SCENARIO( "Folder tab go-to-top and follow actions apply to the main view file",
     WindowSession windowSession{ appSession, windowId, 0 };
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
+    REQUIRE( mainWindow != nullptr );
     // The singleShot above is queued on the UI event loop; if it has not run
     // by now (starved loop on a loaded CI runner) every subsequent deref is
     // UB, so fail loudly instead of crashing through resize().
@@ -4612,9 +4597,8 @@ SCENARIO( "Folder tab go-to-top and follow actions apply to the main view file",
     mainWindow->show();
     QTest::qWait( 100 );
 
-    auto runInUiThread = [ uiObject = mainWindow.get() ]( auto&& func ) {
-        QTimer::singleShot( 0, Qt::PreciseTimer, uiObject, std::forward<decltype( func )>( func ) );
-        QTest::qWait( 100 );
+    auto runInUiThread = []( auto&& func ) {
+        runQueuedOnUiThread( std::forward<decltype( func )>( func ) );
     };
 
     auto* tabArea = mainWindow->findChild<TabbedCrawlerWidget*>();
@@ -4778,17 +4762,15 @@ SCENARIO( "Folder tab info line shows the main-view file path for a long nested 
     WindowSession windowSession{ appSession, windowId, 0 };
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
+    REQUIRE( mainWindow != nullptr );
     REQUIRE( mainWindow != nullptr );
     mainWindow->resize( 1600, 900 );
     mainWindow->show();
     QTest::qWait( 100 );
 
-    auto runInUiThread = [ uiObject = mainWindow.get() ]( auto&& func ) {
-        QTimer::singleShot( 0, Qt::PreciseTimer, uiObject, std::forward<decltype( func )>( func ) );
-        QTest::qWait( 100 );
+    auto runInUiThread = []( auto&& func ) {
+        runQueuedOnUiThread( std::forward<decltype( func )>( func ) );
     };
 
     auto* tabArea = mainWindow->findChild<TabbedCrawlerWidget*>();
@@ -4896,17 +4878,15 @@ TEST_CASE( "Background folder tab must not change the current tab's follow state
     WindowSession windowSession{ appSession, windowId, 0 };
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
+    REQUIRE( mainWindow != nullptr );
     REQUIRE( mainWindow != nullptr );
     mainWindow->resize( 1600, 900 );
     mainWindow->show();
     QTest::qWait( 100 );
 
-    auto runInUiThread = [ uiObject = mainWindow.get() ]( auto&& func ) {
-        QTimer::singleShot( 0, Qt::PreciseTimer, uiObject, std::forward<decltype( func )>( func ) );
-        QTest::qWait( 100 );
+    auto runInUiThread = []( auto&& func ) {
+        runQueuedOnUiThread( std::forward<decltype( func )>( func ) );
     };
 
     auto* tabArea = mainWindow->findChild<TabbedCrawlerWidget*>();
@@ -5031,16 +5011,14 @@ SCENARIO( "Folder QuickFind re-registers on pane changes", "[ui][folder]" )
     WindowSession windowSession{ appSession, windowId, 0 };
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
+    REQUIRE( mainWindow != nullptr );
     mainWindow->resize( 1600, 900 );
     mainWindow->show();
     QTest::qWait( 100 );
 
-    auto runInUiThread = [ uiObject = mainWindow.get() ]( auto&& func ) {
-        QTimer::singleShot( 0, Qt::PreciseTimer, uiObject, std::forward<decltype( func )>( func ) );
-        QTest::qWait( 100 );
+    auto runInUiThread = []( auto&& func ) {
+        runQueuedOnUiThread( std::forward<decltype( func )>( func ) );
     };
 
     auto* tabArea = mainWindow->findChild<TabbedCrawlerWidget*>();
@@ -5160,17 +5138,10 @@ SCENARIO( "Tab switches coalesce session persistence into a debounced write", "[
         = QString( "tab-debounce-%1" ).arg( QUuid::createUuid().toString( QUuid::WithoutBraces ) );
     WindowSession windowSession{ appSession, windowId, 0 };
 
-    std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-
-    QTest::qWait( 100 );
+    auto mainWindow = std::make_unique<MainWindow>( windowSession );
+    REQUIRE( mainWindow != nullptr );
     mainWindow->show();
-    QTest::qWait( 100 );
-
-    auto runInUiThread = [ uiObject = mainWindow.get() ]( auto&& func ) {
-        QTimer::singleShot( 0, Qt::PreciseTimer, uiObject, std::forward<decltype( func )>( func ) );
-        QTest::qWait( 100 );
-    };
+    QCoreApplication::processEvents();
 
     auto* tabArea = mainWindow->findChild<TabbedCrawlerWidget*>();
     REQUIRE( tabArea != nullptr );
@@ -5183,23 +5154,22 @@ SCENARIO( "Tab switches coalesce session persistence into a debounced write", "[
         f.write( "debounce line\n" );
     }
 
-    runInUiThread( [ &mainWindow, tempDirPath ] {
-        mainWindow->loadInitialFile( QDir{ tempDirPath }.filePath( "a.log" ), false );
-    } );
+    mainWindow->loadInitialFile( QDir{ tempDirPath }.filePath( "a.log" ), false );
     REQUIRE( waitUiState( [ & ] { return tabArea->count() == 1; } ) );
-    runInUiThread( [ &mainWindow, tempDirPath ] {
-        mainWindow->loadInitialFile( QDir{ tempDirPath }.filePath( "b.log" ), false );
-    } );
+    mainWindow->loadInitialFile( QDir{ tempDirPath }.filePath( "b.log" ), false );
     REQUIRE( waitUiState( [ & ] { return tabArea->count() == 2; } ) );
 
     // Let any setup-triggered persistence fire and settle (the debounce
     // interval is sub-second), then start counting from a quiet baseline.
-    QTest::qWait( 1200 );  // lint-allow: test-timing -- the debounce interval itself is the behavior under test
     auto& saveCount = SessionInfo::saveCountForTesting();
+    REQUIRE( waitUiState( [ & ] { return saveCount.load() >= 1; } ) );
     saveCount.store( 0 );
 
-    runInUiThread( [ tabArea ] { tabArea->setCurrentIndex( 0 ); } );
-    runInUiThread( [ tabArea ] { tabArea->setCurrentIndex( 1 ); } );
+    // Trigger both tab switches synchronously on the GUI thread without
+    // pumping a fixed sleep in between, so slow runners never let the
+    // debounce timer expire before the synchronous-write check.
+    tabArea->setCurrentIndex( 0 );
+    tabArea->setCurrentIndex( 1 );
 
     // No synchronous session rewrite on the switch path...
     REQUIRE( saveCount.load() == 0 );
@@ -5208,10 +5178,10 @@ SCENARIO( "Tab switches coalesce session persistence into a debounced write", "[
     REQUIRE( waitUiState( [ & ] { return saveCount.load() == 1; } ) );
 
     // ...and there is no write storm behind it.
-    QTest::qWait( 400 );
+    QTest::qWait( 400 ); // lint-allow: test-timing -- absence window verifying coalesced debounce fires only once
     REQUIRE( saveCount.load() == 1 );
 
-    runInUiThread( [ &mainWindow ] { mainWindow->close(); } );
+    mainWindow->close();
     REQUIRE( waitUiState( [ & ] { return !mainWindow->isVisible(); } ) );
 }
 
@@ -5231,9 +5201,7 @@ TEST_CASE( "Shared Filter Favorites model updates real file and folder toolbars 
     WindowSession windowSession{ appSession, windowId, 0 };
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, Qt::PreciseTimer,
-                        [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
     REQUIRE( mainWindow != nullptr );
     mainWindow->resize( 1600, 900 );
     mainWindow->show();
@@ -5296,17 +5264,14 @@ TEST_CASE( "Filter Favorites import validates before replacing every document to
     WindowSession windowSession{ appSession, windowId, 0 };
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, Qt::PreciseTimer,
-                        [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
     REQUIRE( mainWindow != nullptr );
     mainWindow->resize( 1600, 900 );
     mainWindow->show();
     QTest::qWait( 100 );
 
-    auto runInUiThread = [ uiObject = mainWindow.get() ]( auto&& func ) {
-        QTimer::singleShot( 0, Qt::PreciseTimer, uiObject, std::forward<decltype( func )>( func ) );
-        QTest::qWait( 100 );
+    auto runInUiThread = []( auto&& func ) {
+        runQueuedOnUiThread( std::forward<decltype( func )>( func ) );
     };
 
     const auto tempDirPath = makeTestDir( "filterfavoritesimport" );
@@ -5430,9 +5395,7 @@ TEST_CASE( "Filter Favorites import maps every load status to explicit warning b
     WindowSession windowSession{ appSession, windowId, 0 };
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, Qt::PreciseTimer,
-                        [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
     REQUIRE( mainWindow != nullptr );
 
     const auto tempDirPath = makeTestDir( "filterfavoritesimporterrors" );
@@ -5550,9 +5513,7 @@ TEST_CASE( "Favorite Files menu has stable commands and refreshes on show", "[ui
     WindowSession windowSession{ appSession, windowId, 0 };
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, Qt::PreciseTimer,
-                        [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
     REQUIRE( mainWindow != nullptr );
     mainWindow->show();
     QTest::qWait( 100 );
@@ -5597,9 +5558,8 @@ TEST_CASE( "Favorite Files menu has stable commands and refreshes on show", "[ui
     }
     CHECK( dynamicFavoriteActionCount == 1 );
 
-    auto runInUiThread = [ uiObject = mainWindow.get() ]( auto&& func ) {
-        QTimer::singleShot( 0, Qt::PreciseTimer, uiObject, std::forward<decltype( func )>( func ) );
-        QTest::qWait( 100 );
+    auto runInUiThread = []( auto&& func ) {
+        runQueuedOnUiThread( std::forward<decltype( func )>( func ) );
     };
     auto* tabArea = mainWindow->findChild<TabbedCrawlerWidget*>();
     REQUIRE( tabArea != nullptr );
@@ -5678,9 +5638,7 @@ TEST_CASE( "File and Help menu labels use the public wording contract", "[ui][me
     WindowSession windowSession{ appSession, windowId, 0 };
 
     std::unique_ptr<MainWindow> mainWindow;
-    QTimer::singleShot( 0, Qt::PreciseTimer,
-                        [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
-    QTest::qWait( 100 );
+    runQueuedOnUiThread( [ & ] { mainWindow.reset( new MainWindow( windowSession ) ); } );
     REQUIRE( mainWindow != nullptr );
 
     auto* fileMenu = findTopLevelMenu( mainWindow.get(), QStringLiteral( "File" ) );

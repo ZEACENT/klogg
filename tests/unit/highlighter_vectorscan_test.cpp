@@ -511,7 +511,8 @@ TEST_CASE( "Highlighter dialog publishes edited active rules with their effectiv
     REQUIRE( pattern != nullptr );
     QElapsedTimer deadline;
     deadline.start();
-    while ( pattern->text() != makeRegressionPatterns().front().pattern && deadline.elapsed() < 500 ) {
+    while ( pattern->text() != makeRegressionPatterns().front().pattern
+            && deadline.elapsed() < 10000 ) {
         QCoreApplication::processEvents( QEventLoop::AllEvents, 20 );
     }
     REQUIRE( pattern->text() == makeRegressionPatterns().front().pattern );

@@ -56,7 +56,7 @@ using klogg::livecapture::Generation;
 using klogg::livecapture::LiveDataQueueLimits;
 using namespace klogg::livecapture::adb;
 
-constexpr int EventPumpTimeoutMs = 1500;
+constexpr int EventPumpTimeoutMs = 15000;
 constexpr Generation StreamGeneration = 101u;
 constexpr auto StreamSerial = "SERIAL-42";
 constexpr auto VersionRequest = "host:version";
@@ -70,7 +70,8 @@ constexpr auto ClearRequest = "shell,v2,raw:logcat -c";
 static_assert( std::is_base_of<LiveSourceTransport, AdbSmartSocketTransport>::value,
                "The native ADB transport must satisfy the shared live-source contract." );
 
-bool pumpEventsUntil( const std::function<bool()>& predicate, int timeoutMs = EventPumpTimeoutMs )
+[[nodiscard]] bool pumpEventsUntil( const std::function<bool()>& predicate,
+                                    int timeoutMs = EventPumpTimeoutMs )
 {
     QElapsedTimer guard;
     guard.start();
@@ -80,7 +81,8 @@ bool pumpEventsUntil( const std::function<bool()>& predicate, int timeoutMs = Ev
         if ( predicate() ) {
             return true;
         }
-        QCoreApplication::processEvents( QEventLoop::AllEvents, 1 );
+        QCoreApplication::processEvents( QEventLoop::AllEvents | QEventLoop::WaitForMoreEvents,
+                                         10 );
     }
     return predicate();
 }

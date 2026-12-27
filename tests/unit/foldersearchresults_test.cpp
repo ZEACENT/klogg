@@ -25,6 +25,7 @@
 #include "regularexpression.h"
 #include "foldersearchtypes.h"
 #include "reviewmarks.h"
+#include "test_utils.h"
 
 #include <QByteArray>
 #include <QDir>
@@ -1765,9 +1766,9 @@ TEST_CASE( "FolderSearchResults ANSI Strip and Render match single-file LogData 
     results.setResults( { std::move( group ) } );
 
     LogData singleLog;
-    QSignalSpy loadedSpy( &singleLog, &SearchableLogData::loadingFinished );
+    SafeQSignalSpy loadedSpy( &singleLog, &SearchableLogData::loadingFinished );
     singleLog.attachFile( path );
-    REQUIRE( loadedSpy.wait( 5000 ) );
+    REQUIRE( loadedSpy.safeWait( kAsyncCompletionTimeoutMs ) );
 
     for ( const auto mode : { AnsiProcessingMode::Plain, AnsiProcessingMode::Strip,
                               AnsiProcessingMode::Render } ) {
@@ -1827,9 +1828,9 @@ TEST_CASE( "FolderSearchResults setInterpretationPolicy matches single-file LogD
     results.setInterpretationPolicy( policy );
 
     LogData singleLog;
-    QSignalSpy loadedSpy( &singleLog, &SearchableLogData::loadingFinished );
+    SafeQSignalSpy loadedSpy( &singleLog, &SearchableLogData::loadingFinished );
     singleLog.attachFile( path );
-    REQUIRE( loadedSpy.wait( 5000 ) );
+    REQUIRE( loadedSpy.safeWait( kAsyncCompletionTimeoutMs ) );
     singleLog.setInterpretationPolicy( policy );
 
     const auto snapshot = results.createReadSnapshot( klogg::SnapshotScope::PresentedRows );
