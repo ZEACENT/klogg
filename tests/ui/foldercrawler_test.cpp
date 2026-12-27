@@ -2854,6 +2854,85 @@ TEST_CASE( "Prepared folder Keep reveals the old pane and publishes complete con
     }
 }
 
+TEST_CASE( "Prepared folder Keep preserves ANSI interpretation policy and rejects stale ANSI mode",
+           "[folder][folder-filter-publication][ansi]" )
+{
+    struct RestoreAnsiMode {
+        bool originalHide = Configuration::get().hideAnsiColorSequences();
+        bool originalRender = Configuration::get().renderAnsiColorSequences();
+        ~RestoreAnsiMode()
+        {
+            Configuration::get().setHideAnsiColorSequences( originalHide );
+            Configuration::get().setRenderAnsiColorSequences( originalRender );
+        }
+    } restoreAnsi;
+
+    const auto setAnsiMode = []( AnsiProcessingMode mode ) {
+        Configuration::get().setHideAnsiColorSequences( mode == AnsiProcessingMode::Strip );
+        Configuration::get().setRenderAnsiColorSequences( mode == AnsiProcessingMode::Render );
+    };
+
+    QTemporaryDir dir;
+    REQUIRE( dir.isValid() );
+    const auto path = writeFile(
+        dir, "ansi.log",
+        QByteArray( "\x1b[31mfirst\x1b[0m\n\x1b[32mnext\x1b[0m\n" ) );
+
+    for ( const auto mode : { AnsiProcessingMode::Strip, AnsiProcessingMode::Render } ) {
+        setAnsiMode( mode );
+
+        FolderCrawlerWidget widget;
+        widget.setFolder( dir.path(), { path } );
+        widget.searchFor( "first" );
+        REQUIRE( waitFor( [&] { return !widget.isSearchActive(); } ) );
+        REQUIRE( widget.folderResults()->getNbLine() == 2_lcount );
+        REQUIRE( widget.folderResults()->getLineString( 1_lnum ) == QStringLiteral( "first" ) );
+
+        auto filter = widget.searchToolbar()->filterDraftSnapshot().filter;
+        filter.text = QStringLiteral( "next" );
+        filter.keepResults = true;
+        auto staging = widget.stageFilterUpdate( filter );
+        REQUIRE( staging );
+
+        AtomicFlag cancelled;
+        const auto prepared = FolderCrawlerWidget::prepareFilterUpdate( staging->capture(), cancelled );
+        REQUIRE( prepared.status == SearchPreparation::Status::Ready );
+
+        auto guard = staging->lock( prepared.update );
+        REQUIRE( guard );
+        REQUIRE( guard->install() );
+        guard->release();
+        guard->notify();
+
+        REQUIRE( widget.paneCount() == 2 );
+        CHECK( widget.folderResults()->ansiProcessingMode() == mode );
+        CHECK( widget.folderResults()->interpretationPolicy().ansiMode == mode );
+        REQUIRE( widget.folderResults()->getNbLine() == 2_lcount );
+        CHECK( widget.folderResults()->getLineString( 1_lnum ) == QStringLiteral( "next" ) );
+    }
+
+    // Changing the configured ANSI mode mid-flight invalidates the staged update.
+    setAnsiMode( AnsiProcessingMode::Strip );
+    FolderCrawlerWidget widget;
+    widget.setFolder( dir.path(), { path } );
+    widget.searchFor( "first" );
+    REQUIRE( waitFor( [&] { return !widget.isSearchActive(); } ) );
+
+    auto filter = widget.searchToolbar()->filterDraftSnapshot().filter;
+    filter.text = QStringLiteral( "next" );
+    filter.keepResults = true;
+    auto staging = widget.stageFilterUpdate( filter );
+    REQUIRE( staging );
+
+    AtomicFlag cancelled;
+    const auto prepared = FolderCrawlerWidget::prepareFilterUpdate( staging->capture(), cancelled );
+    REQUIRE( prepared.status == SearchPreparation::Status::Ready );
+
+    setAnsiMode( AnsiProcessingMode::Plain );
+    CHECK_FALSE( staging->lock( prepared.update ) );
+    CHECK( widget.paneCount() == 1 );
+}
+
 TEST_CASE( "Private folder filtering can finish after the GUI owner closes, but cannot publish",
            "[folder][folder-filter-publication]" )
 {

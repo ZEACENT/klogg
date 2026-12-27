@@ -137,6 +137,7 @@ std::unique_ptr<FolderCrawlerWidget::FilterUpdateStaging> FolderCrawlerWidget::s
         // Bind without building a throwaway marks projection on the GUI thread.
         state->destination->setVisibility( V::Matches );
         state->destination->setMarksStore( &folderMarks_ );
+        state->destination->setInterpretationPolicy( captured->settings.search.interpretation );
         if ( reveal ) {
             captured->revealOldPane = state->original->captureMarksLayout( folderMarks_, nullptr, visibility );
             if ( !captured->revealOldPane ) return {};
@@ -217,7 +218,8 @@ bool FolderCrawlerWidget::filterUpdateCurrent( const FilterUpdateStaging::State&
     if ( !captured.candidate.text.isEmpty() ) {
         const auto current = FolderSearchEngine::ScanSettings::capture();
         if ( captured.settings.search.backend != current.search.backend
-             || captured.settings.defaultEncodingMib != current.defaultEncodingMib ) return false;
+             || captured.settings.defaultEncodingMib != current.defaultEncodingMib
+             || captured.settings.search.interpretation != current.search.interpretation ) return false;
     }
     // Hiding the focused Stop button or switching away from a focused results
     // pane would transfer keyboard focus. Do not steal it, even transiently.

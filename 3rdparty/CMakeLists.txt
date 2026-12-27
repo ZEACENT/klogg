@@ -400,7 +400,7 @@ if(KLOGG_USE_VECTORSCAN)
     ${vectorscan_SOURCE_DIR}
     b585ad466658624bb31fb1d194cdb168df34833c
     19f26c692f1b1fe3fbf387a2b2df73a25ee20b35c7d092ae8eebaefbff813ea5
-    44ba9af3533135e1e29ee3cdbc0323f91d6d8a5dc493952115c53d8cbdc31a09
+    81c27dc6791f712b1bd992ebcc6f19601e44984f402c878658d1cbf8030d93e2
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/fix_vectorscan_msvc_warning_flags.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/fix_vectorscan_msvc_aligned_free.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/fix_vectorscan_null_history_ubsan.patch

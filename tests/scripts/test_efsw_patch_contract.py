@@ -17,6 +17,9 @@ STREAMVBYTE_PATCH = (
 VECTORSCAN_HISTORY_PATCH = (
     ROOT / "3rdparty" / "patches" / "fix_vectorscan_null_history_ubsan.patch"
 )
+VECTORSCAN_MSVC_PATCH = (
+    ROOT / "3rdparty" / "patches" / "fix_vectorscan_msvc_warning_flags.patch"
+)
 IMMUTABLE_GIT_PACKAGES = {
     "efsw",
     "libimobiledevice",
@@ -158,7 +161,7 @@ class EfswPatchContractTest(unittest.TestCase):
             "c9dfe877307cb578f7db72f536a8ce26f4049573ceb434d3a8736862746be677",
             "dd0fac8dd03bee124f4b780ad131019590dd49e7ae7ce75f812e280e50c039f3",
             "19f26c692f1b1fe3fbf387a2b2df73a25ee20b35c7d092ae8eebaefbff813ea5",
-            "44ba9af3533135e1e29ee3cdbc0323f91d6d8a5dc493952115c53d8cbdc31a09",
+            "81c27dc6791f712b1bd992ebcc6f19601e44984f402c878658d1cbf8030d93e2",
         ):
             self.assertIn(digest, text)
         inotify_patch_call = text.index("fix_efsw_inotify_watcher_uaf.patch")
@@ -228,6 +231,17 @@ class EfswPatchContractTest(unittest.TestCase):
             "add_subdirectory(${vectorscan_SOURCE_DIR}", patch_call
         )
         self.assertLess(patch_call, vectorscan_subdirectory)
+
+    def test_vectorscan_msvc_patch_avoids_gcc_vector_casts_and_stack_attributes(self):
+        patch = VECTORSCAN_MSVC_PATCH.read_text()
+        added = "\n".join(
+            line[1:]
+            for line in patch.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
+        self.assertIn("return CAST_M128(_mm_add_epi64(a, b));", added)
+        self.assertIn("return CAST_M128(_mm_sub_epi64(a, b));", added)
+        self.assertIn("alignas(16) u64a vec[2];", added)
 
     def test_streamvbyte_uses_defined_unaligned_writes(self):
         patch = STREAMVBYTE_PATCH.read_text()

@@ -5541,6 +5541,30 @@ def check_repo(root: Path) -> list[str]:
                 f"{path.relative_to(root)}: coverage floor must be a finite positive percentage no greater than 100"
             )
 
+    issues.extend(script_test_posix_shell_pipefail_issues(root / "tests" / "scripts"))
+
+    return issues
+
+
+def script_test_posix_shell_pipefail_issues(tests_dir: Path) -> list[str]:
+    """Reject tests/scripts/*.py that invoke /bin/sh with bash-only pipefail.
+
+    On macOS /bin/sh accepts `set -o pipefail`, while on Ubuntu /bin/sh is dash
+    and exits with `Illegal option -o pipefail`.
+    """
+    issues: list[str] = []
+    if not tests_dir.is_dir():
+        return issues
+    sh_exec_re = re.compile(r"""\[\s*["']/bin/sh["']\s*,\s*["']-c["']""")
+    for path in sorted(tests_dir.glob("*.py")):
+        if path.name == "test_lint_ci_quality.py":
+            continue
+        text = path.read_text(encoding="utf-8")
+        if sh_exec_re.search(text) and "pipefail" in text:
+            issues.append(
+                f"{path.name}: invokes ['/bin/sh', '-c', ...] with 'pipefail'; "
+                "use ['bash', '-c', ...] because Ubuntu /bin/sh is dash"
+            )
     return issues
 
 

@@ -119,7 +119,7 @@ class MacosDmgAttachRetryTest(unittest.TestCase):
             env = os.environ.copy()
             env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
             proc = subprocess.run(
-                ["/bin/sh", "-c", script],
+                ["bash", "-c", script],
                 env=env,
                 capture_output=True,
                 text=True,

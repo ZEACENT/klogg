@@ -4927,5 +4927,30 @@ class WorkflowConcurrencyCancellationTest(unittest.TestCase):
                 self.assertNotEqual(cancel.lower(), "false")
 
 
+class ScriptTestPosixShellPipefailTest(unittest.TestCase):
+    def test_flags_bin_sh_with_pipefail_and_allows_bash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tests_dir = pathlib.Path(tmp)
+            (tests_dir / "test_bad.py").write_text(
+                'script = "set -euo pipefail\\necho hi\\n"\n'
+                'subprocess.run(["/bin/sh", "-c", script])\n',
+                encoding="utf-8",
+            )
+            (tests_dir / "test_good_bash.py").write_text(
+                'script = "set -euo pipefail\\necho hi\\n"\n'
+                'subprocess.run(["bash", "-c", script])\n',
+                encoding="utf-8",
+            )
+            (tests_dir / "test_good_posix.py").write_text(
+                'script = "set -eu\\necho hi\\n"\n'
+                'subprocess.run(["/bin/sh", "-c", script])\n',
+                encoding="utf-8",
+            )
+            issues = MODULE.script_test_posix_shell_pipefail_issues(tests_dir)
+            self.assertEqual(len(issues), 1)
+            self.assertIn("test_bad.py", issues[0])
+            self.assertIn("dash", issues[0])
+
+
 if __name__ == "__main__":
     unittest.main()

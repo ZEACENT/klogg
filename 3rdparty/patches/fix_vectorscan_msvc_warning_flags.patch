@@ -141,6 +141,19 @@ index 4e2b8a7d..598dc5b9 100644
  CHECK_C_SOURCE_COMPILES("#include <${INTRIN_INC_H}>
  #if !defined(__AVX2__)
  #error no avx2
+diff --git a/src/fdr/teddy.cpp b/src/fdr/teddy.cpp
+index d2993f51..32b4630a 100644
+--- a/src/fdr/teddy.cpp
++++ b/src/fdr/teddy.cpp
+@@ -670,7 +670,7 @@ hwlm_error_t confirm_teddy_64_128(m128 var, u8 bucket, u8 offset,
+     if (unlikely(diff128(var, ones128()))) {
+         u64a lo = 0;
+         u64a hi = 0;
+-        u64a __attribute__((aligned(16))) vec[2];
++        alignas(16) u64a vec[2];
+         store128(vec, var);
+         lo = vec[0];
+         hi = vec[1];
 diff --git a/src/nfa/nfa_internal.h b/src/nfa/nfa_internal.h
 index 544867bc..7032953b 100644
 --- a/src/nfa/nfa_internal.h
@@ -409,7 +422,7 @@ index fdbd893c..1426b8c0 100644
  
  static inline
 diff --git a/src/util/arch/x86/simd_utils.h b/src/util/arch/x86/simd_utils.h
-index 3fbe3f16..5634a0be 100644
+index 3fbe3f16..2b62e84d 100644
 --- a/src/util/arch/x86/simd_utils.h
 +++ b/src/util/arch/x86/simd_utils.h
 @@ -42,6 +42,12 @@
@@ -440,6 +453,21 @@ index 3fbe3f16..5634a0be 100644
  }
  
  /** \brief Return 1 if a and b are different otherwise 0 */
+@@ -115,12 +121,12 @@ static really_inline u32 diffrich64_128(m128 a, m128 b) {
+ 
+ static really_really_inline
+ m128 add_2x64(m128 a, m128 b) {
+-    return (m128) _mm_add_epi64(a, b);
++    return CAST_M128(_mm_add_epi64(a, b));
+ }
+ 
+ static really_really_inline
+ m128 sub_2x64(m128 a, m128 b) {
+-    return (m128) _mm_sub_epi64(a, b);
++    return CAST_M128(_mm_sub_epi64(a, b));
+ }
+ 
+ static really_really_inline
 @@ -178,7 +184,7 @@ m128 load_m128_from_u64a(const u64a *p) {
      return _mm_set_epi64x(0LL, *p);
  }
