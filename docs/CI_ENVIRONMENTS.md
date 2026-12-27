@@ -7,8 +7,8 @@
 All six Linux environment families have independently verified digest pins and
 detached evidence in `ci/environments/lock.json` and `ci/environments/evidence/`.
 Their original qualification source is
-`c05fa12ccd9ccb3f5be6dca7d574fc2270e7a257`, run
-[52005301408](https://github.com/ZEACENT/klogg/actions/runs/52005301408), attempt 1.
+`4caddfd8830734fccb0bb82dd8fe9c628ce35b40`, run
+[52067882386](https://github.com/ZEACENT/klogg/actions/runs/52067882386), attempt 1.
 Six candidates, ten qualification roles, isolated CodeQL SARIF upload, the
 strict Gate, protected Publisher, and anonymous verifier actually succeeded in
 that same source/run/attempt.
@@ -16,7 +16,7 @@ that same source/run/attempt.
 Independent verification checked six anonymous OCI manifest/config pairs and
 12 detached signatures. All 31 original pin/evidence proposals were adopted
 byte-for-byte; their source bindings were not rewritten. This replaces the
-earlier source `9e3c09ec` (run `38853661268`) authority, not its historical
+earlier source `c05fa12c` (run `52005301408`) authority, not its historical
 outcome. Metadata and signature verification does not claim independent
 execution of image layers. The publication environment uses branch policy; its
 empty run review history is not human PR approval or native-core qualification.

@@ -55,7 +55,7 @@ of engineering risk/effort (`T1`) to long-term or deferred experiments (`T4`).
 | `CLI-01` | `kloggctl` offline `schema [METHOD]`, read-only `doctor`, and `operation wait` / `--wait` | Done | Commit `51d66d58` (`src/control/src/controlcli.cpp`, `controlschema.cpp`). |
 | `PERF-01` | Fast UTF-8 byte-level ANSI stripping in `RawLines::buildUtf8Block()` | Done | Commit `73b88880` (`src/logdata/src/ansicolorprocessor.cpp`, `searchablelogdata.cpp`). |
 | `VS-01A` | `TASK-006` Phase P0 runtime & portability hardening (`KLOGG_IS_ARM64`, arch-guarded `cpu_info`, `hs_valid_platform()`, `hs_scan()` checks + Qt fallback, 3-way differential tests) | Done | Commit `2c017ace` (`CMakeLists.txt`, `cpu_info.cpp`, `hsregularexpression.cpp`, `patternmatcher_test.cpp`). |
-| `VS-01B` | `TASK-006` Phase P0 Vectorscan 5.4.12 pin upgrade, default AVX512/VBMI disable, `submodule.simde.update=none`, and 6-family CI environment requalification & publication | Done | Commit `7c86f07f` + run `52005301408` (`3rdparty/CMakeLists.txt`, `ci/environments/lock.json`, `ci/environments/evidence/*`). |
+| `VS-01B` | `TASK-006` Phase P0 Vectorscan 5.4.12 pin upgrade, default AVX512/VBMI disable, `submodule.simde.update=none`, and 6-family CI environment requalification & publication | Done | Commit `7c86f07f` + MSVC/ASan hardening (`4caddfd8`) + run `52067882386` (`3rdparty/CMakeLists.txt`, `ci/environments/lock.json`, `ci/environments/evidence/*`). |
 
 ---
 
