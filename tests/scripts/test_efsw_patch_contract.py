@@ -161,7 +161,7 @@ class EfswPatchContractTest(unittest.TestCase):
             "c9dfe877307cb578f7db72f536a8ce26f4049573ceb434d3a8736862746be677",
             "dd0fac8dd03bee124f4b780ad131019590dd49e7ae7ce75f812e280e50c039f3",
             "19f26c692f1b1fe3fbf387a2b2df73a25ee20b35c7d092ae8eebaefbff813ea5",
-            "81c27dc6791f712b1bd992ebcc6f19601e44984f402c878658d1cbf8030d93e2",
+            "78fd3587b4be1c19cc8fa2e04f35a2275ba04f05258ba144b91ccece32fe8d7f",
         ):
             self.assertIn(digest, text)
         inotify_patch_call = text.index("fix_efsw_inotify_watcher_uaf.patch")
@@ -242,6 +242,7 @@ class EfswPatchContractTest(unittest.TestCase):
         self.assertIn("return CAST_M128(_mm_add_epi64(a, b));", added)
         self.assertIn("return CAST_M128(_mm_sub_epi64(a, b));", added)
         self.assertIn("alignas(16) u64a vec[2];", added)
+        self.assertIn("desiredStride = std::min<size_t>(min_len - 1, 2);", added)
 
     def test_streamvbyte_uses_defined_unaligned_writes(self):
         patch = STREAMVBYTE_PATCH.read_text()

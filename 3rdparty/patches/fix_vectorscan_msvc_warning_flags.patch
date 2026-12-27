@@ -141,6 +141,19 @@ index 4e2b8a7d..598dc5b9 100644
  CHECK_C_SOURCE_COMPILES("#include <${INTRIN_INC_H}>
  #if !defined(__AVX2__)
  #error no avx2
+diff --git a/src/fdr/fdr_engine_description.cpp b/src/fdr/fdr_engine_description.cpp
+index 6de09f92..7cc34291 100644
+--- a/src/fdr/fdr_engine_description.cpp
++++ b/src/fdr/fdr_engine_description.cpp
+@@ -71,7 +71,7 @@ u32 findDesiredStride(size_t num_lits, size_t min_len, size_t min_len_count) {
+         } else if (num_lits < 5000) {
+             // for larger but not huge sizes, go to stride 2 only if we have at
+             // least minlen 3
+-            desiredStride = std::min(min_len - 1, 2UL);
++            desiredStride = std::min<size_t>(min_len - 1, 2);
+         }
+     }
+ 
 diff --git a/src/fdr/teddy.cpp b/src/fdr/teddy.cpp
 index d2993f51..32b4630a 100644
 --- a/src/fdr/teddy.cpp
