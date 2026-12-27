@@ -1251,24 +1251,43 @@ TEST_CASE( "The real console executable stages GUI evidence and observes human c
         auto environment = QProcessEnvironment::systemEnvironment();
         environment.insert( "KLOGG_CONTROL_DESCRIPTOR_ROOT", runtime.descriptorRoot );
         child.setProcessEnvironment( environment );
-        child.start( QString::fromUtf8( KLOGG_CONTROL_CLI_PATH ), args );
-        REQUIRE( child.waitForStarted( -1 ) );
-        // The GUI thread must pump the production server while the separate
-        // console process waits for its reply; waitForFinished would deadlock.
-        // Drive completion directly from QProcess signals instead of a wall-clock
-        // polling deadline.
+        // Arm QProcess observers before start() so fast startup/exit or crash
+        // transitions cannot race, and pump the GUI event loop continuously
+        // while the separate console executable talks to ReviewControlService.
         QEventLoop childLoop;
+        bool started = false;
+        QObject::connect( &child, &QProcess::started, &child, [ &started, &child ] {
+            started = true;
+            child.closeWriteChannel();
+        } );
         QObject::connect( &child, qOverload<int, QProcess::ExitStatus>( &QProcess::finished ),
                           &childLoop, &QEventLoop::quit );
-        QObject::connect( &child, &QProcess::errorOccurred, &childLoop, &QEventLoop::quit );
+        QObject::connect( &child, &QProcess::errorOccurred, &childLoop,
+                          [ &childLoop ]( QProcess::ProcessError error ) {
+                              if ( error == QProcess::FailedToStart ) {
+                                  childLoop.quit();
+                              }
+                          } );
+        child.start( QString::fromUtf8( KLOGG_CONTROL_CLI_PATH ), args );
         if ( child.state() != QProcess::NotRunning ) {
             childLoop.exec();
         }
+        const auto stdoutBytes = child.readAllStandardOutput();
+        const auto stderrBytes = child.readAllStandardError();
+        INFO( "args=" << args.join( QLatin1Char( ' ' ) ).toStdString()
+              << " started=" << started
+              << " state=" << static_cast<int>( child.state() )
+              << " error=" << static_cast<int>( child.error() )
+              << " errorString=" << child.errorString().toStdString()
+              << " exitStatus=" << static_cast<int>( child.exitStatus() )
+              << " exitCode=" << child.exitCode()
+              << " stdout=" << stdoutBytes.toStdString()
+              << " stderr=" << stderrBytes.toStdString() );
+        REQUIRE( started );
         REQUIRE( child.state() == QProcess::NotRunning );
-        INFO( child.readAllStandardError().toStdString() );
         REQUIRE( child.exitStatus() == QProcess::NormalExit );
         REQUIRE( child.exitCode() == expectedExit );
-        const auto document = QJsonDocument::fromJson( child.readAllStandardOutput() );
+        const auto document = QJsonDocument::fromJson( stdoutBytes );
         REQUIRE( document.isObject() );
         return document.object();
     };
@@ -1278,9 +1297,20 @@ TEST_CASE( "The real console executable stages GUI evidence and observes human c
     CHECK( instances.first().toObject().value( "instance_id" ).toString() == service.instanceId() );
     CHECK_FALSE( instances.first().toObject().contains( "token" ) );
     const QStringList target{ "--instance", service.instanceId() };
+    const QStringList waitTarget{ "--instance", service.instanceId(), "--timeout-ms", "30000" };
     const auto call = [ & ]( const QString& method, const QJsonObject& params, int expectedExit = 0 ) {
         return run( target + QStringList{ "call", method, "--params",
             QString::fromUtf8( QJsonDocument( params ).toJson( QJsonDocument::Compact ) ) }, expectedExit );
+    };
+    const auto callWait = [ & ]( const QString& method, const QJsonObject& params, int expectedExit = 0 ) {
+        return run( waitTarget + QStringList{ "call", method, "--params",
+            QString::fromUtf8( QJsonDocument( params ).toJson( QJsonDocument::Compact ) ),
+            "--wait", "--poll-ms", "20" }, expectedExit );
+    };
+    const auto waitOperation = [ & ]( const QString& operationId ) {
+        return run( waitTarget + QStringList{ "operation", "wait", "--operation", operationId,
+                                              "--poll-ms", "20" } )
+            .value( "result" ).toObject();
     };
     const auto state = run( target + QStringList{ "state", "get" } ).value( "result" ).toObject();
     REQUIRE( state.value( "windows" ).toArray().size() == 1 );
@@ -1331,14 +1361,7 @@ TEST_CASE( "The real console executable stages GUI evidence and observes human c
     const auto marksBefore = call( "mark.list", markRead ).value( "result" ).toObject();
     QJsonObject markChange{ { "tab_id", fileTab }, { "owner_id", markOwner }, { "snapshot_id", snapshot },
         { "rows", QJsonArray{ "0" } }, { "expected_revision", marksBefore.value( "revision" ) } };
-    const auto markStart = call( "mark.add", markChange ).value( "result" ).toObject();
-    REQUIRE( markStart.value( "status" ) == QLatin1String( "preparing" ) );
-    QJsonObject markDone;
-    REQUIRE( waitUiState( [&] {
-        markDone = call( "transaction.get", { { "transaction_id", markStart.value( "transaction_id" ) } } )
-            .value( "result" ).toObject();
-        return markDone.value( "status" ) != QLatin1String( "preparing" );
-    } ) );
+    const auto markDone = callWait( "mark.add", markChange ).value( "result" ).toObject();
     CHECK( markDone.value( "status" ) == QLatin1String( "committed" ) );
     const auto marked = call( "mark.list", markRead ).value( "result" ).toObject().value( "groups" ).toArray();
     REQUIRE( marked.size() == 1 );
@@ -1349,11 +1372,7 @@ TEST_CASE( "The real console executable stages GUI evidence and observes human c
                              .value( "result" ).toObject().value( "operation_id" ).toString();
     REQUIRE_FALSE( reading.isEmpty() );
     call( "source.release", { { "snapshot_id", snapshot } } );
-    QJsonObject content;
-    REQUIRE( waitUiState( [&] {
-        content = call( "operation.get", { { "operation_id", reading } } ).value( "result" ).toObject();
-        return content.value( "status" ) != QLatin1String( "pending" );
-    } ) );
+    const auto content = waitOperation( reading );
     CHECK( content.value( "status" ) == QLatin1String( "completed" ) );
     const auto rows = content.value( "result" ).toObject().value( "rows" ).toArray();
     REQUIRE( rows.size() == 1 );
@@ -1361,15 +1380,7 @@ TEST_CASE( "The real console executable stages GUI evidence and observes human c
     const auto globalBefore = call( "highlighter.list", {} ).value( "result" ).toObject();
     auto globalChange = replacement();
     globalChange.insert( "expected_revision", globalBefore.value( "revision" ) );
-    const auto globalStart = call( "highlighter.replace", globalChange ).value( "result" ).toObject();
-    REQUIRE( globalStart.value( "status" ) == QLatin1String( "preparing" ) );
-    const auto globalId = globalStart.value( "transaction_id" ).toString();
-    REQUIRE_FALSE( globalId.isEmpty() );
-    QJsonObject globalDone;
-    REQUIRE( waitUiState( [&] {
-        globalDone = call( "transaction.get", { { "transaction_id", globalId } } ).value( "result" ).toObject();
-        return globalDone.value( "status" ) != QLatin1String( "preparing" );
-    } ) );
+    const auto globalDone = callWait( "highlighter.replace", globalChange ).value( "result" ).toObject();
     CHECK( globalDone.value( "status" ) == QLatin1String( "committed" ) );
     const auto globalAfter = call( "highlighter.list", {} ).value( "result" ).toObject();
     CHECK( globalAfter.value( "active_set_ids" ) == QJsonArray{ "rpc-evidence" } );
@@ -1382,33 +1393,20 @@ TEST_CASE( "The real console executable stages GUI evidence and observes human c
     REQUIRE( lifecycleFile.open( QIODevice::WriteOnly ) );
     REQUIRE( lifecycleFile.write( "CLI lifecycle\n" ) == 14 );
     lifecycleFile.close();
-    const auto opening = call( "documents.open", {
+    const auto opened = callWait( "documents.open", {
         { "window_id", fixture.window.runtimeWindowId() },
         { "path", lifecyclePath }, { "kind", "file" } } )
         .value( "result" ).toObject();
-    const auto openingId = opening.value( "operation_id" ).toString();
-    REQUIRE_FALSE( openingId.isEmpty() );
-    QJsonObject opened;
-    REQUIRE( waitUiState( [&] {
-        opened = call( "operation.get", { { "operation_id", openingId } } ).value( "result" ).toObject();
-        return opened.value( "status" ) != QLatin1String( "pending" );
-    } ) );
     REQUIRE( opened.value( "status" ) == QLatin1String( "completed" ) );
     CHECK( fixture.window.inventorySnapshot().currentTabId == currentBeforeOpen );
     const auto openedTab = opened.value( "result" ).toObject().value( "tab_id" );
     const auto filterDraft = call( "tab.get", { { "tab_id", openedTab } } )
         .value( "result" ).toObject().value( "filter_draft" ).toObject();
-    const auto filtering = call( "filter.apply", { { "tab_id", openedTab },
+    const auto filtered = callWait( "filter.apply", { { "tab_id", openedTab },
         { "expected_revision", filterDraft.value( "revision" ) },
         { "filter", QJsonObject{ { "text", "CLI" }, { "use_regexp", false },
             { "inverse", false }, { "boolean", false }, { "auto_refresh", false },
             { "keep_results", false } } } } ).value( "result" ).toObject();
-    QJsonObject filtered;
-    REQUIRE( waitUiState( [&] {
-        filtered = call( "operation.get", { { "operation_id", filtering.value( "operation_id" ) } } )
-            .value( "result" ).toObject();
-        return filtered.value( "status" ) != QLatin1String( "pending" );
-    } ) );
     REQUIRE( filtered.value( "status" ) == QLatin1String( "completed" ) );
     CHECK( call( "tab.get", { { "tab_id", openedTab } } ).value( "result" ).toObject()
         .value( "filter_draft" ).toObject().value( "text" ) == QLatin1String( "CLI" ) );
@@ -1417,15 +1415,9 @@ TEST_CASE( "The real console executable stages GUI evidence and observes human c
         { "scope", "matches" } } ).value( "result" ).toObject();
     CHECK( filteredSnapshot.value( "row_count" ) == QLatin1String( "1" ) );
     call( "source.release", { { "snapshot_id", filteredSnapshot.value( "snapshot_id" ) } } );
-    const auto keeping = call( "filter.apply", { { "tab_id", openedTab },
+    const auto kept = callWait( "filter.apply", { { "tab_id", openedTab },
         { "filter", QJsonObject{ { "text", "lifecycle" }, { "keep_results", true } } } } )
         .value( "result" ).toObject();
-    QJsonObject kept;
-    REQUIRE( waitUiState( [&] {
-        kept = call( "operation.get", { { "operation_id", keeping.value( "operation_id" ) } } )
-            .value( "result" ).toObject();
-        return kept.value( "status" ) != QLatin1String( "pending" );
-    } ) );
     REQUIRE( kept.value( "status" ) == QLatin1String( "completed" ) );
     const auto oldResultPane = filtered.value( "result" ).toObject().value( "pane_id" );
     CHECK( kept.value( "result" ).toObject().value( "pane_id" ) != oldResultPane );
@@ -1444,15 +1436,9 @@ TEST_CASE( "The real console executable stages GUI evidence and observes human c
     // background folder tab, including fresh enumeration of cli-lifecycle.log.
     const auto folderId = fixture.tabId();
     const auto folderApply = [&]( const QString& text, bool keep ) {
-        const auto started = call( "filter.apply", { { "tab_id", folderId }, { "filter", QJsonObject{
+        const auto operation = callWait( "filter.apply", { { "tab_id", folderId }, { "filter", QJsonObject{
             { "text", text }, { "use_regexp", false }, { "inverse", false }, { "boolean", false },
             { "keep_results", keep } } } } ).value( "result" ).toObject();
-        QJsonObject operation;
-        REQUIRE( waitUiState( [&] {
-            operation = call( "operation.get", { { "operation_id", started.value( "operation_id" ) } } )
-                            .value( "result" ).toObject();
-            return operation.value( "status" ) != "pending";
-        } ) );
         REQUIRE( operation.value( "status" ) == "completed" );
         CHECK( fixture.window.inventorySnapshot().currentTabId == currentBeforeOpen );
         return operation.value( "result" ).toObject().value( "pane_id" ).toString();

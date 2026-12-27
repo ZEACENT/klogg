@@ -415,6 +415,8 @@ class MacTsanOptimizationTest(unittest.TestCase):
             self.make_nested_project(workspace)
             result, options = self.configure_with_workflow_options(WORKFLOW.read_text(), workspace)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('-DKLOGG_GENERIC_CPU=ON', shlex.split(options))
+            self.assertNotIn('-DKLOGG_GENERIC_CPU=OFF', shlex.split(options))
             profile = next(option.split('=', 1)[1] for option in shlex.split(options)
                            if option.startswith('-DCMAKE_PROJECT_INCLUDE='))
             self.assertTrue(Path(profile).is_absolute(), profile)

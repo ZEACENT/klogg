@@ -783,6 +783,10 @@ class SanitizerConfigurationTest(unittest.TestCase):
         self.assertIn("prebuilt Qt 6 is not TSan-instrumented", workflow)
         self.assertIn("Linux source-built Qt TSan leg", workflow)
         self.assertIn(
+            "TSAN_OPTIONS=halt_on_error=1:handle_sigill=1",
+            workflow,
+        )
+        self.assertIn(
             "macOS TSan covers first-party and source-built dependencies",
             project,
         )

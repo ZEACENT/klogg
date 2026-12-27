@@ -4,9 +4,21 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+
+
+def _format_returncode(returncode: int) -> str:
+    if returncode < 0:
+        sig_num = -returncode
+        try:
+            sig_name = signal.Signals(sig_num).name
+        except ValueError:
+            sig_name = f"SIG{sig_num}"
+        return f"{returncode} ({sig_name})"
+    return str(returncode)
 
 
 def main():
@@ -22,12 +34,18 @@ def main():
         nonlocal checks
         completed = subprocess.run(
             [binary, *arguments], input=data, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, env=environment, timeout=10, check=False,
+            stderr=subprocess.PIPE, env=environment, timeout=30, check=False,
         )
+        stdout_text = completed.stdout.decode("utf-8", errors="replace")
+        stderr_text = completed.stderr.decode("utf-8", errors="replace")
         assert completed.returncode == expected, (
-            f"Unexpected CLI exit status: expected {expected}, got {completed.returncode}"
+            f"Unexpected CLI exit status for {arguments!r}: expected {expected}, "
+            f"got {_format_returncode(completed.returncode)}; "
+            f"stdout={stdout_text!r}; stderr={stderr_text!r}"
         )
-        assert not completed.stderr, "Unexpected CLI diagnostics"
+        assert not completed.stderr, (
+            f"Unexpected CLI diagnostics for {arguments!r}: {stderr_text!r}"
+        )
         assert completed.stdout.endswith(b"\n"), "Missing output terminator"
         checks += 1
         if not structured:

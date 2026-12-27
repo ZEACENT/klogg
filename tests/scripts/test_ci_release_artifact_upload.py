@@ -19,7 +19,10 @@ INPUTS = ("name", "path", "retention-days", "compression-level")
 DIAGNOSTICS_IF = "${{ failure() && steps.macos_tests.outcome == 'failure' }}"
 DIAGNOSTICS_NAME = "macos-${{ env.KLOGG_LABEL }}-test-diagnostics"
 DIAGNOSTICS_PATHS = ("${{ env.KLOGG_BUILD_ROOT }}/Testing/Temporary/LastTest.log\n"
-                     "~/Library/Logs/DiagnosticReports/klogg_vectorscan_tests*.ips")
+                     "~/Library/Logs/DiagnosticReports/klogg_vectorscan_tests*.ips\n"
+                     "~/Library/Logs/DiagnosticReports/kloggctl*.ips\n"
+                     "~/Library/Logs/DiagnosticReports/klogg_tests*.ips\n"
+                     "~/Library/Logs/DiagnosticReports/klogg_itests*.ips")
 
 
 def action_rows(text):

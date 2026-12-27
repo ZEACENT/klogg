@@ -2208,13 +2208,17 @@ jobs:
         run: |
           # Disable Sentry on macOS due to Crashpad incompatibility with newer Xcode SDKs
           # macOS 15+ requires at least 2018 Macs (Kaby Lake / Apple Silicon),
-          # all of which support AVX2 / NEON.  Use GENERIC_CPU=OFF to enable
-          # hardware-specific optimizations (AVX2 for Intel, NEON for ARM64).
+          # all of which support AVX2 / NEON. Use GENERIC_CPU=OFF on packaged
+          # builds for hardware-specific optimizations (AVX2 for Intel, NEON for ARM64),
+          # and GENERIC_CPU=ON on package-free sanitizer legs so cross-runner cached
+          # compiler objects never drift across heterogeneous macos-26-intel hosts.
           PACKAGE_CMAKE_OPTS=""
-          if [ "${{ env.KLOGG_PACKAGE_ENABLED }}" == "true" ]; then
+          CPU_CMAKE_OPT="-DKLOGG_GENERIC_CPU=ON"
+          if [ "${{ env.KLOGG_PACKAGE_ENABLED }}" = "true" ]; then
+            CPU_CMAKE_OPT="-DKLOGG_GENERIC_CPU=OFF"
             PACKAGE_CMAKE_OPTS="-DKLOGG_ADB_HELPER_REQUIRED=ON -DKLOGG_ADB_HELPER_TARGET=${{ env.KLOGG_ADB_HELPER_TARGET }} -DKLOGG_ADB_HELPER_ARTIFACT_ROOT=${{ github.workspace }}/prefetch_artifacts/adb-helper -DKLOGG_ENABLE_IOS_NATIVE_STACK=ON -DKLOGG_IOS_NATIVE_STACK_ROOT=${{ github.workspace }}/prefetch_artifacts/ios-native"
           fi
-          echo "KLOGG_CMAKE_OPTS=-G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DKLOGG_GENERIC_CPU=OFF -DKLOGG_USE_SENTRY=OFF -DCMAKE_INSTALL_PREFIX=/usr -DFETCHCONTENT_FULLY_DISCONNECTED=ON $PACKAGE_CMAKE_OPTS ${{ env.KLOGG_CONFIG_CMAKE_OPTS }}" >> $GITHUB_ENV
+          echo "KLOGG_CMAKE_OPTS=-G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo $CPU_CMAKE_OPT -DKLOGG_USE_SENTRY=OFF -DCMAKE_INSTALL_PREFIX=/usr -DFETCHCONTENT_FULLY_DISCONNECTED=ON $PACKAGE_CMAKE_OPTS ${{ env.KLOGG_CONFIG_CMAKE_OPTS }}" >> $GITHUB_ENV
 
       - &mac_select_intel_macos_tsan_optimization_profile
         name: Select Intel macOS TSan optimization profile
@@ -2275,7 +2279,7 @@ jobs:
           # before main(). Linux remains the required LSan platform.
           echo "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:halt_on_error=1" >> $GITHUB_ENV
           echo "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1" >> $GITHUB_ENV
-          echo "TSAN_OPTIONS=halt_on_error=1" >> $GITHUB_ENV
+          echo "TSAN_OPTIONS=halt_on_error=1:handle_sigill=1" >> $GITHUB_ENV
 
       - &mac_compile_macos_objects_while_native_producers_run
         name: Compile macOS objects while native producers run
@@ -2498,6 +2502,9 @@ jobs:
           path: |
             ${{ env.KLOGG_BUILD_ROOT }}/Testing/Temporary/LastTest.log
             ~/Library/Logs/DiagnosticReports/klogg_vectorscan_tests*.ips
+            ~/Library/Logs/DiagnosticReports/kloggctl*.ips
+            ~/Library/Logs/DiagnosticReports/klogg_tests*.ips
+            ~/Library/Logs/DiagnosticReports/klogg_itests*.ips
           if-no-files-found: ignore
           retention-days: 7
 
