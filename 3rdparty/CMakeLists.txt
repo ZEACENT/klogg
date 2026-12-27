@@ -400,10 +400,11 @@ if(KLOGG_USE_VECTORSCAN)
     ${vectorscan_SOURCE_DIR}
     b585ad466658624bb31fb1d194cdb168df34833c
     19f26c692f1b1fe3fbf387a2b2df73a25ee20b35c7d092ae8eebaefbff813ea5
-    78fd3587b4be1c19cc8fa2e04f35a2275ba04f05258ba144b91ccece32fe8d7f
+    9e5814133c1a450f8addcfb564c97d208e6039c313008f9efff1833e7209d08c
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/fix_vectorscan_msvc_warning_flags.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/fix_vectorscan_msvc_aligned_free.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/fix_vectorscan_null_history_ubsan.patch
+    ${CMAKE_CURRENT_SOURCE_DIR}/patches/fix_vectorscan_loadu_maskz_overread.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/fix_vectorscan_xcode_ragel_targets.patch
   )
 
