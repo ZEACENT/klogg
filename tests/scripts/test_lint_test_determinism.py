@@ -644,7 +644,7 @@ class RepoScanTest(unittest.TestCase):
     def test_real_call_site_with_reason_removed_is_flagged(self):
         path = REPO_ROOT / "tests/unit/adb_ui_transport_test.cpp"
         lines = path.read_text(encoding="utf-8").splitlines()
-        call = 'KLOGG_CHECK_PERF_BUDGET( clearTimer.elapsed() < 2000 );'
+        call = 'KLOGG_CHECK_PERF_BUDGET( elapsed < 100 );'
         line_index = next(
             index for index, line in enumerate(lines) if call in line
         )

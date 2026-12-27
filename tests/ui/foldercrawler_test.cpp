@@ -2933,6 +2933,50 @@ TEST_CASE( "Prepared folder Keep preserves ANSI interpretation policy and reject
     CHECK( widget.paneCount() == 1 );
 }
 
+TEST_CASE( "FolderCrawlerWidget changing ANSI mode invalidates match selection and refreshes widths",
+           "[folder][ansi][match-selection]" )
+{
+    struct RestoreAnsiMode {
+        bool originalHide = Configuration::get().hideAnsiColorSequences();
+        bool originalRender = Configuration::get().renderAnsiColorSequences();
+        ~RestoreAnsiMode()
+        {
+            Configuration::get().setHideAnsiColorSequences( originalHide );
+            Configuration::get().setRenderAnsiColorSequences( originalRender );
+        }
+    } restoreAnsi;
+
+    Configuration::get().setHideAnsiColorSequences( true );
+    Configuration::get().setRenderAnsiColorSequences( false );
+
+    QTemporaryDir dir;
+    REQUIRE( dir.isValid() );
+    const QString plainLine
+        = QStringLiteral( "\x1b[38;5;196;1mMATCH\x1b[0m " ) + QString( 160, QLatin1Char( 'z' ) );
+    const QString strippedLine
+        = QStringLiteral( "MATCH " ) + QString( 160, QLatin1Char( 'z' ) );
+    const auto path = writeFile( dir, "ansi-select.log", plainLine.toUtf8() + '\n' );
+
+    FolderCrawlerWidget widget;
+    widget.setFolder( dir.path(), { path } );
+    widget.searchFor( "MATCH" );
+    REQUIRE( waitFor( [&] { return !widget.isSearchActive(); } ) );
+    REQUIRE( widget.folderResults()->getNbLine() == 2_lcount );
+    REQUIRE( widget.folderResults()->getMaxLength() == LineLength{ strippedLine.size() } );
+
+    REQUIRE( widget.filteredView()->selectAllMatches( false, false ) );
+    REQUIRE( waitFor( [&] { return !widget.filteredView()->matchSelectionPending(); } ) );
+    REQUIRE( widget.filteredView()->getSelectedText() == QStringLiteral( "MATCH" ) );
+
+    Configuration::get().setHideAnsiColorSequences( false );
+    Configuration::get().setRenderAnsiColorSequences( false );
+    widget.applyConfiguration();
+
+    CHECK( widget.filteredView()->getSelectedText().isEmpty() );
+    CHECK( widget.folderResults()->getLineLength( 1_lnum ) == LineLength{ plainLine.size() } );
+    CHECK( widget.folderResults()->getMaxLength() == LineLength{ plainLine.size() } );
+}
+
 TEST_CASE( "Private folder filtering can finish after the GUI owner closes, but cannot publish",
            "[folder][folder-filter-publication]" )
 {

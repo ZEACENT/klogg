@@ -354,6 +354,10 @@ class FolderSearchResults : public AbstractLogData {
     static QString formatMarksHeader( const MarksGroup& group, bool collapsed );
     void installLayout( LayoutProjection projection ) noexcept;
     void rebuildVisibleRows();
+    // Recompute maxLength_ from the current interpretationPolicy_ when policy
+    // changes invalidate scan-time MatchRecord::lineLength values. Caller holds
+    // dataMutex_ uniquely and must not hold fileIoMutex_.
+    void refreshInterpretedMaxLengthLocked();
     // Retain every scanned member; return whether presented text or failure
     // status changed and therefore needs a new layout publication.
     bool retainSource( const klogg::folder::FileGroup& group );
@@ -499,6 +503,7 @@ class FolderSearchResults : public AbstractLogData {
     LineLength maxLength_ = 0_length;
     LineNumber maxLocalLine_ = 0_lnum;
     mutable LineLength headerMaxLength_ = 0_length;
+    bool matchLengthsInvalidated_ = false;
 
     // Lazily-opened per-group file handles for on-demand match-line text fetch.
     // Indexed by fileId (== group index), so a dense vector rather than a map.

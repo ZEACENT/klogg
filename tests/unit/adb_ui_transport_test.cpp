@@ -532,37 +532,161 @@ makeLiveSink( const QString& captureId, const QString& rootPath )
     return { std::move( logData ), std::move( sink ) };
 }
 
-bool waitForLineCount( const std::shared_ptr<LogData>& logData,
-                       unsigned long long lineCount )
+template <typename Predicate>
+bool waitForClearFlowCondition( const AdbLogcatSource& source,
+                                const std::shared_ptr<LogData>& logData,
+                                const LiveSourceTransport* transport,
+                                Predicate&& predicate )
 {
-    const auto reached = [ & ] {
-        const auto current = logData->getNbLine().get();
-        return lineCount == 0u ? current == 0u : current >= lineCount;
-    };
-    QElapsedTimer deadline;
-    deadline.start();
-    // Single evaluation per iteration: a volatile predicate can flip
-    // true -> false between the loop condition and a trailing re-read.
-    while ( deadline.elapsed() < 5000 ) {
-        if ( reached() ) {
-            return true;
-        }
-        QCoreApplication::processEvents();
-        QTest::qWait( 50 );
+    if ( predicate() ) {
+        return true;
     }
-    return reached();
+    QEventLoop loop;
+    bool satisfied = false;
+    const auto evaluate = [ & ] {
+        if ( !satisfied && predicate() ) {
+            satisfied = true;
+            loop.quit();
+        }
+    };
+    const auto sourceStateConn = QObject::connect(
+        &source, &AdbLogcatSource::stateChanged, &loop, evaluate, Qt::QueuedConnection );
+    const auto clearFailedConn = QObject::connect(
+        &source, &AdbLogcatSource::clearFailed, &loop, evaluate, Qt::QueuedConnection );
+    const auto loadingFinishedConn = QObject::connect(
+        logData.get(), &LogData::loadingFinished, &loop, evaluate, Qt::QueuedConnection );
+    QMetaObject::Connection transportStoppedConn;
+    if ( transport != nullptr ) {
+        transportStoppedConn = QObject::connect(
+            transport, &LiveSourceTransport::stopped, &loop, evaluate, Qt::QueuedConnection );
+    }
+    QTimer deadlockBound;
+    deadlockBound.setTimerType( Qt::PreciseTimer );
+    deadlockBound.setSingleShot( true );
+    QObject::connect( &deadlockBound, &QTimer::timeout, &loop, &QEventLoop::quit );
+    deadlockBound.start( 5000 );
+    evaluate();
+    if ( !satisfied ) {
+        loop.exec();
+    }
+    QObject::disconnect( sourceStateConn );
+    QObject::disconnect( clearFailedConn );
+    QObject::disconnect( loadingFinishedConn );
+    if ( transportStoppedConn ) {
+        QObject::disconnect( transportStoppedConn );
+    }
+    return satisfied;
 }
 
-bool waitForSourceState( const AdbLogcatSource& source, AdbLogcatSource::State state )
+void drainClearFlowShutdown( AdbLogcatSource& source )
 {
-    QElapsedTimer deadline;
-    deadline.start();
-    while ( source.state() != state && deadline.elapsed() < 5000 ) {
-        QCoreApplication::processEvents();
-        QTest::qWait( 50 );
-    }
-    return source.state() == state;
+    source.disconnectSource();
+    QCoreApplication::processEvents();
+    QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
+    QCoreApplication::processEvents();
 }
+
+struct ClearFlowConfig {
+    QByteArray linePrefix;
+    bool disconnectAfterInitialLine = false;
+    QString disconnectError;
+    bool clearRemoteSucceeds = true;
+    QString clearRemoteError;
+    QString startError;
+};
+
+class ClearFlowTransport final : public LiveSourceTransport {
+public:
+    explicit ClearFlowTransport( ClearFlowConfig config )
+        : config_( std::move( config ) )
+    {
+    }
+
+    void start( Generation generation ) override
+    {
+        const int attempt = ++startCount;
+        QMetaObject::invokeMethod(
+            this,
+            [ this, generation, attempt ] {
+                if ( failStarts ) {
+                    lastError_ = config_.startError;
+                    Q_EMIT stateChanged( generation, State::Error );
+                    Q_EMIT errorOccurred( generation, lastError_ );
+                    Q_EMIT stopped( generation, 0u );
+                    return;
+                }
+                lastError_.clear();
+                Q_EMIT stateChanged( generation, State::Connected );
+                Q_EMIT bytesReceived(
+                    generation, config_.linePrefix + '-' + QByteArray::number( attempt ) + '\n' );
+                if ( config_.disconnectAfterInitialLine && attempt == 1 ) {
+                    lastError_ = config_.disconnectError;
+                    Q_EMIT stateChanged( generation, State::Error );
+                    Q_EMIT errorOccurred( generation, lastError_ );
+                    Q_EMIT stopped( generation, 0u );
+                }
+            },
+            Qt::QueuedConnection );
+    }
+
+    void stop( Generation generation ) override
+    {
+        ++stopCount;
+        QMetaObject::invokeMethod(
+            this,
+            [ this, generation ] {
+                Q_EMIT stateChanged( generation, State::Disconnected );
+            },
+            Qt::QueuedConnection );
+    }
+
+    void clearRemoteAsync( Generation generation, ClearRequestId requestId ) override
+    {
+        ++clearRemoteCallCount;
+        QMetaObject::invokeMethod(
+            this,
+            [ this, generation, requestId ] {
+                Q_EMIT clearRemoteFinished( generation, requestId, config_.clearRemoteSucceeds,
+                                            config_.clearRemoteError );
+            },
+            Qt::QueuedConnection );
+    }
+
+    QString lastError() const override
+    {
+        return lastError_;
+    }
+
+    bool failStarts = false;
+    int startCount = 0;
+    int stopCount = 0;
+    int clearRemoteCallCount = 0;
+
+private:
+    ClearFlowConfig config_;
+    QString lastError_;
+};
+
+class ClearFlowTransportFactory final : public LiveSourceTransportFactory {
+public:
+    explicit ClearFlowTransportFactory( ClearFlowConfig config )
+        : config_( std::move( config ) )
+    {
+    }
+
+    std::unique_ptr<LiveSourceTransport>
+    create( const LiveSourceTransportConfig& ) const override
+    {
+        auto instance = std::make_unique<ClearFlowTransport>( config_ );
+        transport = instance.get();
+        return instance;
+    }
+
+    mutable QPointer<ClearFlowTransport> transport;
+
+private:
+    ClearFlowConfig config_;
+};
 
 // Transport teardown retires QProcess objects with deleteLater(), which only
 // takes effect once a DeferredDelete event is delivered. A late process signal
@@ -2579,30 +2703,15 @@ TEST_CASE( "iOS log stream display name defaults to device name only" )
 
 TEST_CASE( "AdbLogcatSource clears and restarts iOS log streams without remote clear" )
 {
-#ifdef Q_OS_WIN
-    WARN( "Skipping POSIX shell based iOS stream restart test on Windows." );
-    return;
-#else
     QTemporaryDir tempDir;
     REQUIRE( tempDir.isValid() );
 
-    const auto scriptPath = tempDir.filePath( QStringLiteral( "pymobiledevice3" ) );
-    QFile script( scriptPath );
-    REQUIRE( script.open( QIODevice::WriteOnly | QIODevice::Text ) );
-    script.write( "#!/bin/sh\n"
-                  "i=1\n"
-                  "while :; do\n"
-                  "  echo ios-live-line-$i\n"
-                  "  i=$((i + 1))\n"
-                  "  sleep 0.05\n"
-                  "done\n" );
-    script.close();
-    REQUIRE( script.setPermissions( QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner ) );
-
     const auto captureId = makeCaptureId();
-    auto [ logData, liveSink ] = makeLiveSink( captureId, tempDir.path() );
+    const auto liveCapture = makeLiveSink( captureId, tempDir.path() );
+    const auto& logData = liveCapture.first;
+    const auto& liveSink = liveCapture.second;
     AdbLogcatSessionData sessionData{
-        scriptPath,
+        QString{},
         QStringLiteral( "00008030-001C195E36D8802E" ),
         QStringLiteral( "iPhone Test" ),
         QString{},
@@ -2610,51 +2719,44 @@ TEST_CASE( "AdbLogcatSource clears and restarts iOS log streams without remote c
         QString{},
         LiveLogSourceType::IosLogStream,
     };
-    sessionData.iosBackend = IosTransportBackend::LegacyProcess;
 
-    AdbLogcatSource source( sessionData, liveSink );
+    ClearFlowConfig config;
+    config.linePrefix = QByteArrayLiteral( "ios-live-line" );
+    ClearFlowTransportFactory factory( std::move( config ) );
+    AdbLogcatSource source( sessionData, liveSink, factory );
 
     REQUIRE( source.connectSource() );
-    REQUIRE( waitForSourceState( source, AdbLogcatSource::State::Connected ) );
-    REQUIRE( waitForLineCount( logData, 1 ) );
+    REQUIRE( factory.transport != nullptr );
+    REQUIRE( waitForClearFlowCondition( source, logData, factory.transport, [ & ] {
+        return source.state() == AdbLogcatSource::State::Connected
+               && logData->getNbLine() == 1_lcount;
+    } ) );
+    CHECK( logData->getLineString( 0_lnum ) == QStringLiteral( "ios-live-line-1" ) );
 
     REQUIRE( source.clearAndRestart() );
-    REQUIRE( waitForSourceState( source, AdbLogcatSource::State::Connected ) );
-    REQUIRE( source.lastError().isEmpty() );
-    REQUIRE( waitForLineCount( logData, 1 ) );
+    REQUIRE( waitForClearFlowCondition( source, logData, factory.transport, [ & ] {
+        return factory.transport->startCount == 2
+               && source.state() == AdbLogcatSource::State::Connected
+               && logData->getNbLine() == 1_lcount;
+    } ) );
+    CHECK( factory.transport->clearRemoteCallCount == 0 );
+    CHECK( source.lastError().isEmpty() );
+    CHECK( logData->getLineString( 0_lnum ) == QStringLiteral( "ios-live-line-2" ) );
 
-    source.disconnectSource();
-    drainLiveSourceEvents( 200 );
-#endif
+    drainClearFlowShutdown( source );
 }
 
 TEST_CASE( "AdbLogcatSource clears disconnected ADB capture without waiting for remote clear" )
 {
-#ifdef Q_OS_WIN
-    WARN( "Skipping POSIX shell based ADB disconnect clear test on Windows." );
-    return;
-#else
     QTemporaryDir tempDir;
     REQUIRE( tempDir.isValid() );
 
-    const auto scriptPath = tempDir.filePath( QStringLiteral( "adb" ) );
-    QFile script( scriptPath );
-    REQUIRE( script.open( QIODevice::WriteOnly | QIODevice::Text ) );
-    script.write( "#!/bin/sh\n"
-                  "case \"$*\" in\n"
-                  "  *'logcat -c'*) sleep 10; exit 1 ;;\n"
-                  "esac\n"
-                  "echo adb-live-line-before-unplug\n"
-                  "sleep 0.4\n"
-                  "echo 'device disconnected' >&2\n"
-                  "exit 17\n" );
-    script.close();
-    REQUIRE( script.setPermissions( QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner ) );
-
     const auto captureId = makeCaptureId();
-    auto [ logData, liveSink ] = makeLiveSink( captureId, tempDir.path() );
+    const auto liveCapture = makeLiveSink( captureId, tempDir.path() );
+    const auto& logData = liveCapture.first;
+    const auto& liveSink = liveCapture.second;
     const AdbLogcatSessionData sessionData{
-        scriptPath,
+        QString{},
         QStringLiteral( "emulator-5554" ),
         QStringLiteral( "Pixel Test" ),
         QString{},
@@ -2663,50 +2765,44 @@ TEST_CASE( "AdbLogcatSource clears disconnected ADB capture without waiting for 
         LiveLogSourceType::AdbLogcat,
     };
 
-    AdbLogcatSource source( sessionData, liveSink );
+    ClearFlowConfig config;
+    config.linePrefix = QByteArrayLiteral( "adb-live-line-before-unplug" );
+    config.disconnectAfterInitialLine = true;
+    config.disconnectError = QStringLiteral( "device disconnected" );
+    ClearFlowTransportFactory factory( std::move( config ) );
+    AdbLogcatSource source( sessionData, liveSink, factory );
 
     REQUIRE( source.connectSource() );
-    REQUIRE( waitForLineCount( logData, 1 ) );
-    REQUIRE( waitForSourceState( source, AdbLogcatSource::State::Error ) );
+    REQUIRE( factory.transport != nullptr );
+    REQUIRE( waitForClearFlowCondition( source, logData, factory.transport, [ & ] {
+        return source.state() == AdbLogcatSource::State::Error && source.isInputTerminated()
+               && logData->getNbLine() == 1_lcount;
+    } ) );
+    CHECK( source.lastError() == QStringLiteral( "device disconnected" ) );
 
-    QElapsedTimer clearTimer;
-    clearTimer.start();
     REQUIRE( source.clearAndRestart() );
-    // Local-only latency budget for the async clear/restart: CI covers the
-    // contract through the line-count and state assertions around it.
-    KLOGG_CHECK_PERF_BUDGET( clearTimer.elapsed() < 2000 );  // lint-allow: perf-budget -- Local restart speed; CI checks cleared line count.
-    REQUIRE( waitForLineCount( logData, 0 ) );
+    REQUIRE( waitForClearFlowCondition( source, logData, factory.transport, [ & ] {
+        return logData->getNbLine() == 0_lcount;
+    } ) );
+    QCoreApplication::processEvents();
+    CHECK( factory.transport->clearRemoteCallCount == 0 );
+    CHECK( factory.transport->startCount == 1 );
+    CHECK( source.lastError().isEmpty() );
 
-    source.disconnectSource();
-    drainLiveSourceEvents( 200 );
-#endif
+    drainClearFlowShutdown( source );
 }
 
 TEST_CASE( "AdbLogcatSource clears connected ADB capture even when remote clear fails" )
 {
-#ifdef Q_OS_WIN
-    WARN( "Skipping POSIX shell based ADB remote clear failure test on Windows." );
-    return;
-#else
     QTemporaryDir tempDir;
     REQUIRE( tempDir.isValid() );
 
-    const auto scriptPath = tempDir.filePath( QStringLiteral( "adb" ) );
-    QFile script( scriptPath );
-    REQUIRE( script.open( QIODevice::WriteOnly | QIODevice::Text ) );
-    script.write( "#!/bin/sh\n"
-                  "case \"$*\" in\n"
-                  "  *'logcat -c'*) echo 'device disconnected during clear' >&2; exit 17 ;;\n"
-                  "esac\n"
-                  "echo adb-live-line-before-clear\n"
-                  "while :; do sleep 1; done\n" );
-    script.close();
-    REQUIRE( script.setPermissions( QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner ) );
-
     const auto captureId = makeCaptureId();
-    auto [ logData, liveSink ] = makeLiveSink( captureId, tempDir.path() );
+    const auto liveCapture = makeLiveSink( captureId, tempDir.path() );
+    const auto& logData = liveCapture.first;
+    const auto& liveSink = liveCapture.second;
     const AdbLogcatSessionData sessionData{
-        scriptPath,
+        QString{},
         QStringLiteral( "emulator-5554" ),
         QStringLiteral( "Pixel Test" ),
         QString{},
@@ -2715,52 +2811,44 @@ TEST_CASE( "AdbLogcatSource clears connected ADB capture even when remote clear 
         LiveLogSourceType::AdbLogcat,
     };
 
-    AdbLogcatSource source( sessionData, liveSink );
+    ClearFlowConfig config;
+    config.linePrefix = QByteArrayLiteral( "adb-live-line-before-clear" );
+    config.clearRemoteSucceeds = false;
+    config.clearRemoteError = QStringLiteral( "device disconnected during clear" );
+    ClearFlowTransportFactory factory( std::move( config ) );
+    AdbLogcatSource source( sessionData, liveSink, factory );
 
     REQUIRE( source.connectSource() );
-    REQUIRE( waitForSourceState( source, AdbLogcatSource::State::Connected ) );
-    REQUIRE( waitForLineCount( logData, 1 ) );
+    REQUIRE( factory.transport != nullptr );
+    REQUIRE( waitForClearFlowCondition( source, logData, factory.transport, [ & ] {
+        return source.state() == AdbLogcatSource::State::Connected
+               && logData->getNbLine() == 1_lcount;
+    } ) );
 
+    QSignalSpy clearFailedSpy( &source, &AdbLogcatSource::clearFailed );
     REQUIRE( source.clearAndRestart() );
-    REQUIRE( waitForLineCount( logData, 0 ) );
-    REQUIRE( waitForSourceState( source, AdbLogcatSource::State::Error ) );
-    REQUIRE( source.lastError().contains( QStringLiteral( "device disconnected during clear" ) ) );
+    REQUIRE( waitForClearFlowCondition( source, logData, factory.transport, [ & ] {
+        return source.state() == AdbLogcatSource::State::Error
+               && logData->getNbLine() == 0_lcount && clearFailedSpy.count() == 1;
+    } ) );
+    CHECK( factory.transport->clearRemoteCallCount == 1 );
+    CHECK( factory.transport->startCount == 1 );
+    CHECK( source.lastError().contains( QStringLiteral( "device disconnected during clear" ) ) );
 
-    source.disconnectSource();
-    drainLiveSourceEvents( 200 );
-#endif
+    drainClearFlowShutdown( source );
 }
 
 TEST_CASE( "AdbLogcatSource clears iOS log stream capture even when restart cannot reconnect" )
 {
-#ifdef Q_OS_WIN
-    WARN( "Skipping POSIX shell based iOS stream restart failure test on Windows." );
-    return;
-#else
     QTemporaryDir tempDir;
     REQUIRE( tempDir.isValid() );
 
-    const auto unavailableMarker = tempDir.filePath( QStringLiteral( "device-unavailable" ) );
-    const auto scriptPath = tempDir.filePath( QStringLiteral( "pymobiledevice3" ) );
-    QFile script( scriptPath );
-    REQUIRE( script.open( QIODevice::WriteOnly | QIODevice::Text ) );
-    script.write( QStringLiteral( "#!/bin/sh\n"
-                                  "MARKER='%1'\n"
-                                  "if [ -f \"$MARKER\" ]; then\n"
-                                  "  echo 'No iOS device connected' >&2\n"
-                                  "  exit 17\n"
-                                  "fi\n"
-                                  "echo ios-live-line-before-unplug\n"
-                                  "while :; do sleep 1; done\n" )
-                      .arg( unavailableMarker )
-                      .toUtf8() );
-    script.close();
-    REQUIRE( script.setPermissions( QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner ) );
-
     const auto captureId = makeCaptureId();
-    auto [ logData, liveSink ] = makeLiveSink( captureId, tempDir.path() );
+    const auto liveCapture = makeLiveSink( captureId, tempDir.path() );
+    const auto& logData = liveCapture.first;
+    const auto& liveSink = liveCapture.second;
     AdbLogcatSessionData sessionData{
-        scriptPath,
+        QString{},
         QStringLiteral( "00008030-001C195E36D8802E" ),
         QStringLiteral( "iPhone Test" ),
         QString{},
@@ -2768,27 +2856,32 @@ TEST_CASE( "AdbLogcatSource clears iOS log stream capture even when restart cann
         QString{},
         LiveLogSourceType::IosLogStream,
     };
-    sessionData.iosBackend = IosTransportBackend::LegacyProcess;
 
-    AdbLogcatSource source( sessionData, liveSink );
+    ClearFlowConfig config;
+    config.linePrefix = QByteArrayLiteral( "ios-live-line-before-unplug" );
+    config.startError = QStringLiteral( "No iOS device connected" );
+    ClearFlowTransportFactory factory( std::move( config ) );
+    AdbLogcatSource source( sessionData, liveSink, factory );
 
     REQUIRE( source.connectSource() );
-    REQUIRE( waitForSourceState( source, AdbLogcatSource::State::Connected ) );
-    REQUIRE( waitForLineCount( logData, 1 ) );
+    REQUIRE( factory.transport != nullptr );
+    REQUIRE( waitForClearFlowCondition( source, logData, factory.transport, [ & ] {
+        return source.state() == AdbLogcatSource::State::Connected
+               && logData->getNbLine() == 1_lcount;
+    } ) );
 
-    QFile marker( unavailableMarker );
-    REQUIRE( marker.open( QIODevice::WriteOnly | QIODevice::Text ) );
-    marker.write( "unavailable\n" );
-    marker.close();
+    factory.transport->failStarts = true;
 
     REQUIRE( source.clearAndRestart() );
-    REQUIRE( waitForLineCount( logData, 0 ) );
-    REQUIRE( waitForSourceState( source, AdbLogcatSource::State::Error ) );
-    REQUIRE_FALSE( source.lastError().isEmpty() );
+    REQUIRE( waitForClearFlowCondition( source, logData, factory.transport, [ & ] {
+        return factory.transport->startCount == 2
+               && source.state() == AdbLogcatSource::State::Error
+               && logData->getNbLine() == 0_lcount;
+    } ) );
+    CHECK( factory.transport->clearRemoteCallCount == 0 );
+    CHECK( source.lastError().contains( QStringLiteral( "No iOS device connected" ) ) );
 
-    source.disconnectSource();
-    drainLiveSourceEvents( 200 );
-#endif
+    drainClearFlowShutdown( source );
 }
 
 // ----------------------------------------------------------------------------

@@ -28,8 +28,32 @@
 #include <algorithm>
 
 #include "containers.h"
+#include "linetypes.h"
+#include "log.h"
 
 namespace {
+
+constexpr size_t kExactWidthRecomputeLimit = 4096;
+
+bool policyChangesVisibleText( const klogg::LineInterpretationPolicy& previous,
+                               const klogg::LineInterpretationPolicy& next )
+{
+    const bool previousStripsAnsi = previous.ansiMode != AnsiProcessingMode::Plain;
+    const bool nextStripsAnsi = next.ansiMode != AnsiProcessingMode::Plain;
+    return previousStripsAnsi != nextStripsAnsi
+           || previous.prefilterPattern != next.prefilterPattern
+           || previous.trailingCrPolicy != next.trailingCrPolicy;
+}
+
+LineLength boundedRecordUpperLength( const klogg::folder::MatchRecord& record )
+{
+    const auto rawBytes
+        = std::max<int64_t>( 0, record.lineEndByte.get() - record.lineStartByte.get() );
+    const auto limit = static_cast<int64_t>( maxValue<LineLength>().get() );
+    const auto base = static_cast<int64_t>( record.lineLength.get() );
+    const auto clamped = rawBytes >= limit - base ? limit : base + rawBytes;
+    return LineLength{ static_cast<LineLength::UnderlyingType>( clamped ) };
+}
 
 // Composite cache key: filePath + null separator + codec name. The codec for a
 // marks-only file (nullptr / "UTF-8" default) differs from the scanned codec of
@@ -43,9 +67,6 @@ QString markCacheKey( const QString& filePath, QTextCodec* codec )
 }
 
 } // namespace
-
-#include "linetypes.h"
-#include "log.h"
 
 FolderSearchResults::FolderSearchResults()
     : AbstractLogData()
@@ -374,6 +395,7 @@ void FolderSearchResults::setResults( std::vector<klogg::folder::FileGroup> grou
         // beginSearch(expectedFileOrder) for membership-aware filtering.
         expectedFilePaths_.clear();
         restrictMarksToExpectedFiles_ = false;
+        matchLengthsInvalidated_ = false;
         resetFileCaches();
 
         // NOTE: setResults resets collapse (it is a full result-set replacement, not
@@ -444,6 +466,7 @@ void FolderSearchResults::beginSearch( const QStringList& expectedFileOrder )
             expectedFilePaths_.insert( filePath );
         }
         restrictMarksToExpectedFiles_ = true;
+        matchLengthsInvalidated_ = false;
         resetFileCaches();
         collapsed_.clear();
         pendingByIndex_.assign( static_cast<size_t>( expectedFileOrder.size() ),
@@ -987,6 +1010,11 @@ try {
     if ( row->fileId >= 0 && row->fileId < static_cast<int>( groups_.size() ) ) {
         const auto& matches = groups_[ static_cast<size_t>( row->fileId ) ]->matches;
         if ( row->matchIndex < matches.size() ) {
+            if ( matchLengthsInvalidated_ ) {
+                return LineLength{
+                    untabify( readMatchLine( row->fileId, row->matchIndex, interpretationPolicy_ ) )
+                        .size() };
+            }
             return matches[ row->matchIndex ].lineLength;
         }
     }
@@ -1002,15 +1030,23 @@ void FolderSearchResults::setInterpretationPolicy( const klogg::LineInterpretati
     {
         UniqueLock lock( dataMutex_ );
         if ( interpretationPolicy_ != policy ) {
+            const bool textChanged = policyChangesVisibleText( interpretationPolicy_, policy );
             interpretationPolicy_ = policy;
             changed = true;
-            std::lock_guard<std::mutex> ioLock( fileIoMutex_ );
-            markLineCache_.clear();
-            markTextCache_.clear();
-            markTextCacheBytes_ = 0;
+            {
+                std::lock_guard<std::mutex> ioLock( fileIoMutex_ );
+                markLineCache_.clear();
+                markTextCache_.clear();
+                markTextCacheBytes_ = 0;
+            }
+            if ( textChanged ) {
+                matchLengthsInvalidated_ = true;
+                refreshInterpretedMaxLengthLocked();
+            }
         }
     }
     if ( changed ) {
+        notifyInterpretationChanged();
         Q_EMIT layoutChanged();
     }
 }
@@ -1225,6 +1261,7 @@ FolderSearchResults::lockMarksLayout( const std::shared_ptr<PreparedMarksLayout>
 struct FolderSearchResults::SearchReplacementCapture {
     std::shared_ptr<const MarksLayoutCapture> context;
     QSet<QString> collapsedPaths;
+    klogg::LineInterpretationPolicy interpretationPolicy;
 };
 struct FolderSearchResults::PreparedSearchReplacement {
     std::shared_ptr<const SearchReplacementCapture> captured;
@@ -1264,6 +1301,9 @@ bool FolderSearchResults::SearchReplacementPublication::install() noexcept
     owner.nextExpectedIndex_ = 0;
     owner.pendingCollapsePaths_.swap( prepared.pendingCollapsePaths );
     owner.clearFileCaches();
+    state_->ioLock.unlock();
+    owner.matchLengthsInvalidated_ = policyChangesVisibleText(
+        prepared.captured->interpretationPolicy, owner.interpretationPolicy_ );
     owner.installLayout( std::move( prepared.projection ) );
     prepared.consumed = true;
     return true;
@@ -1279,6 +1319,7 @@ FolderSearchResults::captureSearchReplacement( std::optional<Visibility> candida
     auto captured = std::make_shared<SearchReplacementCapture>();
     captured->context = context;
     SharedLock lock( dataMutex_ );
+    captured->interpretationPolicy = interpretationPolicy_;
     if ( groups_.empty() ) {
         captured->collapsedPaths = pendingCollapsePaths_;
     } else {
@@ -1364,17 +1405,65 @@ FolderSearchResults::lockSearchReplacement( const std::shared_ptr<PreparedSearch
 
 void FolderSearchResults::installLayout( LayoutProjection projection ) noexcept
 {
+    const auto fallbackMaxLength = projection.maxLength;
     visibleRows_ = std::move( projection.visible );
     marksGroups_ = std::move( projection.markGroups );
     snapshotLayout_ = std::move( projection.snapshot );
-    maxLength_ = projection.maxLength;
+    maxLength_ = fallbackMaxLength;
     maxLocalLine_ = projection.maxLocalLine;
+    if ( matchLengthsInvalidated_ ) {
+        try {
+            refreshInterpretedMaxLengthLocked();
+        }
+        catch ( ... ) {
+            maxLength_ = fallbackMaxLength;
+        }
+    }
 }
 
 void FolderSearchResults::rebuildVisibleRows()
 {
     installLayout( buildLayout( { groups_, retainedSources_, collapsed_, expectedFilePaths_,
                                  restrictMarksToExpectedFiles_, visibility_, marksStore_ } ) );
+}
+
+void FolderSearchResults::refreshInterpretedMaxLengthLocked()
+{
+    LineLength updatedMax = 0_length;
+    size_t recomputedMatchRows = 0;
+    for ( const auto& row : *visibleRows_ ) {
+        if ( row.isMarkRow ) {
+            continue;
+        }
+        if ( row.kind == LineKind::Header ) {
+            const auto text = row.fileId >= 0 && row.fileId < static_cast<int>( groups_.size() )
+                ? headerText( row.fileId )
+                : marksGroupHeader(
+                      static_cast<size_t>( row.fileId - static_cast<int>( groups_.size() ) ) );
+            updatedMax = std::max( updatedMax, LineLength( text.size() ) );
+            continue;
+        }
+        const auto& matches = groups_[ static_cast<size_t>( row.fileId ) ]->matches;
+        if ( recomputedMatchRows < kExactWidthRecomputeLimit ) {
+            ++recomputedMatchRows;
+            try {
+                const LineLength rowLength{
+                    untabify( readMatchLine( row.fileId, row.matchIndex, interpretationPolicy_ ) )
+                        .size() };
+                updatedMax = std::max( updatedMax, rowLength );
+            }
+            catch ( const klogg::SnapshotError& error ) {
+                LOG_WARNING << "Folder presentation cannot refresh line width:" << error.what();
+                updatedMax
+                    = std::max( updatedMax, boundedRecordUpperLength( matches[ row.matchIndex ] ) );
+            }
+        }
+        else {
+            updatedMax
+                = std::max( updatedMax, boundedRecordUpperLength( matches[ row.matchIndex ] ) );
+        }
+    }
+    maxLength_ = updatedMax;
 }
 
 FolderSearchResults::LayoutProjection FolderSearchResults::buildLayout( const LayoutInput& input )

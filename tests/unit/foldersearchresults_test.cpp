@@ -1847,3 +1847,152 @@ TEST_CASE( "FolderSearchResults setInterpretationPolicy matches single-file LogD
     CHECK( folderSpans[ 0 ].foreground == singleSpans[ 0 ].foreground );
     CHECK( folderSpans[ 0 ].background == singleSpans[ 0 ].background );
 }
+
+TEST_CASE( "FolderSearchResults setInterpretationPolicy notifies views and refreshes cached widths",
+           "[folder][single-file-parity][ansi][widths]" )
+{
+    QTemporaryDir dir;
+    REQUIRE( dir.isValid() );
+    const auto path = QDir( dir.path() ).filePath( QStringLiteral( "ansi-widths.log" ) );
+
+    // Construct an ANSI-heavy match line longer than the group header so
+    // getMaxLength() is governed by the match row both before and after
+    // switching between Strip/Render and Plain.
+    const QString plainText
+        = QStringLiteral( "PREFIX:" )
+          + QStringLiteral( "\x1b[38;5;196;1mERROR\x1b[0m " )
+          + QString( 140, QLatin1Char( 'x' ) )
+          + QStringLiteral( "\x1b[32;4mTAIL\x1b[0m" );
+    const QString strippedText
+        = QStringLiteral( "PREFIX:ERROR " )
+          + QString( 140, QLatin1Char( 'x' ) )
+          + QStringLiteral( "TAIL" );
+    const QString prefilteredStrippedText
+        = QStringLiteral( "ERROR " )
+          + QString( 140, QLatin1Char( 'x' ) )
+          + QStringLiteral( "TAIL" );
+    const LineLength plainLength{ plainText.size() };
+    const LineLength strippedLength{ strippedText.size() };
+    const LineLength prefilteredLength{ prefilteredStrippedText.size() };
+    REQUIRE( plainLength > strippedLength );
+    REQUIRE( strippedLength > prefilteredLength );
+
+    {
+        QFile file( path );
+        REQUIRE( file.open( QIODevice::WriteOnly ) );
+        const QByteArray payload = plainText.toUtf8() + '\n';
+        REQUIRE( file.write( payload ) == payload.size() );
+    }
+
+    RegularExpression expression{ RegularExpressionPattern{ QStringLiteral( "ERROR" ) } };
+    auto matcher = expression.createMatcher();
+    FolderSearchEngine::ScanSettings settings;
+    settings.search.interpretation.ansiMode = AnsiProcessingMode::Strip;
+    settings.defaultEncodingMib = 106;
+    auto group = FolderSearchEngine::scanFileWithSettings( path, *matcher, settings );
+    REQUIRE( group.matches.size() == 1u );
+
+    FolderSearchResults results;
+    results.setAnsiProcessingMode( AnsiProcessingMode::Strip );
+    results.setResults( { std::move( group ) } );
+    REQUIRE( results.getNbLine() == 2_lcount );
+    const LineLength headerLength = results.getLineLength( 0_lnum );
+    REQUIRE( prefilteredLength > headerLength );
+    CHECK( results.getLineLength( 1_lnum ) == strippedLength );
+    CHECK( results.getMaxLength() == strippedLength );
+
+    QSignalSpy interpretationSpy( &results, &AbstractLogData::interpretationChanged );
+    QSignalSpy layoutSpy( &results, &FolderSearchResults::layoutChanged );
+
+    // No-op policy update must not emit spurious notifications.
+    results.setAnsiProcessingMode( AnsiProcessingMode::Strip );
+    CHECK( interpretationSpy.count() == 0 );
+    CHECK( layoutSpy.count() == 0 );
+
+    // Switching Strip -> Plain reveals ANSI escape sequences and must notify
+    // views and widen both getLineLength() and getMaxLength().
+    results.setAnsiProcessingMode( AnsiProcessingMode::Plain );
+    CHECK( interpretationSpy.count() == 1 );
+    CHECK( layoutSpy.count() == 1 );
+    CHECK( results.getLineString( 1_lnum ) == plainText );
+    CHECK( results.getLineLength( 1_lnum ) == plainLength );
+    CHECK( results.getMaxLength() == plainLength );
+
+    // Layout rebuilds (collapse/expand) must preserve refreshed widths.
+    results.collapseAll();
+    CHECK( results.getMaxLength() == headerLength );
+    results.expandAll();
+    CHECK( results.getMaxLength() == plainLength );
+
+    // Switching Plain -> Render shrinks widths back and produces ANSI spans.
+    results.setAnsiProcessingMode( AnsiProcessingMode::Render );
+    CHECK( interpretationSpy.count() == 2 );
+    CHECK( layoutSpy.count() == 4 ); // Plain + collapseAll + expandAll + Render
+    CHECK( results.getLineString( 1_lnum ) == strippedText );
+    CHECK( results.getLineLength( 1_lnum ) == strippedLength );
+    CHECK( results.getMaxLength() == strippedLength );
+    CHECK_FALSE( results.getLineAnsiColors( 1_lnum ).empty() );
+
+    // Switching Render -> Strip keeps stripped width and still notifies views.
+    results.setAnsiProcessingMode( AnsiProcessingMode::Strip );
+    CHECK( interpretationSpy.count() == 3 );
+    CHECK( results.getLineLength( 1_lnum ) == strippedLength );
+    CHECK( results.getMaxLength() == strippedLength );
+    CHECK( results.getLineAnsiColors( 1_lnum ).empty() );
+
+    // Changing prefilter pattern on existing results also refreshes widths.
+    results.setPrefilter( QStringLiteral( "^PREFIX:" ) );
+    CHECK( interpretationSpy.count() == 4 );
+    CHECK( results.getLineString( 1_lnum ) == prefilteredStrippedText );
+    CHECK( results.getLineLength( 1_lnum ) == prefilteredLength );
+    CHECK( results.getMaxLength() == prefilteredLength );
+
+    // Installing a prepared marks layout after policy invalidation preserves
+    // refreshed widths alongside marks-only headers and injected mark rows.
+    const auto marksOnlyPath = QDir( dir.path() ).filePath( QStringLiteral( "marks-only.log" ) );
+    {
+        QFile file( marksOnlyPath );
+        REQUIRE( file.open( QIODevice::WriteOnly ) );
+        REQUIRE( file.write( "marked non-match line\n" ) == 22 );
+    }
+    FolderSearchResults::MarksStore marksStore;
+    marksStore.insert( marksOnlyPath, { 0u } );
+    const auto marksCapture = results.captureMarksLayout( marksStore );
+    REQUIRE( marksCapture != nullptr );
+    const auto preparedMarks = FolderSearchResults::prepareMarksLayout( marksCapture );
+    REQUIRE( preparedMarks != nullptr );
+    auto marksPublication = results.lockMarksLayout( preparedMarks );
+    REQUIRE( marksPublication != nullptr );
+    REQUIRE( marksPublication->install() );
+    marksPublication.reset();
+    CHECK( results.getMaxLength() == prefilteredLength );
+
+    // Beyond the exact recomputation cap (4096 rows), switching Strip -> Plain
+    // still widens maxLength() via the bounded upper-length fallback without
+    // scanning every row.
+    const auto largePath = QDir( dir.path() ).filePath( QStringLiteral( "ansi-large.log" ) );
+    const QByteArray shortMatch = "\x1b[31mHIT\x1b[0m\n";
+    const QString longPlainLine
+        = QStringLiteral( "\x1b[38;5;196;1mHIT\x1b[0m " ) + QString( 160, QLatin1Char( 'y' ) );
+    {
+        QFile file( largePath );
+        REQUIRE( file.open( QIODevice::WriteOnly ) );
+        for ( int rowIndex = 0; rowIndex < 4100; ++rowIndex ) {
+            REQUIRE( file.write( shortMatch ) == shortMatch.size() );
+        }
+        const QByteArray tailPayload = longPlainLine.toUtf8() + '\n';
+        REQUIRE( file.write( tailPayload ) == tailPayload.size() );
+    }
+    RegularExpression hitExpr{ RegularExpressionPattern{ QStringLiteral( "HIT" ) } };
+    auto hitMatcher = hitExpr.createMatcher();
+    auto largeGroup = FolderSearchEngine::scanFileWithSettings( largePath, *hitMatcher, settings );
+    REQUIRE( largeGroup.matches.size() == 4101u );
+
+    FolderSearchResults largeResults;
+    largeResults.setAnsiProcessingMode( AnsiProcessingMode::Strip );
+    largeResults.setResults( { std::move( largeGroup ) } );
+    const LineLength tailRowIndexLength{ longPlainLine.size() };
+    largeResults.setAnsiProcessingMode( AnsiProcessingMode::Plain );
+    CHECK( largeResults.getLineLength( 4101_lnum ) == tailRowIndexLength );
+    CHECK( largeResults.getMaxLength() >= tailRowIndexLength );
+}
